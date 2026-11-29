@@ -2,7 +2,7 @@
 
 use std::{fs, num::NonZeroU16, path::PathBuf};
 
-use torrentide_core::{LoadedSettings, Paths, Settings, SettingsFile};
+use torrentide_core::{LoadedSettings, Paths, Settings, SettingsFile, SortDirection, TableSort};
 
 fn defaults() -> Settings {
     Settings::with_defaults(
@@ -25,6 +25,8 @@ fn first_load_creates_the_file_with_the_defaults() {
 
     assert!(matches!(loaded, LoadedSettings::Created(ref s) if *s == defaults()));
     assert!(file.path().is_file());
+    let reloaded = file.load_or_init(defaults).unwrap();
+    assert!(matches!(reloaded, LoadedSettings::Existing(ref s) if *s == defaults()));
 }
 
 #[test]
@@ -32,6 +34,10 @@ fn saved_settings_load_unchanged() {
     let (_root, file) = settings_file();
     let mut settings = defaults();
     settings.bittorrent.dht = false;
+    settings.table.sort = Some(TableSort {
+        column: "size".to_owned(),
+        direction: SortDirection::Descending,
+    });
 
     file.save(&settings).unwrap();
     let loaded = file.load_or_init(defaults).unwrap();

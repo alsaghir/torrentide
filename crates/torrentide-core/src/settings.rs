@@ -19,6 +19,9 @@ pub struct Settings {
     pub downloads: Downloads,
     pub connection: Connection,
     pub bittorrent: BitTorrent,
+    /// Presentation preferences that can be absent from older settings files.
+    #[serde(default, skip_serializing_if = "Table::is_empty")]
+    pub table: Table,
 }
 
 /// Where new torrents are saved.
@@ -41,6 +44,40 @@ pub struct Connection {
 pub struct BitTorrent {
     pub dht: bool,
     pub lsd: bool,
+}
+
+/// Presentation preferences for the torrent table.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Table {
+    /// If absent, the GUI chooses its own default sort.
+    pub sort: Option<TableSort>,
+}
+
+impl Table {
+    fn is_empty(&self) -> bool {
+        self.sort.is_none()
+    }
+}
+
+/// A saved sort preference for the torrent table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableSort {
+    /// The column ID, interpreted and validated by the GUI.
+    pub column: String,
+    /// The order to apply to the selected column.
+    pub direction: SortDirection,
+}
+
+/// The order in which the GUI sorts a column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SortDirection {
+    /// Lower values appear first.
+    Ascending,
+    /// Higher values appear first.
+    Descending,
 }
 
 /// Settings text that cannot be read, or settings that cannot be written as TOML.
@@ -69,6 +106,7 @@ impl Settings {
                 dht: true,
                 lsd: true,
             },
+            table: Table { sort: None },
         }
     }
 
@@ -127,7 +165,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_a_settings_document() {
+    fn reads_a_settings_document_without_a_table_section() {
         let mut expected = settings();
         expected.bittorrent.dht = false;
         expected.bittorrent.lsd = false;
@@ -140,7 +178,62 @@ mod tests {
         let text = settings().to_toml().unwrap();
 
         assert!(text.contains("version = 1"), "{text}");
+        let document: toml::Table = text.parse().unwrap();
+        assert!(!document.contains_key("table"), "{text}");
         assert_eq!(Settings::from_toml(&text).unwrap(), settings());
+    }
+
+    #[test]
+    fn reads_a_table_section_without_a_sort() {
+        let text = format!("{DOCUMENT}\n[table]\n");
+
+        assert_eq!(Settings::from_toml(&text).unwrap().table.sort, None);
+    }
+
+    #[test]
+    fn written_table_sort_reads_back_unchanged() {
+        for (direction, spelling) in [
+            (SortDirection::Ascending, "ascending"),
+            (SortDirection::Descending, "descending"),
+        ] {
+            let mut expected = settings();
+            expected.table.sort = Some(TableSort {
+                column: "size".to_owned(),
+                direction,
+            });
+
+            let text = expected.to_toml().unwrap();
+
+            assert!(text.contains("[table.sort]"), "{text}");
+            assert!(
+                text.contains(&format!("direction = \"{spelling}\"")),
+                "{text}"
+            );
+            assert_eq!(Settings::from_toml(&text).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn rejects_an_unknown_sort_direction() {
+        let text =
+            format!("{DOCUMENT}\n[table.sort]\ncolumn = \"size\"\ndirection = \"sideways\"\n");
+
+        assert!(matches!(
+            Settings::from_toml(&text),
+            Err(SettingsError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_an_unknown_table_sort_key() {
+        let text = format!(
+            "{DOCUMENT}\n[table.sort]\ncolumn = \"size\"\ndirection = \"descending\"\nextra = true\n"
+        );
+
+        assert!(matches!(
+            Settings::from_toml(&text),
+            Err(SettingsError::Invalid(_))
+        ));
     }
 
     #[test]

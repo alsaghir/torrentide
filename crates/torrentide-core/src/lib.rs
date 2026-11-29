@@ -15,7 +15,7 @@ pub use paths::{APP_NAME, HomeNotFound, Paths};
 pub use reconcile::{Reconciled, reconcile};
 pub use settings::{
     BitTorrent, Connection, Downloads, LoadedSettings, Settings, SettingsError, SettingsFile,
-    SettingsFileError,
+    SettingsFileError, SortDirection, Table, TableSort,
 };
 
 /// An error from a dependency, kept as the `source` of a Torrentide error.
