@@ -1,10 +1,11 @@
 //! Composes the desktop window, client and engine.
 
-use std::{fmt, io, rc::Rc, time::Duration};
+use std::{cell::RefCell, fmt, io, rc::Rc, time::Duration};
 
 use tokio::runtime::{Builder, Runtime};
 use torrentide_core::{
-    ClientHandle, Database, DatabaseError, EngineError, Paths, SettingsFile, SettingsFileError,
+    ClientHandle, Database, DatabaseError, EngineError, Paths, Settings, SettingsFile,
+    SettingsFileError, TableSort, error_chain,
 };
 use torrentide_engine_rqbit::RqbitEngine;
 use torrentide_gui::{RunError, Window, columns};
@@ -60,19 +61,29 @@ impl App {
     ///
     /// Panics if called from within an async runtime.
     pub fn start(paths: &Paths) -> Result<Self, StartError> {
+        let settings = SettingsFile::load_logged(paths)?;
         // librqbit moves disk I/O off async threads via block_in_place, which needs a multi-thread runtime.
         let runtime = Builder::new_multi_thread()
             .enable_all()
             .build()
             .map_err(StartError::Runtime)?;
-        let client = runtime.block_on(start_client(paths))?;
-        let window = match start_window(&client) {
+        let client = runtime.block_on(start_client(paths, &settings))?;
+        let window = match start_window(&client, settings.table.sort.as_ref()) {
             Ok(window) => window,
             Err(error) => {
                 stop_client(&runtime, client);
                 return Err(error.into());
             }
         };
+        let settings_file = SettingsFile::new(paths);
+        let settings = RefCell::new(settings);
+        window.on_sort_changed(move |sort| {
+            let mut settings = settings.borrow_mut();
+            settings.table.sort = Some(sort);
+            if let Err(error) = settings_file.save(&settings) {
+                tracing::warn!(error = %error_chain(&error), "could not save table sort");
+            }
+        });
         Ok(Self {
             runtime,
             client,
@@ -111,16 +122,21 @@ impl App {
     }
 }
 
-async fn start_client(paths: &Paths) -> Result<ClientHandle<RqbitEngine>, StartError> {
-    let settings = SettingsFile::load_logged(paths)?;
+async fn start_client(
+    paths: &Paths,
+    settings: &Settings,
+) -> Result<ClientHandle<RqbitEngine>, StartError> {
     // A database open failure must not start the engine.
     let database = Database::open(paths)?;
-    let engine = RqbitEngine::start(paths, &settings).await?;
+    let engine = RqbitEngine::start(paths, settings).await?;
     Ok(ClientHandle::spawn(engine, database, TICK)?)
 }
 
-fn start_window(client: &ClientHandle<RqbitEngine>) -> Result<Rc<Window>, RunError> {
-    let window = Window::new(columns::builtin())?;
+fn start_window(
+    client: &ClientHandle<RqbitEngine>,
+    saved_sort: Option<&TableSort>,
+) -> Result<Rc<Window>, RunError> {
+    let window = Window::new(columns::builtin(), saved_sort)?;
     window.follow(client.snapshot())?;
     Ok(window)
 }

@@ -2,7 +2,7 @@
 
 use std::{cmp::Ordering, fmt};
 
-use torrentide_core::{Torrent, TorrentState, TorrentStatus};
+use torrentide_core::{SortDirection, TableSort, Torrent, TorrentState, TorrentStatus};
 
 /// A stable key for identifying a column in saved layouts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -290,22 +290,22 @@ pub fn builtin() -> Vec<Column> {
     ]
 }
 
-/// The direction in which a column's values are sorted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Direction {
-    /// Smallest values first.
-    Ascending,
-    /// Largest values first.
-    Descending,
-}
-
 /// The active sort column and direction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sort {
     /// The column whose values determine row order.
     pub column: ColumnId,
     /// The order in which the values are compared.
-    pub direction: Direction,
+    pub direction: SortDirection,
+}
+
+impl From<Sort> for TableSort {
+    fn from(sort: Sort) -> Self {
+        Self {
+            column: sort.column.as_str().to_owned(),
+            direction: sort.direction,
+        }
+    }
 }
 
 /// The width and visibility of a column in the table.
@@ -343,8 +343,26 @@ impl TableLayout {
                 .collect(),
             sort: Sort {
                 column: ColumnId::NAME,
-                direction: Direction::Ascending,
+                direction: SortDirection::Ascending,
             },
         }
+    }
+
+    /// Builds the initial layout, using the saved sort only for a visible registry column.
+    #[must_use]
+    pub fn with_saved_sort(columns: &[Column], saved: Option<&TableSort>) -> Self {
+        let mut layout = Self::new(columns);
+        if let Some(saved) = saved
+            && let Some(column) = layout
+                .columns
+                .iter()
+                .find(|entry| entry.visible && entry.id.as_str() == saved.column)
+        {
+            layout.sort = Sort {
+                column: column.id,
+                direction: saved.direction,
+            };
+        }
+        layout
     }
 }

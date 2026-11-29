@@ -1,8 +1,8 @@
 use std::cmp::Ordering;
 
-use torrentide_core::{Torrent, TorrentId, TorrentState, TorrentStatus};
+use torrentide_core::{SortDirection, TableSort, Torrent, TorrentId, TorrentState, TorrentStatus};
 use torrentide_gui::columns::{
-    self, Activity, Align, CellKind, CellValue, ColumnId, Direction, Sort, TableLayout,
+    self, Activity, Align, CellKind, CellValue, ColumnId, Sort, TableLayout,
 };
 
 fn torrent() -> Torrent {
@@ -233,7 +233,40 @@ fn first_run_shows_builtin_columns_at_their_default_widths() {
         layout.sort,
         Sort {
             column: ColumnId::NAME,
-            direction: Direction::Ascending,
+            direction: SortDirection::Ascending,
         }
+    );
+}
+
+#[test]
+fn saved_sort_requires_a_visible_registry_column() {
+    let mut columns = columns::builtin();
+    let mut saved = TableSort {
+        column: "size".into(),
+        direction: SortDirection::Descending,
+    };
+    assert_eq!(
+        TableLayout::with_saved_sort(&columns, Some(&saved)).sort,
+        Sort {
+            column: ColumnId::SIZE,
+            direction: SortDirection::Descending,
+        }
+    );
+
+    columns
+        .iter_mut()
+        .find(|column| column.id == ColumnId::SIZE)
+        .expect("size column exists")
+        .default_visible = false;
+    let default = TableLayout::new(&columns).sort;
+    assert_eq!(
+        TableLayout::with_saved_sort(&columns, Some(&saved)).sort,
+        default
+    );
+
+    saved.column = "unknown".into();
+    assert_eq!(
+        TableLayout::with_saved_sort(&columns, Some(&saved)).sort,
+        default
     );
 }

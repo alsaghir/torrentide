@@ -7,9 +7,9 @@ use std::rc::{Rc, Weak as RcWeak};
 
 use slint::{ComponentHandle, EventLoopError, Model, ModelRc, PlatformError, VecModel, Weak};
 use tokio::sync::watch;
-use torrentide_core::Torrent;
+use torrentide_core::{SortDirection, TableSort, Torrent};
 
-use crate::columns::{Align, CellKind, CellValue, Column, Direction, Sort, TableLayout};
+use crate::columns::{Align, CellKind, CellValue, Column, Sort, TableLayout};
 use crate::fluent::{self, Cell, ColumnSpec, MainWindow, TorrentRow};
 
 /// The window system could not be started or failed while running.
@@ -58,10 +58,13 @@ pub struct Window {
     component: MainWindow,
     columns: Vec<Column>,
     sort: ValueCell<Sort>,
+    sort_changed: RefCell<Option<Box<SortChanged>>>,
     rows: Rc<VecModel<TorrentRow>>,
     shown: RefCell<Vec<ShownRow>>,
     snapshots: RefCell<Option<watch::Receiver<Vec<Torrent>>>>,
 }
+
+type SortChanged = dyn Fn(TableSort);
 
 /// The torrent a row last displayed, so an unchanged torrent skips formatting entirely.
 struct ShownRow {
@@ -79,14 +82,14 @@ impl fmt::Debug for Window {
 }
 
 impl Window {
-    /// Creates a shared window with the registry's default columns and no torrents.
+    /// Creates an empty window with the registry's default columns and an optional saved sort.
     ///
     /// # Errors
     ///
     /// Returns [`RunError`] if the window system cannot create the window.
-    pub fn new(columns: Vec<Column>) -> Result<Rc<Self>, RunError> {
+    pub fn new(columns: Vec<Column>, saved_sort: Option<&TableSort>) -> Result<Rc<Self>, RunError> {
         let component = MainWindow::new()?;
-        let layout = TableLayout::new(&columns);
+        let layout = TableLayout::with_saved_sort(&columns, saved_sort);
         let (specs, columns) = visible_columns(columns, &layout);
         component.set_columns(ModelRc::from(Rc::new(VecModel::from(specs))));
         let rows = Rc::new(VecModel::default());
@@ -102,6 +105,7 @@ impl Window {
                 component,
                 columns,
                 sort: ValueCell::new(layout.sort),
+                sort_changed: RefCell::default(),
                 rows,
                 shown: RefCell::default(),
                 snapshots: RefCell::default(),
@@ -111,21 +115,27 @@ impl Window {
         Ok(window)
     }
 
+    /// Replaces the callback for user-initiated sort changes without reporting the current sort.
+    pub fn on_sort_changed(&self, callback: impl Fn(TableSort) + 'static) {
+        self.sort_changed.replace(Some(Box::new(callback)));
+    }
+
     fn sort_clicked(&self, id: &str) {
         let Some(column) = self.columns.iter().find(|column| column.id.as_str() == id) else {
             return;
         };
         let current = self.sort.get();
-        let direction = if column.id == current.column && current.direction == Direction::Ascending
-        {
-            Direction::Descending
-        } else {
-            Direction::Ascending
-        };
-        self.sort.set(Sort {
+        let direction =
+            if column.id == current.column && current.direction == SortDirection::Ascending {
+                SortDirection::Descending
+            } else {
+                SortDirection::Ascending
+            };
+        let sort = Sort {
             column: column.id,
             direction,
-        });
+        };
+        self.sort.set(sort);
         self.update_sort_header();
 
         let torrents: Vec<_> = self
@@ -135,13 +145,16 @@ impl Window {
             .map(|row| row.torrent.clone())
             .collect();
         self.show_torrents(&torrents);
+        if let Some(callback) = self.sort_changed.borrow().as_ref() {
+            callback(sort.into());
+        }
     }
 
     fn update_sort_header(&self) {
         let sort = self.sort.get();
         self.component.set_sort_column(sort.column.as_str().into());
         self.component
-            .set_sort_ascending(sort.direction == Direction::Ascending);
+            .set_sort_ascending(sort.direction == SortDirection::Ascending);
     }
 
     /// Returns a handle for closing this window from another thread.
@@ -221,8 +234,8 @@ impl Window {
         keyed.sort_by(|(left, _), (right, _)| {
             let ordering = left.compare(right);
             match sort.direction {
-                Direction::Ascending => ordering,
-                Direction::Descending => ordering.reverse(),
+                SortDirection::Ascending => ordering,
+                SortDirection::Descending => ordering.reverse(),
             }
         });
         keyed.into_iter().map(|(_, torrent)| torrent).collect()
@@ -336,8 +349,12 @@ mod tests {
     use crate::columns::{self, ColumnId, ColumnLayout};
 
     fn window(columns: Vec<Column>) -> Rc<Window> {
+        window_with_sort(columns, None)
+    }
+
+    fn window_with_sort(columns: Vec<Column>, saved: Option<&TableSort>) -> Rc<Window> {
         i_slint_backend_testing::init_no_event_loop();
-        Window::new(columns).expect("create the window with the testing backend")
+        Window::new(columns, saved).expect("create the window with the testing backend")
     }
 
     fn show(window: &Window) {
@@ -511,6 +528,63 @@ mod tests {
     }
 
     #[test]
+    fn window_applies_saved_size_descending() {
+        let saved = TableSort {
+            column: "size".into(),
+            direction: SortDirection::Descending,
+        };
+        let window = window_with_sort(columns::builtin(), Some(&saved));
+        window.show_torrents(&varied_sizes());
+        show(&window);
+
+        assert_eq!(names(&window), ["Alpha", "Charlie", "Bravo"]);
+        assert_eq!(sort_state(&header(&window, "Size")), "Sorted descending");
+    }
+
+    #[test]
+    fn window_falls_back_to_name_ascending_for_unknown_saved_column() {
+        let saved = TableSort {
+            column: "unknown".into(),
+            direction: SortDirection::Descending,
+        };
+        let window = window_with_sort(columns::builtin(), Some(&saved));
+        window.show_torrents(&varied_sizes());
+        show(&window);
+
+        assert_eq!(names(&window), ["Alpha", "Bravo", "Charlie"]);
+        assert_eq!(sort_state(&header(&window, "Name")), "Sorted ascending");
+    }
+
+    #[test]
+    fn sort_callback_reports_clicks_but_not_startup_sort() {
+        let saved = TableSort {
+            column: "size".into(),
+            direction: SortDirection::Descending,
+        };
+        let window = window_with_sort(columns::builtin(), Some(&saved));
+        let changes = Rc::new(RefCell::new(Vec::new()));
+        window.on_sort_changed(|_| panic!("the previous callback should not run"));
+        let received = Rc::clone(&changes);
+        window.on_sort_changed(move |sort| received.borrow_mut().push(sort));
+        window.show_torrents(&varied_sizes());
+        show(&window);
+        assert!(changes.borrow().is_empty());
+
+        header(&window, "Size").mock_single_click(PointerEventButton::Left);
+        header(&window, "Size").invoke_accessible_default_action();
+        assert_eq!(
+            *changes.borrow(),
+            [
+                TableSort {
+                    column: "size".into(),
+                    direction: SortDirection::Ascending,
+                },
+                saved,
+            ]
+        );
+    }
+
+    #[test]
     fn clicking_size_then_clicking_again_reverses_size_order() {
         let window = window(columns::builtin());
         window.show_torrents(&varied_sizes());
@@ -560,7 +634,7 @@ mod tests {
     #[test]
     fn window_follows_snapshot_updates() {
         i_slint_backend_testing::init_integration_test_with_mock_time();
-        let window = Window::new(columns::builtin()).unwrap();
+        let window = Window::new(columns::builtin(), None).unwrap();
         let (publisher, snapshots) = watch::channel(vec![torrent("Initial")]);
         window.follow(snapshots).unwrap();
         assert_eq!(window.cell_texts()[0][0], "Initial");
@@ -578,7 +652,7 @@ mod tests {
     #[test]
     fn closer_ends_the_window_loop_from_another_thread() {
         i_slint_backend_testing::init_integration_test_with_system_time();
-        let window = Window::new(columns::builtin()).unwrap();
+        let window = Window::new(columns::builtin(), None).unwrap();
         let closer = window.closer();
         let timed_out = Rc::new(std::cell::Cell::new(false));
         let watchdog = Rc::clone(&timed_out);
