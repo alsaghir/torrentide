@@ -17,6 +17,9 @@ targets = [
 unsound = "all"
 unmaintained = "workspace"
 yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0293", reason = "ringbuf 0.4 via librqbit-utp 0.7 holds only u8, whose Drop cannot panic; the fix needs ringbuf 0.5, so remove this once librqbit upgrades" },
+]
 
 [licenses]
 # Every licence here must be compatible with Torrentide's licensing: MPL-2.0 source, GPL-3.0 GUI binary.
