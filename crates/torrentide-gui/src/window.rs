@@ -9,10 +9,11 @@ use slint::{ComponentHandle, EventLoopError, Model, ModelRc, PlatformError, VecM
 #[cfg(any(test, feature = "testing"))]
 use tokio::sync::oneshot;
 use tokio::sync::watch;
-use torrentide_core::{SortDirection, TableSort, Torrent};
+use torrentide_core::{SortDirection, TableSort, Torrent, TorrentId};
 
-use crate::columns::{Align, CellKind, CellValue, Column, Sort, TableLayout};
+use crate::columns::{self, Align, CellKind, CellValue, Column, Sort, TableLayout};
 use crate::fluent::{self, Cell, ColumnSpec, MainWindow, TorrentRow};
+use crate::selection::{ClickMode, Selection};
 
 /// The window system could not be started or failed while running.
 #[derive(Debug, thiserror::Error)]
@@ -146,6 +147,7 @@ pub struct Window {
     sort_changed: RefCell<Option<Box<SortChanged>>>,
     rows: Rc<VecModel<TorrentRow>>,
     shown: RefCell<Vec<ShownRow>>,
+    selection: RefCell<Selection>,
     snapshots: RefCell<Option<watch::Receiver<Vec<Torrent>>>>,
 }
 
@@ -180,10 +182,16 @@ impl Window {
         let rows = Rc::new(VecModel::default());
         component.set_rows(ModelRc::from(Rc::clone(&rows)));
         let window = Rc::new_cyclic(|window: &RcWeak<Self>| {
-            let window = RcWeak::clone(window);
+            let sort_window = RcWeak::clone(window);
             component.on_sort_clicked(move |id| {
-                if let Some(window) = window.upgrade() {
+                if let Some(window) = sort_window.upgrade() {
                     window.sort_clicked(id.as_str());
+                }
+            });
+            let row_window = RcWeak::clone(window);
+            component.on_row_clicked(move |index, control, shift| {
+                if let Some(window) = row_window.upgrade() {
+                    window.row_clicked(index, ClickMode::from_modifiers(control, shift));
                 }
             });
             Self {
@@ -193,6 +201,7 @@ impl Window {
                 sort_changed: RefCell::default(),
                 rows,
                 shown: RefCell::default(),
+                selection: RefCell::default(),
                 snapshots: RefCell::default(),
             }
         });
@@ -242,6 +251,37 @@ impl Window {
             .set_sort_ascending(sort.direction == SortDirection::Ascending);
     }
 
+    fn row_clicked(&self, index: i32, mode: ClickMode) {
+        let Ok(index) = usize::try_from(index) else {
+            return;
+        };
+        let shown = self.shown.borrow();
+        let mut selection = self.selection.borrow_mut();
+        selection.click(&shown_ids(&shown), index, mode);
+        self.sync_rows(&shown, &selection);
+    }
+
+    /// Updates row labels and selection flags, appending rows for newly shown torrents.
+    fn sync_rows(&self, shown: &[ShownRow], selection: &Selection) {
+        for (index, row) in shown.iter().enumerate() {
+            let label = columns::torrent_label(&row.torrent);
+            let selected = selection.contains(row.torrent.status.id);
+            match self.rows.row_data(index) {
+                Some(data) if data.label.as_str() == label && data.selected == selected => {}
+                Some(mut data) => {
+                    data.label = label.as_ref().into();
+                    data.selected = selected;
+                    self.rows.set_row_data(index, data);
+                }
+                None => self.rows.push(TorrentRow {
+                    cells: ModelRc::from(Rc::clone(&row.cells)),
+                    label: label.as_ref().into(),
+                    selected,
+                }),
+            }
+        }
+    }
+
     /// Returns a handle for closing this window from another thread.
     #[must_use]
     pub fn closer(&self) -> Closer {
@@ -265,6 +305,7 @@ impl Window {
     /// Displays torrents in the current sort order, updating only cells whose display changes.
     ///
     /// Keeps snapshot order for equal keys or if the sort column is not visible.
+    /// Preserves selection for torrents still present.
     pub fn show_torrents(&self, torrents: &[Torrent]) {
         let mut shown = self.shown.borrow_mut();
         while shown.len() > torrents.len() {
@@ -298,15 +339,15 @@ impl Window {
                     make_cell(&text, fraction)
                 })
                 .collect();
-            let cells = Rc::new(VecModel::from(values));
-            self.rows.push(TorrentRow {
-                cells: ModelRc::from(Rc::clone(&cells)),
-            });
             shown.push(ShownRow {
                 torrent: torrent.clone(),
-                cells,
+                cells: Rc::new(VecModel::from(values)),
             });
         }
+
+        let mut selection = self.selection.borrow_mut();
+        selection.retain(&shown_ids(&shown));
+        self.sync_rows(&shown, &selection);
     }
 
     fn sorted<'a>(&self, torrents: &'a [Torrent]) -> Vec<&'a Torrent> {
@@ -372,6 +413,10 @@ impl Window {
         }
         Ok(())
     }
+}
+
+fn shown_ids(shown: &[ShownRow]) -> Vec<TorrentId> {
+    shown.iter().map(|row| row.torrent.status.id).collect()
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -442,10 +487,10 @@ mod tests {
     use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
     use slint::SharedString;
     use slint::platform::PointerEventButton;
-    use torrentide_core::{TorrentId, TorrentState, TorrentStatus};
+    use torrentide_core::{TorrentState, TorrentStatus};
 
     use super::*;
-    use crate::columns::{self, ColumnId, ColumnLayout};
+    use crate::columns::{ColumnId, ColumnLayout};
 
     fn window(columns: Vec<Column>) -> Rc<Window> {
         window_with_sort(columns, None)
@@ -530,9 +575,21 @@ mod tests {
     fn varied_sizes() -> [Torrent; 3] {
         let mut largest = torrent("Alpha");
         largest.status.size = 10 * 1024;
+        largest.status.id = TorrentId::from_info_hash([1; 20]);
         let mut smallest = torrent("Bravo");
         smallest.status.size = 1024;
+        smallest.status.id = TorrentId::from_info_hash([2; 20]);
         [torrent("Charlie"), largest, smallest]
+    }
+
+    fn selected_labels(window: &Window) -> Vec<SharedString> {
+        window
+            .component
+            .get_rows()
+            .iter()
+            .filter(|row| row.selected)
+            .map(|row| row.label)
+            .collect()
     }
 
     #[test]
@@ -715,6 +772,79 @@ mod tests {
         size.invoke_accessible_default_action();
         assert_eq!(sort_state(&size), "Sorted ascending");
         assert_eq!(names(&window), ["Bravo", "Charlie", "Alpha"]);
+    }
+
+    #[test]
+    fn row_click_modifiers_replace_toggle_and_extend_selection() {
+        let window = window(columns::builtin());
+        window.show_torrents(&varied_sizes());
+
+        window.component.invoke_row_clicked(0, false, false);
+        assert_eq!(selected_labels(&window), ["Alpha"]);
+        window.component.invoke_row_clicked(2, true, false);
+        assert_eq!(selected_labels(&window), ["Alpha", "Charlie"]);
+        window.component.invoke_row_clicked(1, true, true);
+        assert_eq!(selected_labels(&window), ["Bravo", "Charlie"]);
+        window.component.invoke_row_clicked(0, false, false);
+        assert_eq!(selected_labels(&window), ["Alpha"]);
+    }
+
+    #[test]
+    fn selection_and_anchor_follow_torrents_when_sorting() {
+        let window = window(columns::builtin());
+        window.show_torrents(&varied_sizes());
+        window.component.invoke_row_clicked(0, false, false);
+        show(&window);
+
+        header(&window, "Size").mock_single_click(PointerEventButton::Left);
+        assert_eq!(names(&window), ["Bravo", "Charlie", "Alpha"]);
+        assert_eq!(selected_labels(&window), ["Alpha"]);
+
+        window.component.invoke_row_clicked(1, false, true);
+        assert_eq!(selected_labels(&window), ["Charlie", "Alpha"]);
+    }
+
+    #[test]
+    fn removed_torrent_is_not_selected_when_it_returns() {
+        let window = window(columns::builtin());
+        let torrents = varied_sizes();
+        window.show_torrents(&torrents);
+        window.component.invoke_row_clicked(2, false, false);
+        window.component.invoke_row_clicked(1, true, false);
+        assert_eq!(selected_labels(&window), ["Bravo", "Charlie"]);
+
+        window.show_torrents(&torrents[..2]);
+        assert_eq!(selected_labels(&window), ["Charlie"]);
+        window.show_torrents(&torrents);
+        assert_eq!(selected_labels(&window), ["Charlie"]);
+    }
+
+    #[test]
+    fn row_label_and_default_action_work_without_a_name_column() {
+        let mut columns = columns::builtin();
+        columns[0].default_visible = false;
+        let window = window(columns);
+        let [mut unnamed, named, _] = varied_sizes();
+        unnamed.status.name = None;
+        let label = unnamed.status.id.to_string();
+        window.show_torrents(&[unnamed.clone(), named.clone()]);
+        show(&window);
+
+        let row = ElementHandle::find_by_accessible_label(&window.component, &label)
+            .next()
+            .expect("unnamed row uses its ID as a label");
+        assert_eq!(row.accessible_item_selected(), Some(false));
+        row.mock_single_click(PointerEventButton::Left);
+        window.component.invoke_row_clicked(1, true, false);
+        assert_eq!(selected_labels(&window), [label.as_str(), "Alpha"]);
+        row.invoke_accessible_default_action();
+        assert_eq!(selected_labels(&window), [label.as_str()]);
+        assert_eq!(row.accessible_item_selected(), Some(true));
+
+        unnamed.status.name = Some("Charlie".into());
+        window.show_torrents(&[unnamed, named]);
+        assert_eq!(row.accessible_label().as_deref(), Some("Charlie"));
+        assert_eq!(selected_labels(&window), ["Charlie"]);
     }
 
     #[test]

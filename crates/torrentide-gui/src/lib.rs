@@ -2,6 +2,7 @@
 
 pub mod columns;
 
+mod selection;
 mod window;
 
 pub use window::{CloseError, Closer, RunError, Window};

@@ -18,6 +18,8 @@ export struct Cell {
 
 export struct TorrentRow {
     cells: [Cell],
+    label: string,
+    selected: bool,
 }
 
 global ColumnTitles {
@@ -38,6 +40,7 @@ component TableCell inherits Rectangle {
     in property <CellAlign> align;
     in property <CellKind> kind;
     in property <float> fraction;
+    in property <bool> selected;
     clip: true;
 
     if root.kind == CellKind.progress: Rectangle {
@@ -62,7 +65,7 @@ component TableCell inherits Rectangle {
         width: max(0px, parent.width - 12px);
         height: parent.height;
         text: root.text;
-        color: Palette.foreground;
+        color: root.selected ? Palette.selection-foreground : Palette.foreground;
         horizontal-alignment: root.align == CellAlign.end ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
         vertical-alignment: center;
         overflow: elide;
@@ -100,6 +103,7 @@ export component MainWindow inherits Window {
     in property <string> sort-column;
     in property <bool> sort-ascending;
     callback sort-clicked(string);
+    callback row-clicked(int, bool, bool);
     private property <length> row-height: 24px;
 
     title: @tr("Torrentide");
@@ -123,9 +127,13 @@ export component MainWindow inherits Window {
         }
 
         ListView {
-            for row in root.rows: Rectangle {
+            for row[index] in root.rows: Rectangle {
                 height: root.row-height;
+                background: row.selected ? Palette.selection-background : transparent;
                 accessible-role: list-item;
+                accessible-label: row.label;
+                accessible-item-selected: row.selected;
+                accessible-action-default => { root.row-clicked(index, false, false); }
 
                 HorizontalLayout {
                     alignment: start;
@@ -136,6 +144,15 @@ export component MainWindow inherits Window {
                         kind: root.columns[i].kind;
                         text: cell.text;
                         fraction: cell.fraction;
+                        selected: row.selected;
+                    }
+                }
+
+                TouchArea {
+                    pointer-event(event) => {
+                        if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                            root.row-clicked(index, event.modifiers.control, event.modifiers.shift);
+                        }
                     }
                 }
             }

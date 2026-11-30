@@ -1,6 +1,6 @@
 //! Column definitions, cell values, and the first-run torrent table layout.
 
-use std::{cmp::Ordering, fmt};
+use std::{borrow::Cow, cmp::Ordering, fmt};
 
 use torrentide_core::{SortDirection, TableSort, Torrent, TorrentState, TorrentStatus};
 
@@ -211,6 +211,14 @@ fn quotient(numerator: u64, denominator: u64) -> f64 {
     numerator as f64 / denominator as f64
 }
 
+pub(crate) fn torrent_label(torrent: &Torrent) -> Cow<'_, str> {
+    let status = &torrent.status;
+    status
+        .name
+        .as_deref()
+        .map_or_else(|| Cow::Owned(status.id.to_string()), Cow::Borrowed)
+}
+
 /// Returns the built-in torrent columns in their initial display order.
 #[must_use]
 pub fn builtin() -> Vec<Column> {
@@ -222,10 +230,7 @@ pub fn builtin() -> Vec<Column> {
             default_width: 300,
             min_width: 80,
             default_visible: true,
-            value: |torrent| {
-                let status = &torrent.status;
-                CellValue::Text(status.name.clone().unwrap_or_else(|| status.id.to_string()))
-            },
+            value: |torrent| CellValue::Text(torrent_label(torrent).into_owned()),
         },
         Column {
             id: ColumnId::SIZE,
