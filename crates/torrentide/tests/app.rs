@@ -16,7 +16,7 @@ use torrentide_core::{
 };
 use torrentide_gui::{
     Driver,
-    columns::{self, ColumnId},
+    columns::{self, Activity, ColumnId},
     init_testing,
 };
 use torrentide_testkit::{PAYLOAD_NAME, payload_torrent, seed};
@@ -81,6 +81,30 @@ async fn shown_rows(driver: &Driver, count: usize) -> Vec<Vec<String>> {
         let rows = driver.cell_texts().await.expect("read shown rows");
         if rows.len() == count {
             return rows;
+        }
+    }
+}
+
+async fn wait_for_state(
+    snapshots: &mut watch::Receiver<Vec<Torrent>>,
+    ready: impl Fn(&TorrentState) -> bool,
+) -> TorrentState {
+    let torrents = snapshots
+        .wait_for(
+            |torrents| matches!(torrents.as_slice(), [torrent] if ready(&torrent.status.state)),
+        )
+        .await
+        .expect("snapshot channel stayed open");
+    torrents[0].status.state.clone()
+}
+
+// A snapshot can reach the scenario before the window, whose shown state enables the toolbar.
+async fn wait_for_shown_state(driver: &Driver, ready: impl Fn(&str) -> bool) {
+    let state = column(ColumnId::STATE);
+    loop {
+        let rows = shown_rows(driver, 1).await;
+        if ready(&rows[0][state]) {
+            return;
         }
     }
 }
@@ -189,6 +213,37 @@ fn stored_torrents_follow_saved_size_sort_at_startup() {
         torrents.len() == 2
     });
     assert_eq!(names(&rows), ["b", "a"]);
+}
+
+#[test]
+fn toolbar_resumes_and_pauses_the_selected_torrent() {
+    init_testing();
+    let (root, paths) = portable_root(free_port(), None);
+    let runtime = Runtime::new().expect("test runtime");
+    let app = App::start(&paths).expect("start desktop app");
+    add_paused(app.client(), &runtime, &root, "a", 1);
+
+    run_scenario(
+        app,
+        &runtime,
+        SNAPSHOT_DEADLINE,
+        |mut snapshots, driver| async move {
+            let paused = Activity::Paused.label();
+            wait_for_state(&mut snapshots, |state| *state == TorrentState::Paused).await;
+            wait_for_shown_state(&driver, |state| state == paused).await;
+            driver.select_row("a").await.expect("select the torrent");
+            driver.click("Resume").await.expect("click Resume");
+            let state =
+                wait_for_state(&mut snapshots, |state| *state != TorrentState::Paused).await;
+            assert!(
+                matches!(state, TorrentState::Checking | TorrentState::Running),
+                "expected an active torrent after Resume, got {state:?}"
+            );
+            wait_for_shown_state(&driver, |state| state != paused).await;
+            driver.click("Pause").await.expect("click Pause");
+            wait_for_state(&mut snapshots, |state| *state == TorrentState::Paused).await;
+        },
+    );
 }
 
 #[test]

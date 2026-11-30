@@ -13,8 +13,9 @@ use tokio::sync::oneshot;
 use tokio::sync::watch;
 use torrentide_core::{SortDirection, TableSort, Torrent, TorrentId};
 
+use crate::Action;
 use crate::columns::{self, Align, CellKind, CellValue, Column, Sort, TableLayout};
-use crate::fluent::{self, Cell, ColumnSpec, MainWindow, TorrentRow};
+use crate::fluent::{self, Cell, ColumnSpec, MainWindow, ToolbarAction, TorrentRow};
 use crate::selection::{ClickMode, Selection};
 
 /// The window system could not be started or failed while running.
@@ -75,6 +76,9 @@ pub enum DriveError {
     /// No element of the requested kind has the requested accessible label.
     #[error("no element with accessible label {0:?}")]
     NotFound(String),
+    /// The matching element is disabled.
+    #[error("element with accessible label {0:?} is disabled")]
+    Disabled(String),
     /// The window or its event loop can no longer answer requests.
     #[error("the window's event loop is unavailable")]
     Unavailable,
@@ -101,8 +105,8 @@ impl Driver {
     ///
     /// # Errors
     ///
-    /// Returns [`DriveError::NotFound`] if no button matches or [`DriveError::Unavailable`]
-    /// if the window or its event loop is gone.
+    /// Returns [`DriveError::NotFound`] if no button matches, [`DriveError::Disabled`] if the
+    /// button is disabled, or [`DriveError::Unavailable`] if the window or its event loop is gone.
     pub async fn click(&self, label: &str) -> Result<(), DriveError> {
         self.activate(AccessibleRole::Button, label).await
     }
@@ -130,11 +134,16 @@ impl Driver {
     async fn activate(&self, role: AccessibleRole, label: &str) -> Result<(), DriveError> {
         let label = label.to_owned();
         self.on_ui(move |component| {
-            let element = ElementQuery::from_root(component)
+            let Some(element) = ElementQuery::from_root(component)
                 .match_accessible_role(role)
                 .match_accessible_label(label.clone())
                 .find_first()
-                .ok_or(DriveError::NotFound(label))?;
+            else {
+                return Err(DriveError::NotFound(label));
+            };
+            if element.accessible_enabled() == Some(false) {
+                return Err(DriveError::Disabled(label));
+            }
             element.invoke_accessible_default_action();
             Ok(())
         })
@@ -172,6 +181,7 @@ pub struct Window {
     columns: Vec<Column>,
     sort: ValueCell<Sort>,
     sort_changed: RefCell<Option<Box<SortChanged>>>,
+    action: RefCell<Option<Rc<ActionCallback>>>,
     rows: Rc<VecModel<TorrentRow>>,
     shown: RefCell<Vec<ShownRow>>,
     selection: RefCell<Selection>,
@@ -179,6 +189,7 @@ pub struct Window {
 }
 
 type SortChanged = dyn Fn(TableSort);
+type ActionCallback = dyn Fn(Action, Vec<TorrentId>);
 
 /// The torrent a row last displayed, so an unchanged torrent skips formatting entirely.
 struct ShownRow {
@@ -221,11 +232,21 @@ impl Window {
                     window.row_clicked(index, ClickMode::from_modifiers(control, shift));
                 }
             });
+            let action_window = RcWeak::clone(window);
+            component.on_action_clicked(move |action| {
+                if let Some(window) = action_window.upgrade() {
+                    window.action_clicked(match action {
+                        ToolbarAction::Pause => Action::Pause,
+                        ToolbarAction::Resume => Action::Resume,
+                    });
+                }
+            });
             Self {
                 component,
                 columns,
                 sort: ValueCell::new(layout.sort),
                 sort_changed: RefCell::default(),
+                action: RefCell::default(),
                 rows,
                 shown: RefCell::default(),
                 selection: RefCell::default(),
@@ -239,6 +260,31 @@ impl Window {
     /// Replaces the callback for user-initiated sort changes without reporting the current sort.
     pub fn on_sort_changed(&self, callback: impl Fn(TableSort) + 'static) {
         self.sort_changed.replace(Some(Box::new(callback)));
+    }
+
+    /// Replaces the callback for toolbar actions on eligible selected torrents in display order.
+    pub fn on_action(&self, callback: impl Fn(Action, Vec<TorrentId>) + 'static) {
+        self.action.replace(Some(Rc::new(callback)));
+    }
+
+    fn action_clicked(&self, action: Action) {
+        let ids: Vec<_> = {
+            let shown = self.shown.borrow();
+            let selection = self.selection.borrow();
+            shown
+                .iter()
+                .map(|row| &row.torrent.status)
+                .filter(|status| selection.contains(status.id) && action.applies_to(&status.state))
+                .map(|status| status.id)
+                .collect()
+        };
+        if !ids.is_empty() {
+            // The callback can re-enter the window, including replacing itself.
+            let callback = self.action.borrow().clone();
+            if let Some(callback) = callback {
+                callback(action, ids);
+            }
+        }
     }
 
     fn sort_clicked(&self, id: &str) {
@@ -288,11 +334,17 @@ impl Window {
         self.sync_rows(&shown, &selection);
     }
 
-    /// Updates row labels and selection flags, appending rows for newly shown torrents.
+    /// Syncs row labels, selection flags, and toolbar availability with the shown torrents.
     fn sync_rows(&self, shown: &[ShownRow], selection: &Selection) {
+        let mut can_pause = false;
+        let mut can_resume = false;
         for (index, row) in shown.iter().enumerate() {
             let label = columns::torrent_label(&row.torrent);
             let selected = selection.contains(row.torrent.status.id);
+            if selected {
+                can_pause |= Action::Pause.applies_to(&row.torrent.status.state);
+                can_resume |= Action::Resume.applies_to(&row.torrent.status.state);
+            }
             match self.rows.row_data(index) {
                 Some(data) if data.label.as_str() == label && data.selected == selected => {}
                 Some(mut data) => {
@@ -307,6 +359,8 @@ impl Window {
                 }),
             }
         }
+        self.component.set_can_pause(can_pause);
+        self.component.set_can_resume(can_resume);
     }
 
     /// Returns a handle for closing this window from another thread.
@@ -561,6 +615,7 @@ mod tests {
         show(window);
         let mut headers = ElementQuery::from_root(&window.component)
             .match_accessible_role(AccessibleRole::Button)
+            .match_inherits("HeaderCell")
             .find_all();
         headers.sort_by(|left, right| {
             left.absolute_position()
@@ -621,6 +676,62 @@ mod tests {
 
     fn selected_labels(window: &Window) -> Vec<String> {
         selected_rows(&window.component)
+    }
+
+    fn button(window: &Window, label: &str) -> ElementHandle {
+        ElementQuery::from_root(&window.component)
+            .match_accessible_role(AccessibleRole::Button)
+            .match_accessible_label(label)
+            .find_first()
+            .expect("toolbar button has the requested accessible label")
+    }
+
+    #[test]
+    fn toolbar_is_disabled_without_selection() {
+        let window = window(columns::builtin());
+        window.show_torrents(&[torrent("Alpha")]);
+        show(&window);
+        assert_eq!(button(&window, "Pause").accessible_enabled(), Some(false));
+        assert_eq!(button(&window, "Resume").accessible_enabled(), Some(false));
+    }
+
+    #[test]
+    fn selecting_a_paused_torrent_only_enables_resume() {
+        let window = window(columns::builtin());
+        let mut paused = torrent("Alpha");
+        paused.status.state = TorrentState::Paused;
+        window.show_torrents(&[paused]);
+        show(&window);
+        window.component.invoke_row_clicked(0, false, false);
+        assert_eq!(button(&window, "Pause").accessible_enabled(), Some(false));
+        assert_eq!(button(&window, "Resume").accessible_enabled(), Some(true));
+    }
+
+    #[test]
+    fn toolbar_actions_report_only_eligible_selected_ids() {
+        let window = window(columns::builtin());
+        let mut paused = torrent("Alpha");
+        paused.status.state = TorrentState::Paused;
+        paused.status.id = TorrentId::from_info_hash([1; 20]);
+        let running = torrent("Bravo");
+        let (paused_id, running_id) = (paused.status.id, running.status.id);
+        window.show_torrents(&[paused, running]);
+        show(&window);
+        window.component.invoke_row_clicked(0, false, false);
+        window.component.invoke_row_clicked(1, true, false);
+
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let recorded = Rc::clone(&calls);
+        window.on_action(move |action, ids| recorded.borrow_mut().push((action, ids)));
+        button(&window, "Resume").invoke_accessible_default_action();
+        button(&window, "Pause").invoke_accessible_default_action();
+        assert_eq!(
+            calls.borrow().as_slice(),
+            [
+                (Action::Resume, vec![paused_id]),
+                (Action::Pause, vec![running_id])
+            ]
+        );
     }
 
     #[test]
@@ -992,6 +1103,15 @@ mod tests {
         let driver = window.driver();
         let result = drive_window(&window, async move { driver.click("Unknown").await });
         assert!(matches!(result, Err(DriveError::NotFound(label)) if label == "Unknown"));
+    }
+
+    #[test]
+    fn driver_reports_a_disabled_button() {
+        init_testing();
+        let window = Window::new(columns::builtin(), None).expect("create test window");
+        let driver = window.driver();
+        let result = drive_window(&window, async move { driver.click("Pause").await });
+        assert!(matches!(result, Err(DriveError::Disabled(label)) if label == "Pause"));
     }
 
     #[test]

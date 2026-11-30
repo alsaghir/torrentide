@@ -2,9 +2,11 @@
 
 pub mod columns;
 
+mod actions;
 mod selection;
 mod window;
 
+pub use actions::Action;
 pub use window::{CloseError, Closer, RunError, Window};
 #[cfg(feature = "testing")]
 pub use window::{DriveError, Driver, init_testing};

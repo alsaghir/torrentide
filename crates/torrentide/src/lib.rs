@@ -5,10 +5,10 @@ use std::{cell::RefCell, fmt, io, rc::Rc, time::Duration};
 use tokio::runtime::{Builder, Runtime};
 use torrentide_core::{
     Client, ClientHandle, Database, DatabaseError, EngineError, Paths, Settings, SettingsFile,
-    SettingsFileError, TableSort, error_chain,
+    SettingsFileError, TableSort, TorrentId, error_chain,
 };
 use torrentide_engine_rqbit::RqbitEngine;
-use torrentide_gui::{RunError, Window, columns};
+use torrentide_gui::{Action, RunError, Window, columns};
 
 /// How often the client polls for torrent status.
 const TICK: Duration = Duration::from_secs(1);
@@ -84,6 +84,12 @@ impl App {
                 tracing::warn!(error = %error_chain(&error), "could not save table sort");
             }
         });
+        let client = handle.client().clone();
+        let executor = runtime.handle().clone();
+        window.on_action(move |action, ids| {
+            // The window thread must stay responsive while the client handles requests.
+            executor.spawn(apply(client.clone(), action, ids));
+        });
         Ok(Self {
             runtime,
             handle,
@@ -119,6 +125,18 @@ impl App {
     /// Panics if called from within an async runtime or if the client panicked.
     pub fn shutdown(self) {
         stop_client(&self.runtime, self.handle);
+    }
+}
+
+async fn apply(client: Client, action: Action, ids: Vec<TorrentId>) {
+    for id in ids {
+        let (result, message) = match action {
+            Action::Pause => (client.pause(id).await, "could not pause"),
+            Action::Resume => (client.resume(id).await, "could not resume"),
+        };
+        if let Err(error) = result {
+            tracing::warn!(torrent = %id, error = %error_chain(&error), "{message}");
+        }
     }
 }
 
