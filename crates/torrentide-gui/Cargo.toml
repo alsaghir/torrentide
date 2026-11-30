@@ -16,6 +16,7 @@ slint.workspace = true
 thiserror.workspace = true
 torrentide-core.workspace = true
 tokio = { workspace = true, features = ["sync"] }
+i-slint-backend-testing = { workspace = true, optional = true }
 
 [build-dependencies]
 slint-build.workspace = true
@@ -27,4 +28,4 @@ i-slint-backend-testing.workspace = true
 workspace = true
 
 [features]
-testing = []
+testing = ["dep:i-slint-backend-testing"]

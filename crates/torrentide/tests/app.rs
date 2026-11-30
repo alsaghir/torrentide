@@ -7,13 +7,18 @@ use std::time::Duration;
 
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
+use tokio::sync::watch;
 use tokio::time;
 use torrentide::App;
 use torrentide_core::{
     AddOptions, AddSource, Paths, Settings, SettingsFile, SortDirection, TableSort, Torrent,
     TorrentState,
 };
-use torrentide_gui::columns::{self, ColumnId};
+use torrentide_gui::{
+    Driver,
+    columns::{self, ColumnId},
+    init_testing,
+};
 use torrentide_testkit::{PAYLOAD_NAME, payload_torrent, seed};
 
 const SNAPSHOT_DEADLINE: Duration = Duration::from_secs(10);
@@ -66,13 +71,35 @@ fn run_until(
     deadline: Duration,
     mut ready: impl FnMut(&[Torrent]) -> bool + Send + 'static,
 ) -> Vec<Vec<String>> {
+    run_scenario(
+        app,
+        runtime,
+        deadline,
+        move |mut snapshots, _driver| async move {
+            snapshots
+                .wait_for(|torrents| ready(torrents))
+                .await
+                .expect("snapshot channel stayed open");
+        },
+    )
+}
+
+fn run_scenario<F>(
+    app: App,
+    runtime: &Runtime,
+    deadline: Duration,
+    scenario: impl FnOnce(watch::Receiver<Vec<Torrent>>, Driver) -> F,
+) -> Vec<Vec<String>>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let closer = app.window().closer();
-    let mut snapshots = app.client().snapshot();
+    let scenario = scenario(app.client().snapshot(), app.window().driver());
+    let scenario = runtime.spawn(async move { time::timeout(deadline, scenario).await });
     let waiter = runtime.spawn(async move {
-        let snapshot = time::timeout(deadline, snapshots.wait_for(|torrents| ready(torrents)))
-            .await
-            .map(|result| result.map(drop));
-        (snapshot, closer.close())
+        // Join separately so an assertion in the scenario cannot leave the window running.
+        let result = scenario.await;
+        (result, closer.close())
     });
 
     let run = app.run();
@@ -80,19 +107,22 @@ fn run_until(
     app.shutdown();
 
     run.expect("window ran");
-    let (snapshot, close) = runtime
-        .block_on(waiter)
-        .expect("snapshot task did not panic");
+    let (scenario, close) = runtime.block_on(waiter).expect("close task did not panic");
     close.expect("close request was queued");
-    snapshot
-        .expect("timed out waiting for a matching torrent snapshot")
-        .expect("snapshot channel closed");
+    scenario
+        .expect("scenario did not panic")
+        .expect("scenario met its deadline");
     rows
+}
+
+fn names(rows: &[Vec<String>]) -> Vec<&str> {
+    let name = column(ColumnId::NAME);
+    rows.iter().map(|row| row[name].as_str()).collect()
 }
 
 #[test]
 fn stored_torrent_is_shown_and_restored_after_closing() {
-    i_slint_backend_testing::init_integration_test_with_system_time();
+    init_testing();
     let (root, paths) = portable_root(free_port(), None);
     let runtime = Runtime::new().expect("test runtime");
     let app = App::start(&paths).expect("start desktop app");
@@ -119,7 +149,7 @@ fn stored_torrent_is_shown_and_restored_after_closing() {
 
 #[test]
 fn stored_torrents_follow_saved_size_sort_at_startup() {
-    i_slint_backend_testing::init_integration_test_with_system_time();
+    init_testing();
     let (root, paths) = portable_root(
         free_port(),
         Some(TableSort {
@@ -146,16 +176,60 @@ fn stored_torrents_follow_saved_size_sort_at_startup() {
     let rows = run_until(app, &runtime, SNAPSHOT_DEADLINE, |torrents| {
         torrents.len() == 2
     });
-    let names: Vec<_> = rows
-        .iter()
-        .map(|row| row[column(ColumnId::NAME)].as_str())
-        .collect();
-    assert_eq!(names, ["b", "a"]);
+    assert_eq!(names(&rows), ["b", "a"]);
+}
+
+#[test]
+fn clicked_sort_is_saved_and_restored_after_restart() {
+    init_testing();
+    let (root, paths) = portable_root(free_port(), None);
+    let runtime = Runtime::new().expect("test runtime");
+    let app = App::start(&paths).expect("start desktop app");
+    for (name, length) in [("a", 2), ("b", 1)] {
+        runtime
+            .block_on(app.client().add(
+                small_torrent(name, length),
+                AddOptions {
+                    save_path: root.path().join("downloads"),
+                    start_paused: true,
+                },
+            ))
+            .expect("add paused torrent");
+    }
+
+    run_scenario(
+        app,
+        &runtime,
+        SNAPSHOT_DEADLINE,
+        |mut snapshots, driver| async move {
+            snapshots
+                .wait_for(|torrents| torrents.len() == 2)
+                .await
+                .expect("snapshot channel stayed open");
+            // The window and the scenario can observe the snapshot in either order.
+            loop {
+                let rows = driver.cell_texts().await.expect("read initial rows");
+                if rows.len() == 2 {
+                    assert_eq!(names(&rows), ["a", "b"]);
+                    break;
+                }
+            }
+            driver.click("Size").await.expect("click the Size header");
+            let rows = driver.cell_texts().await.expect("read sorted rows");
+            assert_eq!(names(&rows), ["b", "a"]);
+        },
+    );
+
+    let app = App::start(&paths).expect("restart desktop app");
+    let rows = run_until(app, &runtime, SNAPSHOT_DEADLINE, |torrents| {
+        torrents.len() == 2
+    });
+    assert_eq!(names(&rows), ["b", "a"]);
 }
 
 #[test]
 fn download_from_a_peer_reaches_seeding() {
-    i_slint_backend_testing::init_integration_test_with_system_time();
+    init_testing();
     let port = free_port();
     let (root, paths) = portable_root(port, None);
     let runtime = Runtime::new().expect("seeder runtime");

@@ -6,6 +6,8 @@ use std::fmt::{self, Write as _};
 use std::rc::{Rc, Weak as RcWeak};
 
 use slint::{ComponentHandle, EventLoopError, Model, ModelRc, PlatformError, VecModel, Weak};
+#[cfg(any(test, feature = "testing"))]
+use tokio::sync::oneshot;
 use tokio::sync::watch;
 use torrentide_core::{SortDirection, TableSort, Torrent};
 
@@ -50,6 +52,89 @@ impl Closer {
             let _ = component.hide();
         })?;
         Ok(())
+    }
+}
+
+/// Installs the headless backend with a real-time event loop for integration tests.
+///
+/// # Panics
+///
+/// Panics if the backend has already been initialized in this process.
+#[cfg(any(test, feature = "testing"))]
+pub fn init_testing() {
+    i_slint_backend_testing::init_integration_test_with_system_time();
+}
+
+/// A request to drive the test window failed.
+#[cfg(any(test, feature = "testing"))]
+#[derive(Debug, thiserror::Error)]
+pub enum DriveError {
+    /// No element has the requested accessible label.
+    #[error("no element with accessible label {0:?}")]
+    NotFound(String),
+    /// The window or its event loop can no longer answer requests.
+    #[error("the window's event loop is unavailable")]
+    Unavailable,
+}
+
+/// A handle for interacting with a test window from any thread.
+///
+/// Requests queued after the event loop has stopped may never be answered, so await them
+/// under a deadline.
+#[cfg(any(test, feature = "testing"))]
+#[derive(Clone)]
+pub struct Driver(Weak<MainWindow>);
+
+#[cfg(any(test, feature = "testing"))]
+impl fmt::Debug for Driver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Driver").finish_non_exhaustive()
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl Driver {
+    /// Invokes the accessible default action of the first element with `label`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DriveError::NotFound`] if no element matches or [`DriveError::Unavailable`]
+    /// if the window or its event loop is gone.
+    pub async fn click(&self, label: &str) -> Result<(), DriveError> {
+        let label = label.to_owned();
+        self.on_ui(move |component| {
+            let element =
+                i_slint_backend_testing::ElementHandle::find_by_accessible_label(component, &label)
+                    .next();
+            let element = element.ok_or(DriveError::NotFound(label))?;
+            element.invoke_accessible_default_action();
+            Ok(())
+        })
+        .await?
+    }
+
+    /// Reads the displayed cell texts in row and visible column order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DriveError::Unavailable`] if the window or its event loop is gone.
+    pub async fn cell_texts(&self) -> Result<Vec<Vec<String>>, DriveError> {
+        self.on_ui(cell_texts).await
+    }
+
+    async fn on_ui<T: Send + 'static>(
+        &self,
+        request: impl FnOnce(&MainWindow) -> T + Send + 'static,
+    ) -> Result<T, DriveError> {
+        let (reply, result) = oneshot::channel();
+        self.0
+            .upgrade_in_event_loop(move |component| {
+                // The caller may have stopped waiting, and then nobody needs the answer.
+                let _ = reply.send(request(&component));
+            })
+            .map_err(|_event_loop| DriveError::Unavailable)?;
+        // A dropped window drops the queued request together with its reply sender.
+        result.await.map_err(|_closed| DriveError::Unavailable)
     }
 }
 
@@ -163,15 +248,18 @@ impl Window {
         Closer(self.component.as_weak())
     }
 
+    /// Returns a handle for driving this window from another thread.
+    #[cfg(any(test, feature = "testing"))]
+    #[must_use]
+    pub fn driver(&self) -> Driver {
+        Driver(self.component.as_weak())
+    }
+
     /// Returns the displayed cell texts in row and visible column order.
     #[cfg(any(test, feature = "testing"))]
     #[must_use]
     pub fn cell_texts(&self) -> Vec<Vec<String>> {
-        self.component
-            .get_rows()
-            .iter()
-            .map(|row| row.cells.iter().map(|cell| cell.text.to_string()).collect())
-            .collect()
+        cell_texts(&self.component)
     }
 
     /// Displays torrents in the current sort order, updating only cells whose display changes.
@@ -286,6 +374,15 @@ impl Window {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
+fn cell_texts(component: &MainWindow) -> Vec<Vec<String>> {
+    component
+        .get_rows()
+        .iter()
+        .map(|row| row.cells.iter().map(|cell| cell.text.to_string()).collect())
+        .collect()
+}
+
 #[expect(
     clippy::cast_precision_loss,
     reason = "Slint widths use f32 and logical column widths are small"
@@ -340,6 +437,8 @@ fn make_cell(text: &str, fraction: f32) -> Cell {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+
     use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
     use slint::SharedString;
     use slint::platform::PointerEventButton;
@@ -667,6 +766,55 @@ mod tests {
             .expect("close request was queued");
         window.run().unwrap();
         assert!(!timed_out.get(), "close request did not end the event loop");
+    }
+
+    fn drive_window<T: 'static>(window: &Window, scenario: impl Future<Output = T> + 'static) -> T {
+        let closer = window.closer();
+        let (send, result) = mpsc::channel();
+        let watchdog = slint::Timer::default();
+        let timed_out = Rc::new(ValueCell::new(false));
+        let expired = Rc::clone(&timed_out);
+        watchdog.start(
+            slint::TimerMode::SingleShot,
+            std::time::Duration::from_secs(5),
+            move || {
+                expired.set(true);
+                slint::quit_event_loop().expect("watchdog can quit the event loop");
+            },
+        );
+        slint::spawn_local(async move {
+            send.send(scenario.await)
+                .expect("test is waiting for the result");
+            closer.close().expect("close request was queued");
+        })
+        .expect("scenario was queued");
+
+        window.run().expect("window ran");
+        assert!(!timed_out.get(), "watchdog quit the event loop");
+        result.try_recv().expect("scenario completed")
+    }
+
+    #[test]
+    fn driver_clicks_size_while_the_event_loop_runs() {
+        init_testing();
+        let window = Window::new(columns::builtin(), None).expect("create test window");
+        window.show_torrents(&varied_sizes());
+        let driver = window.driver();
+        let rows = drive_window(&window, async move {
+            driver.click("Size").await.expect("click the Size header");
+            driver.cell_texts().await.expect("read sorted rows")
+        });
+        let names: Vec<_> = rows.iter().map(|row| row[0].as_str()).collect();
+        assert_eq!(names, ["Bravo", "Charlie", "Alpha"]);
+    }
+
+    #[test]
+    fn driver_reports_an_unknown_label() {
+        init_testing();
+        let window = Window::new(columns::builtin(), None).expect("create test window");
+        let driver = window.driver();
+        let result = drive_window(&window, async move { driver.click("Unknown").await });
+        assert!(matches!(result, Err(DriveError::NotFound(label)) if label == "Unknown"));
     }
 
     #[test]

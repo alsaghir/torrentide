@@ -5,6 +5,8 @@ pub mod columns;
 mod window;
 
 pub use window::{CloseError, Closer, RunError, Window};
+#[cfg(feature = "testing")]
+pub use window::{DriveError, Driver, init_testing};
 
 #[allow(
     trivial_numeric_casts,
