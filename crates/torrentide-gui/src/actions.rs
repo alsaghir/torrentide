@@ -1,6 +1,6 @@
 //! Torrent actions available from the toolbar.
 
-use torrentide_core::TorrentState;
+use torrentide_core::{RemoveMode, TorrentState};
 
 /// An action requested for selected torrents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9,19 +9,23 @@ pub enum Action {
     Pause,
     /// Resume a paused torrent or retry a failed one.
     Resume,
+    /// Remove the torrent, keeping or deleting its downloaded files.
+    Remove(RemoveMode),
 }
 
 impl Action {
     /// Returns whether this action can be requested for the given state.
     #[must_use]
     pub fn applies_to(self, state: &TorrentState) -> bool {
-        // Exhaustive so that a new action or state forces a decision here.
+        use TorrentState::{Checking, Failed, Paused, Running};
+
+        // Exhaustive so that a new action or state forces a decision here. librqbit rejects
+        // pausing a torrent in an error state, but resuming re-initializes it.
         match (self, state) {
-            (Self::Pause, TorrentState::Checking | TorrentState::Running)
-            // librqbit rejects pausing a torrent in an error state, but resuming re-initializes it.
-            | (Self::Resume, TorrentState::Paused | TorrentState::Failed(_)) => true,
-            (Self::Pause, TorrentState::Paused | TorrentState::Failed(_))
-            | (Self::Resume, TorrentState::Checking | TorrentState::Running) => false,
+            (Self::Pause, Checking | Running)
+            | (Self::Resume, Paused | Failed(_))
+            | (Self::Remove(_), Checking | Paused | Running | Failed(_)) => true,
+            (Self::Pause, Paused | Failed(_)) | (Self::Resume, Checking | Running) => false,
         }
     }
 }
@@ -44,6 +48,12 @@ mod tests {
                 resume,
                 "Resume: {state:?}"
             );
+            for mode in [RemoveMode::KeepFiles, RemoveMode::DeleteFiles] {
+                assert!(
+                    Action::Remove(mode).applies_to(&state),
+                    "Remove {mode:?}: {state:?}"
+                );
+            }
         }
     }
 }

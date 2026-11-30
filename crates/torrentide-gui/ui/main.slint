@@ -4,7 +4,7 @@ export enum CellAlign { start, end }
 
 export enum CellKind { text, progress }
 
-export enum ToolbarAction { pause, resume }
+export enum ToolbarAction { pause, resume, remove-keeping-files, remove-deleting-files }
 
 export struct ColumnSpec {
     id: string,
@@ -106,6 +106,7 @@ export component MainWindow inherits Window {
     in property <bool> sort-ascending;
     in property <bool> can-pause;
     in property <bool> can-resume;
+    in property <int> selected-count;
     callback sort-clicked(string);
     callback row-clicked(int, bool, bool);
     callback action-clicked(ToolbarAction);
@@ -115,6 +116,57 @@ export component MainWindow inherits Window {
     preferred-width: 900px;
     preferred-height: 600px;
     background: Palette.background;
+
+    confirm-removal := PopupWindow {
+        close-policy: no-auto-close;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+
+        Rectangle {
+            background: Palette.background;
+            border-color: Palette.foreground.with-alpha(0.35);
+            border-width: 1px;
+            border-radius: 6px;
+
+            VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+
+                Text {
+                    text: @tr("Remove {n} torrent?" | "Remove {n} torrents?" % root.selected-count);
+                    color: Palette.foreground;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    Button {
+                        text: @tr("Keep Files");
+                        enabled: root.selected-count > 0;
+                        primary: true;
+                        clicked => {
+                            root.action-clicked(ToolbarAction.remove-keeping-files);
+                            confirm-removal.close();
+                        }
+                    }
+
+                    Button {
+                        text: @tr("Delete Files");
+                        enabled: root.selected-count > 0;
+                        clicked => {
+                            root.action-clicked(ToolbarAction.remove-deleting-files);
+                            confirm-removal.close();
+                        }
+                    }
+
+                    Button {
+                        text: @tr("Cancel");
+                        clicked => { confirm-removal.close(); }
+                    }
+                }
+            }
+        }
+    }
 
     VerticalLayout {
         HorizontalLayout {
@@ -132,6 +184,12 @@ export component MainWindow inherits Window {
                 text: @tr("Resume");
                 enabled: root.can-resume;
                 clicked => { root.action-clicked(ToolbarAction.resume); }
+            }
+
+            Button {
+                text: @tr("Remove");
+                enabled: root.selected-count > 0;
+                clicked => { confirm-removal.show(); }
             }
         }
 

@@ -11,7 +11,7 @@ use slint::{ComponentHandle, EventLoopError, Model, ModelRc, PlatformError, VecM
 #[cfg(any(test, feature = "testing"))]
 use tokio::sync::oneshot;
 use tokio::sync::watch;
-use torrentide_core::{SortDirection, TableSort, Torrent, TorrentId};
+use torrentide_core::{RemoveMode, SortDirection, TableSort, Torrent, TorrentId};
 
 use crate::Action;
 use crate::columns::{self, Align, CellKind, CellValue, Column, Sort, TableLayout};
@@ -238,6 +238,10 @@ impl Window {
                     window.action_clicked(match action {
                         ToolbarAction::Pause => Action::Pause,
                         ToolbarAction::Resume => Action::Resume,
+                        ToolbarAction::RemoveKeepingFiles => Action::Remove(RemoveMode::KeepFiles),
+                        ToolbarAction::RemoveDeletingFiles => {
+                            Action::Remove(RemoveMode::DeleteFiles)
+                        }
                     });
                 }
             });
@@ -338,10 +342,12 @@ impl Window {
     fn sync_rows(&self, shown: &[ShownRow], selection: &Selection) {
         let mut can_pause = false;
         let mut can_resume = false;
+        let mut selected_count = 0usize;
         for (index, row) in shown.iter().enumerate() {
             let label = columns::torrent_label(&row.torrent);
             let selected = selection.contains(row.torrent.status.id);
             if selected {
+                selected_count += 1;
                 can_pause |= Action::Pause.applies_to(&row.torrent.status.state);
                 can_resume |= Action::Resume.applies_to(&row.torrent.status.state);
             }
@@ -361,6 +367,8 @@ impl Window {
         }
         self.component.set_can_pause(can_pause);
         self.component.set_can_resume(can_resume);
+        self.component
+            .set_selected_count(i32::try_from(selected_count).unwrap_or(i32::MAX));
     }
 
     /// Returns a handle for closing this window from another thread.
@@ -678,12 +686,15 @@ mod tests {
         selected_rows(&window.component)
     }
 
-    fn button(window: &Window, label: &str) -> ElementHandle {
+    fn find_button(window: &Window, label: &str) -> Option<ElementHandle> {
         ElementQuery::from_root(&window.component)
             .match_accessible_role(AccessibleRole::Button)
             .match_accessible_label(label)
             .find_first()
-            .expect("toolbar button has the requested accessible label")
+    }
+
+    fn button(window: &Window, label: &str) -> ElementHandle {
+        find_button(window, label).expect("button has the requested accessible label")
     }
 
     #[test]
@@ -732,6 +743,78 @@ mod tests {
                 (Action::Pause, vec![running_id])
             ]
         );
+    }
+
+    #[test]
+    fn remove_is_enabled_only_with_a_selection() {
+        let window = window(columns::builtin());
+        window.show_torrents(&[torrent("Alpha")]);
+        show(&window);
+        assert_eq!(button(&window, "Remove").accessible_enabled(), Some(false));
+        window.component.invoke_row_clicked(0, false, false);
+        assert_eq!(button(&window, "Remove").accessible_enabled(), Some(true));
+    }
+
+    #[test]
+    fn keep_files_removes_all_selected_torrents_in_display_order() {
+        let window = window(columns::builtin());
+        let mut alpha = torrent("Alpha");
+        alpha.status.id = TorrentId::from_info_hash([1; 20]);
+        let bravo = torrent("Bravo");
+        let ids = vec![alpha.status.id, bravo.status.id];
+        window.show_torrents(&[alpha, bravo]);
+        show(&window);
+        window.component.invoke_row_clicked(0, false, false);
+        window.component.invoke_row_clicked(1, true, false);
+
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let recorded = Rc::clone(&calls);
+        window.on_action(move |action, ids| recorded.borrow_mut().push((action, ids)));
+        button(&window, "Remove").invoke_accessible_default_action();
+        assert!(
+            calls.borrow().is_empty(),
+            "opening must not remove torrents"
+        );
+        button(&window, "Keep Files").invoke_accessible_default_action();
+        assert_eq!(
+            calls.borrow().as_slice(),
+            [(Action::Remove(RemoveMode::KeepFiles), ids)]
+        );
+        assert!(find_button(&window, "Keep Files").is_none());
+    }
+
+    #[test]
+    fn delete_files_requests_removal_with_file_deletion() {
+        let window = window(columns::builtin());
+        let alpha = torrent("Alpha");
+        let id = alpha.status.id;
+        window.show_torrents(&[alpha]);
+        show(&window);
+        window.component.invoke_row_clicked(0, false, false);
+
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let recorded = Rc::clone(&calls);
+        window.on_action(move |action, ids| recorded.borrow_mut().push((action, ids)));
+        button(&window, "Remove").invoke_accessible_default_action();
+        button(&window, "Delete Files").invoke_accessible_default_action();
+        assert_eq!(
+            calls.borrow().as_slice(),
+            [(Action::Remove(RemoveMode::DeleteFiles), vec![id])]
+        );
+        assert!(find_button(&window, "Delete Files").is_none());
+    }
+
+    #[test]
+    fn cancel_closes_removal_confirmation_without_an_action() {
+        let window = window(columns::builtin());
+        window.show_torrents(&[torrent("Alpha")]);
+        show(&window);
+        window.component.invoke_row_clicked(0, false, false);
+        window.on_action(|action, ids| panic!("unexpected action {action:?} for {ids:?}"));
+
+        button(&window, "Remove").invoke_accessible_default_action();
+        button(&window, "Cancel").invoke_accessible_default_action();
+        assert!(find_button(&window, "Cancel").is_none());
     }
 
     #[test]

@@ -11,8 +11,8 @@ use tokio::sync::watch;
 use tokio::time;
 use torrentide::App;
 use torrentide_core::{
-    AddOptions, AddSource, Client, Paths, Settings, SettingsFile, SortDirection, TableSort,
-    Torrent, TorrentId, TorrentState,
+    AddOptions, AddSource, Client, Paths, RemoveMode, Settings, SettingsFile, SortDirection,
+    TableSort, Torrent, TorrentId, TorrentState,
 };
 use torrentide_gui::{
     Driver,
@@ -243,6 +243,71 @@ fn toolbar_resumes_and_pauses_the_selected_torrent() {
             driver.click("Pause").await.expect("click Pause");
             wait_for_state(&mut snapshots, |state| *state == TorrentState::Paused).await;
         },
+    );
+}
+
+#[test]
+fn toolbar_removes_the_torrent_and_keeps_its_files() {
+    remove_from_toolbar(RemoveMode::KeepFiles);
+}
+
+#[test]
+fn toolbar_removes_the_torrent_and_deletes_its_files() {
+    remove_from_toolbar(RemoveMode::DeleteFiles);
+}
+
+fn remove_from_toolbar(mode: RemoveMode) {
+    init_testing();
+    let (root, paths) = portable_root(free_port(), None);
+    let runtime = Runtime::new().expect("test runtime");
+    let app = App::start(&paths).expect("start desktop app");
+    add_paused(app.client(), &runtime, &root, "a", 1);
+    let payload = root.path().join("downloads").join("a");
+    let before_removal = payload.clone();
+    let choice = match mode {
+        RemoveMode::KeepFiles => "Keep Files",
+        RemoveMode::DeleteFiles => "Delete Files",
+    };
+
+    let rows = run_scenario(
+        app,
+        &runtime,
+        SNAPSHOT_DEADLINE,
+        move |mut snapshots, driver| async move {
+            wait_for_state(&mut snapshots, |state| *state == TorrentState::Paused).await;
+            assert!(
+                before_removal.exists(),
+                "initial check created the payload file"
+            );
+            shown_rows(&driver, 1).await;
+            driver.select_row("a").await.expect("select the torrent");
+            driver
+                .click("Remove")
+                .await
+                .expect("open removal confirmation");
+            driver.click(choice).await.expect("confirm removal");
+            snapshots
+                .wait_for(Vec::is_empty)
+                .await
+                .expect("snapshot channel stayed open");
+            shown_rows(&driver, 0).await;
+        },
+    );
+    assert!(
+        rows.is_empty(),
+        "the removed torrent should no longer be shown"
+    );
+    assert_eq!(
+        payload.try_exists().expect("check payload after removal"),
+        mode == RemoveMode::KeepFiles,
+        "payload after {choice}"
+    );
+
+    let app = App::start(&paths).expect("restart desktop app");
+    let rows = run_until(app, &runtime, SNAPSHOT_DEADLINE, |_| true);
+    assert!(
+        rows.is_empty(),
+        "the removed torrent should not be restored"
     );
 }
 

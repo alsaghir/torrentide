@@ -133,6 +133,7 @@ async fn apply(client: Client, action: Action, ids: Vec<TorrentId>) {
         let (result, message) = match action {
             Action::Pause => (client.pause(id).await, "could not pause"),
             Action::Resume => (client.resume(id).await, "could not resume"),
+            Action::Remove(mode) => (client.remove(id, mode).await, "could not remove"),
         };
         if let Err(error) = result {
             tracing::warn!(torrent = %id, error = %error_chain(&error), "{message}");
