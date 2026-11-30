@@ -6,7 +6,9 @@ use std::fmt::{self, Write as _};
 use std::rc::{Rc, Weak as RcWeak};
 
 #[cfg(any(test, feature = "testing"))]
-use i_slint_backend_testing::{AccessibleRole, ElementQuery};
+use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
+#[cfg(any(test, feature = "testing"))]
+use slint::platform::PointerEventButton;
 use slint::{ComponentHandle, EventLoopError, Model, ModelRc, PlatformError, VecModel, Weak};
 #[cfg(any(test, feature = "testing"))]
 use tokio::sync::oneshot;
@@ -121,6 +123,53 @@ impl Driver {
         self.activate(AccessibleRole::ListItem, label).await
     }
 
+    /// Opens the context menu for the scrolled-into-view row labelled `label`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DriveError::NotFound`] if no shown row matches or [`DriveError::Unavailable`]
+    /// if the window or its event loop is gone.
+    pub async fn open_row_menu(&self, label: &str) -> Result<(), DriveError> {
+        let label = label.to_owned();
+        self.on_ui(move |component| {
+            let Some(element) = find_labelled(component, AccessibleRole::ListItem, &label) else {
+                return Err(DriveError::NotFound(label));
+            };
+            element.mock_single_click(PointerEventButton::Right);
+            Ok(())
+        })
+        .await?
+    }
+
+    /// Clicks the item with `title` in the open context menu.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DriveError::NotFound`] if no open menu has that item, [`DriveError::Disabled`]
+    /// if the item is disabled, or [`DriveError::Unavailable`] if the window or its event loop
+    /// is gone.
+    pub async fn click_menu_item(&self, title: &str) -> Result<(), DriveError> {
+        let title = title.to_owned();
+        self.on_ui(move |component| {
+            let find_item = || {
+                ElementQuery::from_root(component)
+                    .match_id("MenuItemBase::label")
+                    .match_accessible_label(title.as_str())
+                    .find_first()
+            };
+            let Some(element) = find_item() else {
+                return Err(DriveError::NotFound(title));
+            };
+            element.mock_single_click(PointerEventButton::Left);
+            // Only activation dismisses the menu; a disabled item ignores the click.
+            if find_item().is_some() {
+                return Err(DriveError::Disabled(title));
+            }
+            Ok(())
+        })
+        .await?
+    }
+
     /// Reads the labels of the selected rows in display order.
     ///
     /// # Errors
@@ -130,15 +179,10 @@ impl Driver {
         self.on_ui(selected_rows).await
     }
 
-    // Matching the role skips cell texts, which can carry the same label as their row.
     async fn activate(&self, role: AccessibleRole, label: &str) -> Result<(), DriveError> {
         let label = label.to_owned();
         self.on_ui(move |component| {
-            let Some(element) = ElementQuery::from_root(component)
-                .match_accessible_role(role)
-                .match_accessible_label(label.clone())
-                .find_first()
-            else {
+            let Some(element) = find_labelled(component, role, &label) else {
                 return Err(DriveError::NotFound(label));
             };
             if element.accessible_enabled() == Some(false) {
@@ -173,6 +217,19 @@ impl Driver {
         // A dropped window drops the queued request together with its reply sender.
         result.await.map_err(|_closed| DriveError::Unavailable)
     }
+}
+
+#[cfg(any(test, feature = "testing"))]
+fn find_labelled(
+    component: &MainWindow,
+    role: AccessibleRole,
+    label: &str,
+) -> Option<ElementHandle> {
+    // Matching the role skips cell texts, which can carry the same label as their row.
+    ElementQuery::from_root(component)
+        .match_accessible_role(role)
+        .match_accessible_label(label)
+        .find_first()
 }
 
 /// Displays torrent snapshots in a single-threaded Slint window.
@@ -230,6 +287,12 @@ impl Window {
             component.on_row_clicked(move |index, control, shift| {
                 if let Some(window) = row_window.upgrade() {
                     window.row_clicked(index, ClickMode::from_modifiers(control, shift));
+                }
+            });
+            let menu_window = RcWeak::clone(window);
+            component.on_row_menu_requested(move |index| {
+                if let Some(window) = menu_window.upgrade() {
+                    window.row_menu_requested(index);
                 }
             });
             let action_window = RcWeak::clone(window);
@@ -336,6 +399,21 @@ impl Window {
         let mut selection = self.selection.borrow_mut();
         selection.click(&shown_ids(&shown), index, mode);
         self.sync_rows(&shown, &selection);
+    }
+
+    fn row_menu_requested(&self, index: i32) {
+        let Ok(index) = usize::try_from(index) else {
+            return;
+        };
+        let shown = self.shown.borrow();
+        let Some(row) = shown.get(index) else {
+            return;
+        };
+        let mut selection = self.selection.borrow_mut();
+        if !selection.contains(row.torrent.status.id) {
+            selection.click(&shown_ids(&shown), index, ClickMode::Replace);
+            self.sync_rows(&shown, &selection);
+        }
     }
 
     /// Syncs row labels, selection flags, and toolbar availability with the shown torrents.
@@ -583,9 +661,7 @@ fn make_cell(text: &str, fraction: f32) -> Cell {
 mod tests {
     use std::sync::mpsc;
 
-    use i_slint_backend_testing::ElementHandle;
     use slint::SharedString;
-    use slint::platform::PointerEventButton;
     use torrentide_core::{TorrentState, TorrentStatus};
 
     use super::*;
@@ -687,10 +763,7 @@ mod tests {
     }
 
     fn find_button(window: &Window, label: &str) -> Option<ElementHandle> {
-        ElementQuery::from_root(&window.component)
-            .match_accessible_role(AccessibleRole::Button)
-            .match_accessible_label(label)
-            .find_first()
+        find_labelled(&window.component, AccessibleRole::Button, label)
     }
 
     fn button(window: &Window, label: &str) -> ElementHandle {
@@ -1177,6 +1250,100 @@ mod tests {
             driver.selected_rows().await.expect("read selected rows")
         });
         assert_eq!(selected, ["Bravo"]);
+    }
+
+    #[test]
+    fn row_menu_on_an_unselected_row_replaces_selection() {
+        init_testing();
+        let window = Window::new(columns::builtin(), None).expect("create test window");
+        window.show_torrents(&varied_sizes());
+        let driver = window.driver();
+        let selected = drive_window(&window, async move {
+            driver.select_row("Alpha").await.expect("select Alpha");
+            driver.open_row_menu("Bravo").await.expect("open row menu");
+            driver.selected_rows().await.expect("read selected rows")
+        });
+        assert_eq!(selected, ["Bravo"]);
+    }
+
+    #[test]
+    fn row_menu_on_a_selected_row_preserves_multi_selection() {
+        init_testing();
+        let window = Window::new(columns::builtin(), None).expect("create test window");
+        window.show_torrents(&varied_sizes());
+        window.component.invoke_row_clicked(0, false, false);
+        window.component.invoke_row_clicked(1, true, false);
+        let driver = window.driver();
+        let selected = drive_window(&window, async move {
+            driver.open_row_menu("Bravo").await.expect("open row menu");
+            driver.selected_rows().await.expect("read selected rows")
+        });
+        assert_eq!(selected, ["Alpha", "Bravo"]);
+    }
+
+    #[test]
+    fn row_menu_pause_targets_eligible_selected_rows_and_closes() {
+        init_testing();
+        let window = Window::new(columns::builtin(), None).expect("create test window");
+        let [charlie, mut alpha, bravo] = varied_sizes();
+        alpha.status.state = TorrentState::Paused;
+        let running_ids = vec![bravo.status.id, charlie.status.id];
+        window.show_torrents(&[alpha, bravo, charlie]);
+        window.component.invoke_row_clicked(0, false, false);
+        window.component.invoke_row_clicked(2, false, true);
+
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let recorded = Rc::clone(&calls);
+        window.on_action(move |action, ids| recorded.borrow_mut().push((action, ids)));
+        let driver = window.driver();
+        let result = drive_window(&window, async move {
+            driver.open_row_menu("Alpha").await.expect("open row menu");
+            driver.click_menu_item("Pause").await.expect("click Pause");
+            driver.click_menu_item("Pause").await
+        });
+        assert!(matches!(result, Err(DriveError::NotFound(title)) if title == "Pause"));
+        assert_eq!(calls.borrow().as_slice(), [(Action::Pause, running_ids)]);
+    }
+
+    #[test]
+    fn row_menu_disabled_item_stays_open_without_emitting_an_action() {
+        init_testing();
+        let window = Window::new(columns::builtin(), None).expect("create test window");
+        window.show_torrents(&[torrent("Alpha")]);
+        window.on_action(|action, ids| panic!("unexpected action {action:?} for {ids:?}"));
+        let driver = window.driver();
+        let result = drive_window(&window, async move {
+            driver.open_row_menu("Alpha").await.expect("open row menu");
+            driver.click_menu_item("Resume").await
+        });
+        assert!(matches!(result, Err(DriveError::Disabled(title)) if title == "Resume"));
+    }
+
+    #[test]
+    fn row_menu_remove_requires_confirmation_and_keeps_files() {
+        init_testing();
+        let window = Window::new(columns::builtin(), None).expect("create test window");
+        let alpha = torrent("Alpha");
+        let id = alpha.status.id;
+        window.show_torrents(&[alpha]);
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let recorded = Rc::clone(&calls);
+        window.on_action(move |action, ids| recorded.borrow_mut().push((action, ids)));
+        let recorded = Rc::clone(&calls);
+        let driver = window.driver();
+        drive_window(&window, async move {
+            driver.open_row_menu("Alpha").await.expect("open row menu");
+            driver
+                .click_menu_item("Remove…")
+                .await
+                .expect("open removal confirmation");
+            assert!(recorded.borrow().is_empty(), "removal needs confirmation");
+            driver.click("Keep Files").await.expect("keep files");
+        });
+        assert_eq!(
+            calls.borrow().as_slice(),
+            [(Action::Remove(RemoveMode::KeepFiles), vec![id])]
+        );
     }
 
     #[test]

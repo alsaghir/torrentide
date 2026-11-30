@@ -247,6 +247,41 @@ fn toolbar_resumes_and_pauses_the_selected_torrent() {
 }
 
 #[test]
+fn row_menu_resumes_and_pauses_the_torrent() {
+    init_testing();
+    let (root, paths) = portable_root(free_port(), None);
+    let runtime = Runtime::new().expect("test runtime");
+    let app = App::start(&paths).expect("start desktop app");
+    add_paused(app.client(), &runtime, &root, "a", 1);
+
+    run_scenario(
+        app,
+        &runtime,
+        SNAPSHOT_DEADLINE,
+        |mut snapshots, driver| async move {
+            let paused = Activity::Paused.label();
+            wait_for_state(&mut snapshots, |state| *state == TorrentState::Paused).await;
+            wait_for_shown_state(&driver, |state| state == paused).await;
+            driver.open_row_menu("a").await.expect("open row menu");
+            driver
+                .click_menu_item("Resume")
+                .await
+                .expect("click Resume");
+            let state =
+                wait_for_state(&mut snapshots, |state| *state != TorrentState::Paused).await;
+            assert!(
+                matches!(state, TorrentState::Checking | TorrentState::Running),
+                "expected an active torrent after Resume, got {state:?}"
+            );
+            wait_for_shown_state(&driver, |state| state != paused).await;
+            driver.open_row_menu("a").await.expect("reopen row menu");
+            driver.click_menu_item("Pause").await.expect("click Pause");
+            wait_for_state(&mut snapshots, |state| *state == TorrentState::Paused).await;
+        },
+    );
+}
+
+#[test]
 fn toolbar_removes_the_torrent_and_keeps_its_files() {
     remove_from_toolbar(RemoveMode::KeepFiles);
 }

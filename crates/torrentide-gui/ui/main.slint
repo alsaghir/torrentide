@@ -109,6 +109,7 @@ export component MainWindow inherits Window {
     in property <int> selected-count;
     callback sort-clicked(string);
     callback row-clicked(int, bool, bool);
+    callback row-menu-requested(int);
     callback action-clicked(ToolbarAction);
     private property <length> row-height: 24px;
 
@@ -229,10 +230,42 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                TouchArea {
-                    pointer-event(event) => {
-                        if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
-                            root.row-clicked(index, event.modifiers.control, event.modifiers.shift);
+                menu := ContextMenuArea {
+                    // Show programmatically because an enabled area intercepts right presses before the TouchArea.
+                    enabled: false;
+                    width: parent.width;
+                    height: parent.height;
+
+                    TouchArea {
+                        width: parent.width;
+                        height: parent.height;
+                        pointer-event(event) => {
+                            if event.kind == PointerEventKind.down {
+                                if event.button == PointerEventButton.left {
+                                    root.row-clicked(index, event.modifiers.control, event.modifiers.shift);
+                                } else if event.button == PointerEventButton.right {
+                                    root.row-menu-requested(index);
+                                    menu.show({ x: self.mouse-x, y: self.mouse-y });
+                                }
+                            }
+                        }
+                    }
+
+                    Menu {
+                        MenuItem {
+                            title: @tr("Pause");
+                            enabled: root.can-pause;
+                            activated => { root.action-clicked(ToolbarAction.pause); }
+                        }
+                        MenuItem {
+                            title: @tr("Resume");
+                            enabled: root.can-resume;
+                            activated => { root.action-clicked(ToolbarAction.resume); }
+                        }
+                        MenuItem {
+                            title: @tr("Remove…");
+                            enabled: root.selected-count > 0;
+                            activated => { confirm-removal.show(); }
                         }
                     }
                 }
