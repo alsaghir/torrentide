@@ -4,7 +4,7 @@ use std::{cell::RefCell, fmt, io, rc::Rc, time::Duration};
 
 use tokio::runtime::{Builder, Runtime};
 use torrentide_core::{
-    ClientHandle, Database, DatabaseError, EngineError, Paths, Settings, SettingsFile,
+    Client, ClientHandle, Database, DatabaseError, EngineError, Paths, Settings, SettingsFile,
     SettingsFileError, TableSort, error_chain,
 };
 use torrentide_engine_rqbit::RqbitEngine;
@@ -36,7 +36,7 @@ pub enum StartError {
 /// A desktop window and its running torrent client.
 pub struct App {
     runtime: Runtime,
-    client: ClientHandle<RqbitEngine>,
+    handle: ClientHandle<RqbitEngine>,
     window: Rc<Window>,
 }
 
@@ -67,11 +67,11 @@ impl App {
             .enable_all()
             .build()
             .map_err(StartError::Runtime)?;
-        let client = runtime.block_on(start_client(paths, &settings))?;
-        let window = match start_window(&client, settings.table.sort.as_ref()) {
+        let handle = runtime.block_on(start_client(paths, &settings))?;
+        let window = match start_window(handle.client(), settings.table.sort.as_ref()) {
             Ok(window) => window,
             Err(error) => {
-                stop_client(&runtime, client);
+                stop_client(&runtime, handle);
                 return Err(error.into());
             }
         };
@@ -86,7 +86,7 @@ impl App {
         });
         Ok(Self {
             runtime,
-            client,
+            handle,
             window,
         })
     }
@@ -99,8 +99,8 @@ impl App {
 
     /// Returns the running client, for example to add torrents.
     #[must_use]
-    pub fn client(&self) -> &ClientHandle<RqbitEngine> {
-        &self.client
+    pub fn client(&self) -> &Client {
+        self.handle.client()
     }
 
     /// Shows the window and runs its event loop until it closes.
@@ -118,7 +118,7 @@ impl App {
     ///
     /// Panics if called from within an async runtime or if the client panicked.
     pub fn shutdown(self) {
-        stop_client(&self.runtime, self.client);
+        stop_client(&self.runtime, self.handle);
     }
 }
 
@@ -132,15 +132,12 @@ async fn start_client(
     Ok(ClientHandle::spawn(engine, database, TICK)?)
 }
 
-fn start_window(
-    client: &ClientHandle<RqbitEngine>,
-    saved_sort: Option<&TableSort>,
-) -> Result<Rc<Window>, RunError> {
+fn start_window(client: &Client, saved_sort: Option<&TableSort>) -> Result<Rc<Window>, RunError> {
     let window = Window::new(columns::builtin(), saved_sort)?;
     window.follow(client.snapshot())?;
     Ok(window)
 }
 
-fn stop_client(runtime: &Runtime, client: ClientHandle<RqbitEngine>) {
-    runtime.block_on(async { client.shutdown().await.stop().await });
+fn stop_client(runtime: &Runtime, handle: ClientHandle<RqbitEngine>) {
+    runtime.block_on(async { handle.shutdown().await.stop().await });
 }

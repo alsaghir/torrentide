@@ -1,4 +1,4 @@
-//! The actor that owns the engine; callers reach it only through a [`ClientHandle`].
+//! The actor that owns the engine and the [`Client`] used to reach it.
 
 use std::{
     collections::HashMap,
@@ -22,18 +22,20 @@ const COMMAND_CAPACITY: usize = 32;
 /// Bounds the upload accounting a crash can lose to a minute between successful saves.
 const SAVE_INTERVAL: Duration = Duration::from_secs(60);
 
-/// While a handle exists the actor stops only by panicking, so this is the only failure.
 const ACTOR_PANICKED: &str = "the client actor panicked";
 
 type Reply<T> = oneshot::Sender<Result<T, ClientError>>;
 
-/// Why a [`ClientHandle`] call failed.
+/// Why a [`Client`] request failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
     #[error(transparent)]
     Engine(#[from] EngineError),
     #[error(transparent)]
     Database(#[from] DatabaseError),
+    /// The client actor has stopped, for example after shutdown.
+    #[error("the torrent client has stopped")]
+    Stopped,
 }
 
 #[derive(Debug)]
@@ -154,15 +156,16 @@ impl Uploads {
     }
 }
 
-/// Runs an engine on its own task, keeps the database in step with it and publishes its
-/// torrents.
+/// Owns the client actor and can stop it to recover the engine.
+///
+/// The actor runs the engine on its own task, keeps the database in step with it and
+/// publishes its torrents.
 ///
 /// Rows are written before an add and after a remove, so a failure or crash in between leaves
 /// at most a row without a torrent, which nothing reads and the next reconcile deletes.
 #[derive(Debug)]
 pub struct ClientHandle<E> {
-    commands: mpsc::Sender<Command>,
-    snapshot: watch::Receiver<Vec<Torrent>>,
+    client: Client,
     actor: JoinHandle<E>,
 }
 
@@ -184,12 +187,38 @@ impl<E: Engine> ClientHandle<E> {
         let (publisher, snapshot) = watch::channel(uploads.snapshot(&engine));
         let actor = tokio::spawn(run(engine, database, tick, receiver, publisher, uploads));
         Ok(Self {
-            commands,
-            snapshot,
+            client: Client { commands, snapshot },
             actor,
         })
     }
 
+    /// Returns the client for sending requests and watching snapshots.
+    #[must_use]
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    /// Stops the actor and returns the engine, so the caller can shut the engine down. The
+    /// actor attempts to save outstanding upload totals before closing the database.
+    ///
+    /// # Panics
+    ///
+    /// If the actor panicked.
+    pub async fn shutdown(self) -> E {
+        // Sending fails only if the actor has ended already; joining it reports why.
+        let _ = self.client.commands.send(Command::Shutdown).await;
+        self.actor.await.expect(ACTOR_PANICKED)
+    }
+}
+
+/// A cloneable handle for sending requests to the client actor and watching its snapshots.
+#[derive(Clone, Debug)]
+pub struct Client {
+    commands: mpsc::Sender<Command>,
+    snapshot: watch::Receiver<Vec<Torrent>>,
+}
+
+impl Client {
     /// The engine's torrents as last published; `changed()` wakes only when they differ.
     #[must_use]
     pub fn snapshot(&self) -> watch::Receiver<Vec<Torrent>> {
@@ -203,10 +232,7 @@ impl<E: Engine> ClientHandle<E> {
     ///
     /// [`ClientError::Database`] if the row cannot be written; the engine is not called.
     /// [`ClientError::Engine`] with the engine's error, unchanged.
-    ///
-    /// # Panics
-    ///
-    /// If the actor panicked.
+    /// [`ClientError::Stopped`] if the actor has stopped without answering.
     pub async fn add(
         &self,
         source: AddSource,
@@ -225,10 +251,7 @@ impl<E: Engine> ClientHandle<E> {
     /// # Errors
     ///
     /// [`ClientError::Engine`] with the engine's error, unchanged.
-    ///
-    /// # Panics
-    ///
-    /// If the actor panicked.
+    /// [`ClientError::Stopped`] if the actor has stopped without answering.
     pub async fn pause(&self, id: TorrentId) -> Result<(), ClientError> {
         self.request(|reply| Request::Pause { id, reply }).await
     }
@@ -238,10 +261,7 @@ impl<E: Engine> ClientHandle<E> {
     /// # Errors
     ///
     /// [`ClientError::Engine`] with the engine's error, unchanged.
-    ///
-    /// # Panics
-    ///
-    /// If the actor panicked.
+    /// [`ClientError::Stopped`] if the actor has stopped without answering.
     pub async fn resume(&self, id: TorrentId) -> Result<(), ClientError> {
         self.request(|reply| Request::Resume { id, reply }).await
     }
@@ -254,25 +274,10 @@ impl<E: Engine> ClientHandle<E> {
     /// [`ClientError::Engine`] with the engine's error, unchanged; the row is kept.
     /// [`ClientError::Database`] if the row cannot be deleted. The torrent is removed already;
     /// the next reconcile deletes its row.
-    ///
-    /// # Panics
-    ///
-    /// If the actor panicked.
+    /// [`ClientError::Stopped`] if the actor has stopped without answering.
     pub async fn remove(&self, id: TorrentId, mode: RemoveMode) -> Result<(), ClientError> {
         self.request(|reply| Request::Remove { id, mode, reply })
             .await
-    }
-
-    /// Stops the actor and returns the engine, so the caller can shut the engine down. The
-    /// actor attempts to save outstanding upload totals before closing the database.
-    ///
-    /// # Panics
-    ///
-    /// If the actor panicked.
-    pub async fn shutdown(self) -> E {
-        // Sending fails only if the actor has ended already; joining it reports why.
-        let _ = self.commands.send(Command::Shutdown).await;
-        self.actor.await.expect(ACTOR_PANICKED)
     }
 
     async fn request<T>(
@@ -283,8 +288,8 @@ impl<E: Engine> ClientHandle<E> {
         self.commands
             .send(Command::Engine(request(reply)))
             .await
-            .expect(ACTOR_PANICKED);
-        result.await.expect(ACTOR_PANICKED)
+            .map_err(|_closed| ClientError::Stopped)?;
+        result.await.map_err(|_closed| ClientError::Stopped)?
     }
 }
 

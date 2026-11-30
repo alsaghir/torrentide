@@ -151,7 +151,7 @@ fn options(save_path: &str) -> AddOptions {
 
 struct Fixture {
     engine: SharedEngine,
-    client: ClientHandle<SharedEngine>,
+    handle: ClientHandle<SharedEngine>,
     paths: Paths,
     _root: tempfile::TempDir,
 }
@@ -169,7 +169,7 @@ impl Fixture {
     }
 
     fn published(&self) -> Vec<Torrent> {
-        self.client.snapshot().borrow().clone()
+        self.handle.client().snapshot().borrow().clone()
     }
 }
 
@@ -182,10 +182,10 @@ fn spawn_with_rows(torrents: Vec<TorrentStatus>, rows: &[TorrentId]) -> Fixture 
         database.insert_torrent(row, 0).unwrap();
     }
     let engine = SharedEngine(Arc::new(Mutex::new(torrents)));
-    let client = ClientHandle::spawn(engine.clone(), database, TICK).unwrap();
+    let handle = ClientHandle::spawn(engine.clone(), database, TICK).unwrap();
     Fixture {
         engine,
-        client,
+        handle,
         paths,
         _root: root,
     }
@@ -212,7 +212,7 @@ async fn spawn_gives_each_engine_torrent_a_row_and_drops_stale_rows() {
 #[tokio::test(start_paused = true)]
 async fn a_changed_engine_list_is_published_on_the_next_tick() {
     let fixture = spawn(vec![status(1, TorrentState::Running)]);
-    let mut snapshot = fixture.client.snapshot();
+    let mut snapshot = fixture.handle.client().snapshot();
     let start = Instant::now();
 
     fixture
@@ -239,7 +239,7 @@ async fn a_changed_engine_list_is_published_on_the_next_tick() {
 #[tokio::test(start_paused = true)]
 async fn an_unchanged_engine_list_wakes_no_one() {
     let fixture = spawn(vec![status(1, TorrentState::Running)]);
-    let mut snapshot = fixture.client.snapshot();
+    let mut snapshot = fixture.handle.client().snapshot();
 
     let woken = time::timeout(TICK * 3, snapshot.changed()).await;
 
@@ -252,7 +252,8 @@ async fn an_added_torrent_is_published_before_add_returns() {
     let start = Instant::now();
 
     let added = fixture
-        .client
+        .handle
+        .client()
         .add(torrent_file(1), options(""))
         .await
         .unwrap();
@@ -267,7 +268,8 @@ async fn an_added_torrent_has_a_row_when_add_returns() {
     let fixture = spawn(Vec::new());
 
     fixture
-        .client
+        .handle
+        .client()
         .add(torrent_file(1), options(""))
         .await
         .unwrap();
@@ -280,7 +282,8 @@ async fn a_failed_add_leaves_no_row() {
     let fixture = spawn(Vec::new());
 
     let error = fixture
-        .client
+        .handle
+        .client()
         .add(torrent_file(1), options(UNWRITABLE))
         .await
         .unwrap_err();
@@ -304,7 +307,8 @@ async fn adding_a_torrent_the_engine_has_keeps_its_row() {
         .push(status(1, TorrentState::Running));
 
     let error = fixture
-        .client
+        .handle
+        .client()
         .add(torrent_file(1), options(""))
         .await
         .unwrap_err();
@@ -319,11 +323,12 @@ async fn adding_a_torrent_the_engine_has_keeps_its_row() {
 #[tokio::test(start_paused = true)]
 async fn pause_and_resume_are_published_before_they_return() {
     let fixture = spawn(vec![status(1, TorrentState::Running)]);
+    let client = fixture.handle.client().clone();
 
-    fixture.client.pause(id(1)).await.unwrap();
+    client.pause(id(1)).await.unwrap();
     assert_eq!(fixture.published(), vec![torrent(1, TorrentState::Paused)]);
 
-    fixture.client.resume(id(1)).await.unwrap();
+    client.resume(id(1)).await.unwrap();
     assert_eq!(fixture.published(), vec![torrent(1, TorrentState::Running)]);
 }
 
@@ -335,7 +340,8 @@ async fn a_removed_torrent_is_gone_from_the_snapshot_when_remove_returns() {
     ]);
 
     fixture
-        .client
+        .handle
+        .client()
         .remove(id(1), RemoveMode::KeepFiles)
         .await
         .unwrap();
@@ -351,7 +357,8 @@ async fn a_removed_torrent_loses_its_row() {
     ]);
 
     fixture
-        .client
+        .handle
+        .client()
         .remove(id(1), RemoveMode::KeepFiles)
         .await
         .unwrap();
@@ -363,7 +370,7 @@ async fn a_removed_torrent_loses_its_row() {
 async fn engine_errors_reach_the_caller() {
     let fixture = spawn(Vec::new());
 
-    let error = fixture.client.pause(id(9)).await.unwrap_err();
+    let error = fixture.handle.client().pause(id(9)).await.unwrap_err();
 
     assert!(
         matches!(error, ClientError::Engine(EngineError::UnknownTorrent(unknown)) if unknown == id(9)),
@@ -375,15 +382,26 @@ async fn engine_errors_reach_the_caller() {
 async fn shutdown_returns_the_engine() {
     let fixture = spawn(vec![status(1, TorrentState::Running)]);
 
-    let engine = fixture.client.shutdown().await;
+    let engine = fixture.handle.shutdown().await;
 
     assert_eq!(engine.snapshot(), vec![status(1, TorrentState::Running)]);
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_client_clone_returns_stopped_after_shutdown() {
+    let fixture = spawn(vec![status(1, TorrentState::Running)]);
+    let client = fixture.handle.client().clone();
+
+    fixture.handle.shutdown().await;
+
+    let error = client.pause(id(1)).await.unwrap_err();
+    assert!(matches!(error, ClientError::Stopped), "{error:?}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn lifetime_uploads_survive_an_engine_counter_reset_between_polls() {
     let fixture = spawn(vec![status(1, TorrentState::Running)]);
-    let mut snapshot = fixture.client.snapshot();
+    let mut snapshot = fixture.handle.client().snapshot();
 
     for (session, lifetime) in [(100, 100), (30, 130)] {
         fixture.engine.set_session_uploaded(id(1), session);
@@ -403,8 +421,8 @@ async fn pausing_keeps_uploads_made_since_the_last_poll() {
     let start = Instant::now();
 
     fixture.engine.set_session_uploaded(id(1), 100);
-    fixture.client.pause(id(1)).await.unwrap();
-    fixture.client.resume(id(1)).await.unwrap();
+    fixture.handle.client().pause(id(1)).await.unwrap();
+    fixture.handle.client().resume(id(1)).await.unwrap();
 
     assert_eq!(start.elapsed(), Duration::ZERO, "no tick was needed");
     let published = fixture.published();
@@ -434,7 +452,7 @@ async fn lifetime_uploads_are_saved_while_the_client_runs() {
 #[tokio::test(start_paused = true)]
 async fn lifetime_uploads_survive_shutdown_and_reopening() {
     let fixture = spawn(vec![status(1, TorrentState::Running)]);
-    let mut snapshot = fixture.client.snapshot();
+    let mut snapshot = fixture.handle.client().snapshot();
     fixture.engine.set_session_uploaded(id(1), 100);
     time::timeout(TICK * 2, snapshot.changed())
         .await
@@ -443,12 +461,12 @@ async fn lifetime_uploads_survive_shutdown_and_reopening() {
     let uploaded = snapshot.borrow()[0].uploaded;
     assert_eq!(uploaded, 100);
 
-    let engine = fixture.client.shutdown().await;
+    let engine = fixture.handle.shutdown().await;
     engine.set_session_uploaded(id(1), 0);
     let database = Database::open(&fixture.paths).unwrap();
-    let client = ClientHandle::spawn(engine, database, TICK).unwrap();
+    let handle = ClientHandle::spawn(engine, database, TICK).unwrap();
 
-    let snapshot = client.snapshot();
+    let snapshot = handle.client().snapshot();
     let torrents = snapshot.borrow();
     assert_eq!(torrents[0].status.session_uploaded, 0);
     assert_eq!(torrents[0].uploaded, uploaded);

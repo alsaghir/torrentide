@@ -125,8 +125,9 @@ fn list(paths: &Paths) -> Result<(), CliError> {
 
 async fn add(paths: &Paths, file: PathBuf, paused: bool) -> Result<(), CliError> {
     let torrent = fs::read(&file).map_err(|source| CliError::ReadTorrent { path: file, source })?;
-    let (client, settings) = client(paths).await?;
-    let added = client
+    let (handle, settings) = client(paths).await?;
+    let added = handle
+        .client()
         .add(
             AddSource::TorrentFile(torrent),
             AddOptions {
@@ -135,7 +136,7 @@ async fn add(paths: &Paths, file: PathBuf, paused: bool) -> Result<(), CliError>
             },
         )
         .await;
-    client.shutdown().await.stop().await;
+    handle.shutdown().await.stop().await;
     println!("{}", added?);
     Ok(())
 }
@@ -146,16 +147,16 @@ async fn client(paths: &Paths) -> Result<(ClientHandle<RqbitEngine>, Settings), 
     // Before the engine: opening fails without side effects.
     let database = Database::open(paths)?;
     let engine = RqbitEngine::start(paths, &settings).await?;
-    let client = ClientHandle::spawn(engine, database, TICK)?;
-    Ok((client, settings))
+    let handle = ClientHandle::spawn(engine, database, TICK)?;
+    Ok((handle, settings))
 }
 
 async fn run_client(paths: &Paths) -> Result<(), CliError> {
     // Installed before anything is printed, so a signal sent after the first output is caught.
     let stop = shutdown_signal().map_err(CliError::Signal)?;
-    let (client, _) = client(paths).await?;
-    let printed = print_changes(client.snapshot(), stop).await;
-    client.shutdown().await.stop().await;
+    let (handle, _) = client(paths).await?;
+    let printed = print_changes(handle.client().snapshot(), stop).await;
+    handle.shutdown().await.stop().await;
     printed.map_err(CliError::Output)
 }
 

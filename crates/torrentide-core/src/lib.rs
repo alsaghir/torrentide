@@ -9,7 +9,7 @@ mod settings;
 
 use std::{fmt, path::PathBuf};
 
-pub use client::{ClientError, ClientHandle, Torrent};
+pub use client::{Client, ClientError, ClientHandle, Torrent};
 pub use database::{Database, DatabaseError, TorrentRecord};
 pub use paths::{APP_NAME, HomeNotFound, Paths};
 pub use reconcile::{Reconciled, reconcile};

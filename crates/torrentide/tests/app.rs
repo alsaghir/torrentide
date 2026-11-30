@@ -11,8 +11,8 @@ use tokio::sync::watch;
 use tokio::time;
 use torrentide::App;
 use torrentide_core::{
-    AddOptions, AddSource, Paths, Settings, SettingsFile, SortDirection, TableSort, Torrent,
-    TorrentId, TorrentState,
+    AddOptions, AddSource, Client, Paths, Settings, SettingsFile, SortDirection, TableSort,
+    Torrent, TorrentId, TorrentState,
 };
 use torrentide_gui::{
     Driver,
@@ -57,9 +57,15 @@ fn small_torrent(name: &str, length: u16) -> AddSource {
     AddSource::TorrentFile(torrent)
 }
 
-fn add_paused(app: &App, runtime: &Runtime, root: &TempDir, name: &str, length: u16) -> TorrentId {
+fn add_paused(
+    client: &Client,
+    runtime: &Runtime,
+    root: &TempDir,
+    name: &str,
+    length: u16,
+) -> TorrentId {
     runtime
-        .block_on(app.client().add(
+        .block_on(client.add(
             small_torrent(name, length),
             AddOptions {
                 save_path: root.path().join("downloads"),
@@ -148,7 +154,7 @@ fn stored_torrent_is_shown_and_restored_after_closing() {
     let (root, paths) = portable_root(free_port(), None);
     let runtime = Runtime::new().expect("test runtime");
     let app = App::start(&paths).expect("start desktop app");
-    let id = add_paused(&app, &runtime, &root, "a", 1);
+    let id = add_paused(app.client(), &runtime, &root, "a", 1);
     let rows = run_until(app, &runtime, SNAPSHOT_DEADLINE, move |torrents| {
         torrents.iter().any(|torrent| torrent.status.id == id)
     });
@@ -174,7 +180,7 @@ fn stored_torrents_follow_saved_size_sort_at_startup() {
     let runtime = Runtime::new().expect("test runtime");
     let app = App::start(&paths).expect("start desktop app");
     for (name, length) in [("a", 1), ("b", 2)] {
-        add_paused(&app, &runtime, &root, name, length);
+        add_paused(app.client(), &runtime, &root, name, length);
     }
     app.shutdown();
 
@@ -192,7 +198,7 @@ fn clicked_sort_is_saved_and_restored_after_restart() {
     let runtime = Runtime::new().expect("test runtime");
     let app = App::start(&paths).expect("start desktop app");
     for (name, length) in [("a", 2), ("b", 1)] {
-        add_paused(&app, &runtime, &root, name, length);
+        add_paused(app.client(), &runtime, &root, name, length);
     }
 
     run_scenario(
@@ -225,7 +231,7 @@ fn selected_torrent_stays_selected_after_sorting() {
     let runtime = Runtime::new().expect("test runtime");
     let app = App::start(&paths).expect("start desktop app");
     for (name, length) in [("a", 2), ("b", 1)] {
-        add_paused(&app, &runtime, &root, name, length);
+        add_paused(app.client(), &runtime, &root, name, length);
     }
 
     run_scenario(
