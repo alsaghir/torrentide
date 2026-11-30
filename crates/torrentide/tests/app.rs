@@ -12,7 +12,7 @@ use tokio::time;
 use torrentide::App;
 use torrentide_core::{
     AddOptions, AddSource, Paths, Settings, SettingsFile, SortDirection, TableSort, Torrent,
-    TorrentState,
+    TorrentId, TorrentState,
 };
 use torrentide_gui::{
     Driver,
@@ -55,6 +55,28 @@ fn small_torrent(name: &str, length: u16) -> AddSource {
     torrent.extend([0; 20]);
     torrent.extend(b"ee");
     AddSource::TorrentFile(torrent)
+}
+
+fn add_paused(app: &App, runtime: &Runtime, root: &TempDir, name: &str, length: u16) -> TorrentId {
+    runtime
+        .block_on(app.client().add(
+            small_torrent(name, length),
+            AddOptions {
+                save_path: root.path().join("downloads"),
+                start_paused: true,
+            },
+        ))
+        .expect("add paused torrent")
+}
+
+// The window and a scenario can observe the same snapshot in either order.
+async fn shown_rows(driver: &Driver, count: usize) -> Vec<Vec<String>> {
+    loop {
+        let rows = driver.cell_texts().await.expect("read shown rows");
+        if rows.len() == count {
+            return rows;
+        }
+    }
 }
 
 fn column(id: ColumnId) -> usize {
@@ -126,15 +148,7 @@ fn stored_torrent_is_shown_and_restored_after_closing() {
     let (root, paths) = portable_root(free_port(), None);
     let runtime = Runtime::new().expect("test runtime");
     let app = App::start(&paths).expect("start desktop app");
-    let id = runtime
-        .block_on(app.client().add(
-            small_torrent("a", 1),
-            AddOptions {
-                save_path: root.path().join("downloads"),
-                start_paused: true,
-            },
-        ))
-        .expect("add paused torrent");
+    let id = add_paused(&app, &runtime, &root, "a", 1);
     let rows = run_until(app, &runtime, SNAPSHOT_DEADLINE, move |torrents| {
         torrents.iter().any(|torrent| torrent.status.id == id)
     });
@@ -160,15 +174,7 @@ fn stored_torrents_follow_saved_size_sort_at_startup() {
     let runtime = Runtime::new().expect("test runtime");
     let app = App::start(&paths).expect("start desktop app");
     for (name, length) in [("a", 1), ("b", 2)] {
-        runtime
-            .block_on(app.client().add(
-                small_torrent(name, length),
-                AddOptions {
-                    save_path: root.path().join("downloads"),
-                    start_paused: true,
-                },
-            ))
-            .expect("add paused torrent");
+        add_paused(&app, &runtime, &root, name, length);
     }
     app.shutdown();
 
@@ -186,15 +192,7 @@ fn clicked_sort_is_saved_and_restored_after_restart() {
     let runtime = Runtime::new().expect("test runtime");
     let app = App::start(&paths).expect("start desktop app");
     for (name, length) in [("a", 2), ("b", 1)] {
-        runtime
-            .block_on(app.client().add(
-                small_torrent(name, length),
-                AddOptions {
-                    save_path: root.path().join("downloads"),
-                    start_paused: true,
-                },
-            ))
-            .expect("add paused torrent");
+        add_paused(&app, &runtime, &root, name, length);
     }
 
     run_scenario(
@@ -206,14 +204,7 @@ fn clicked_sort_is_saved_and_restored_after_restart() {
                 .wait_for(|torrents| torrents.len() == 2)
                 .await
                 .expect("snapshot channel stayed open");
-            // The window and the scenario can observe the snapshot in either order.
-            loop {
-                let rows = driver.cell_texts().await.expect("read initial rows");
-                if rows.len() == 2 {
-                    assert_eq!(names(&rows), ["a", "b"]);
-                    break;
-                }
-            }
+            assert_eq!(names(&shown_rows(&driver, 2).await), ["a", "b"]);
             driver.click("Size").await.expect("click the Size header");
             let rows = driver.cell_texts().await.expect("read sorted rows");
             assert_eq!(names(&rows), ["b", "a"]);
@@ -225,6 +216,36 @@ fn clicked_sort_is_saved_and_restored_after_restart() {
         torrents.len() == 2
     });
     assert_eq!(names(&rows), ["b", "a"]);
+}
+
+#[test]
+fn selected_torrent_stays_selected_after_sorting() {
+    init_testing();
+    let (root, paths) = portable_root(free_port(), None);
+    let runtime = Runtime::new().expect("test runtime");
+    let app = App::start(&paths).expect("start desktop app");
+    for (name, length) in [("a", 2), ("b", 1)] {
+        add_paused(&app, &runtime, &root, name, length);
+    }
+
+    run_scenario(
+        app,
+        &runtime,
+        SNAPSHOT_DEADLINE,
+        |mut snapshots, driver| async move {
+            snapshots
+                .wait_for(|torrents| torrents.len() == 2)
+                .await
+                .expect("snapshot channel stayed open");
+            assert_eq!(names(&shown_rows(&driver, 2).await), ["a", "b"]);
+            driver.select_row("a").await.expect("select row a");
+            driver.click("Size").await.expect("click the Size header");
+            let rows = driver.cell_texts().await.expect("read sorted rows");
+            assert_eq!(names(&rows), ["b", "a"]);
+            let selected = driver.selected_rows().await.expect("read selected rows");
+            assert_eq!(selected, ["a"]);
+        },
+    );
 }
 
 #[test]

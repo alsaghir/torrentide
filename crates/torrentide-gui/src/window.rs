@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 use std::rc::{Rc, Weak as RcWeak};
 
+#[cfg(any(test, feature = "testing"))]
+use i_slint_backend_testing::{AccessibleRole, ElementQuery};
 use slint::{ComponentHandle, EventLoopError, Model, ModelRc, PlatformError, VecModel, Weak};
 #[cfg(any(test, feature = "testing"))]
 use tokio::sync::oneshot;
@@ -70,7 +72,7 @@ pub fn init_testing() {
 #[cfg(any(test, feature = "testing"))]
 #[derive(Debug, thiserror::Error)]
 pub enum DriveError {
-    /// No element has the requested accessible label.
+    /// No element of the requested kind has the requested accessible label.
     #[error("no element with accessible label {0:?}")]
     NotFound(String),
     /// The window or its event loop can no longer answer requests.
@@ -95,19 +97,44 @@ impl fmt::Debug for Driver {
 
 #[cfg(any(test, feature = "testing"))]
 impl Driver {
-    /// Invokes the accessible default action of the first element with `label`.
+    /// Clicks the button labelled `label`.
     ///
     /// # Errors
     ///
-    /// Returns [`DriveError::NotFound`] if no element matches or [`DriveError::Unavailable`]
+    /// Returns [`DriveError::NotFound`] if no button matches or [`DriveError::Unavailable`]
     /// if the window or its event loop is gone.
     pub async fn click(&self, label: &str) -> Result<(), DriveError> {
+        self.activate(AccessibleRole::Button, label).await
+    }
+
+    /// Selects only the scrolled-into-view table row labelled `label`, as a plain click does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DriveError::NotFound`] if no shown row matches or [`DriveError::Unavailable`]
+    /// if the window or its event loop is gone.
+    pub async fn select_row(&self, label: &str) -> Result<(), DriveError> {
+        self.activate(AccessibleRole::ListItem, label).await
+    }
+
+    /// Reads the labels of the selected rows in display order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DriveError::Unavailable`] if the window or its event loop is gone.
+    pub async fn selected_rows(&self) -> Result<Vec<String>, DriveError> {
+        self.on_ui(selected_rows).await
+    }
+
+    // Matching the role skips cell texts, which can carry the same label as their row.
+    async fn activate(&self, role: AccessibleRole, label: &str) -> Result<(), DriveError> {
         let label = label.to_owned();
         self.on_ui(move |component| {
-            let element =
-                i_slint_backend_testing::ElementHandle::find_by_accessible_label(component, &label)
-                    .next();
-            let element = element.ok_or(DriveError::NotFound(label))?;
+            let element = ElementQuery::from_root(component)
+                .match_accessible_role(role)
+                .match_accessible_label(label.clone())
+                .find_first()
+                .ok_or(DriveError::NotFound(label))?;
             element.invoke_accessible_default_action();
             Ok(())
         })
@@ -428,6 +455,16 @@ fn cell_texts(component: &MainWindow) -> Vec<Vec<String>> {
         .collect()
 }
 
+#[cfg(any(test, feature = "testing"))]
+fn selected_rows(component: &MainWindow) -> Vec<String> {
+    component
+        .get_rows()
+        .iter()
+        .filter(|row| row.selected)
+        .map(|row| row.label.into())
+        .collect()
+}
+
 #[expect(
     clippy::cast_precision_loss,
     reason = "Slint widths use f32 and logical column widths are small"
@@ -484,7 +521,7 @@ fn make_cell(text: &str, fraction: f32) -> Cell {
 mod tests {
     use std::sync::mpsc;
 
-    use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
+    use i_slint_backend_testing::ElementHandle;
     use slint::SharedString;
     use slint::platform::PointerEventButton;
     use torrentide_core::{TorrentState, TorrentStatus};
@@ -582,14 +619,8 @@ mod tests {
         [torrent("Charlie"), largest, smallest]
     }
 
-    fn selected_labels(window: &Window) -> Vec<SharedString> {
-        window
-            .component
-            .get_rows()
-            .iter()
-            .filter(|row| row.selected)
-            .map(|row| row.label)
-            .collect()
+    fn selected_labels(window: &Window) -> Vec<String> {
+        selected_rows(&window.component)
     }
 
     #[test]
@@ -936,6 +967,22 @@ mod tests {
         });
         let names: Vec<_> = rows.iter().map(|row| row[0].as_str()).collect();
         assert_eq!(names, ["Bravo", "Charlie", "Alpha"]);
+    }
+
+    #[test]
+    fn driver_selects_a_row_rather_than_its_name_cell() {
+        init_testing();
+        let window = Window::new(columns::builtin(), None).expect("create test window");
+        window.show_torrents(&varied_sizes());
+        let driver = window.driver();
+        let selected = drive_window(&window, async move {
+            driver
+                .select_row("Bravo")
+                .await
+                .expect("select the Bravo row");
+            driver.selected_rows().await.expect("read selected rows")
+        });
+        assert_eq!(selected, ["Bravo"]);
     }
 
     #[test]
