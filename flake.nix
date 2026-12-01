@@ -176,8 +176,11 @@
               };
               testScript = ''
                 machine.wait_for_x()
+                # The X server only accepts clients holding the cookie LightDM writes here.
+                machine.wait_for_file("/root/.Xauthority")
                 machine.succeed(
-                    "env DISPLAY=:0 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/0/bus"
+                    "env DISPLAY=:0 XAUTHORITY=/root/.Xauthority"
+                    " DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/0/bus"
                     " ${name}-systest --desktop >&2"
                 )
               '';
