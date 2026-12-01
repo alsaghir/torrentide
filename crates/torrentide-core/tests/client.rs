@@ -53,8 +53,10 @@ impl SharedEngine {
 
 impl Engine for SharedEngine {
     fn torrent_id(&self, source: &AddSource) -> Result<TorrentId, EngineError> {
-        let AddSource::TorrentFile(bytes) = source;
-        Ok(TorrentId::from_info_hash([bytes[0]; 20]))
+        Ok(match source {
+            AddSource::TorrentFile(bytes) => id(bytes[0]),
+            AddSource::Magnet(magnet) => magnet.id(),
+        })
     }
 
     fn add(

@@ -9,9 +9,10 @@ use librqbit::{
     dht::{DhtPersistenceConfig, Id20},
 };
 use torrentide_core::{
-    AddOptions, AddSource, BoxError, Engine, EngineError, Paths, RemoveMode, Settings, TorrentId,
-    TorrentState, TorrentStatus,
+    AddOptions, AddSource, BoxError, Engine, EngineError, Magnet, Paths, RemoveMode, Settings,
+    TorrentId, TorrentState, TorrentStatus,
 };
+use url::Url;
 
 /// The librqbit session's torrent list and fastresume data, under [`Paths::data_dir`].
 const SESSION_DIR_NAME: &str = "engine";
@@ -124,31 +125,61 @@ fn backend(error: impl Into<BoxError>) -> EngineError {
     EngineError::Backend(error.into())
 }
 
+// librqbit-core's magnet.rs requires a case-sensitive `urn:btih:` prefix and uppercase
+// base32, and rejects other `xt` kinds except `urn:btmh:1220`. Re-encode our parsed link
+// with a hex hash, keeping trackers in the URI because librqbit's session.rs `add_torrent`
+// ignores per-add trackers for magnets.
+fn canonical_uri(magnet: &Magnet) -> String {
+    let mut uri = Url::parse("magnet:?").expect("the literal magnet URI is valid");
+    {
+        let mut pairs = uri.query_pairs_mut();
+        pairs.append_pair("xt", &format!("urn:btih:{}", magnet.id()));
+        if let Some(name) = magnet.name() {
+            pairs.append_pair("dn", name);
+        }
+        for tracker in magnet.trackers() {
+            pairs.append_pair("tr", tracker.as_str());
+        }
+    }
+    uri.into()
+}
+
 impl Engine for RqbitEngine {
     fn torrent_id(&self, source: &AddSource) -> Result<TorrentId, EngineError> {
-        let AddSource::TorrentFile(bytes) = source;
-        let torrent = librqbit::torrent_from_bytes(bytes).map_err(backend)?;
-        Ok(TorrentId::from_info_hash(torrent.info_hash.0))
+        match source {
+            AddSource::TorrentFile(bytes) => {
+                let torrent = librqbit::torrent_from_bytes(bytes).map_err(backend)?;
+                Ok(TorrentId::from_info_hash(torrent.info_hash.0))
+            }
+            AddSource::Magnet(magnet) => Ok(magnet.id()),
+        }
     }
 
     async fn add(&self, source: AddSource, options: AddOptions) -> Result<TorrentId, EngineError> {
-        let AddSource::TorrentFile(bytes) = source;
         let output_folder = options.save_path.to_str().ok_or_else(|| {
             backend(format!(
                 "librqbit needs a UTF-8 save path: {}",
                 options.save_path.display()
             ))
         })?;
+        let (torrent, initial_peers) = match source {
+            AddSource::TorrentFile(bytes) => (AddTorrent::from_bytes(bytes), None),
+            AddSource::Magnet(magnet) => (
+                AddTorrent::from_url(canonical_uri(&magnet)),
+                (!magnet.peers().is_empty()).then(|| magnet.peers().to_vec()),
+            ),
+        };
         let response = self
             .session
             .add_torrent(
-                AddTorrent::from_bytes(bytes),
+                torrent,
                 Some(AddTorrentOptions {
                     paused: options.start_paused,
                     output_folder: Some(output_folder.to_owned()),
                     // Reuse files already on disk after a hash check instead of refusing them
                     // (librqbit's default); librqbit does the same when restoring its session.
                     overwrite: true,
+                    initial_peers,
                     ..AddTorrentOptions::default()
                 }),
             )
@@ -241,6 +272,21 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    #[test]
+    fn canonical_magnet_is_accepted_by_librqbit() {
+        let uri = concat!(
+            "MAGNET:?xt=URN:BTIH:aerukz4jvpg66ajdivtytk6n54asgrlh&xt=urn:other:ignored",
+            "&dn=My+File&tr=http%3A%2F%2Ft.example%2Fannounce&x.pe=127.0.0.1:1",
+        );
+        let magnet: Magnet = uri.parse().unwrap();
+
+        assert!(librqbit::Magnet::parse(uri).is_err());
+        let parsed = librqbit::Magnet::parse(&canonical_uri(&magnet)).unwrap();
+        assert_eq!(parsed.as_id20(), Some(Id20::new(magnet.id().info_hash())));
+        assert_eq!(parsed.name.as_deref(), Some("My File"));
+        assert_eq!(parsed.trackers, ["http://t.example/announce"]);
+    }
 
     fn settings(paths: &Paths, dht: bool) -> Settings {
         let mut settings = Settings::first_run(paths);

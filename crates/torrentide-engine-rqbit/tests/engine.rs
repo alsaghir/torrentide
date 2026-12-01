@@ -1,13 +1,13 @@
-//! `RqbitEngine` against an isolated session: no network, the payload is already on disk.
+//! `RqbitEngine` against isolated sessions, with peer connections limited to loopback.
 
 use std::{fs, path::Path, time::Duration};
 
 use torrentide_core::{
-    AddOptions, AddSource, Engine, EngineError, Paths, RemoveMode, Settings, TorrentId,
+    AddOptions, AddSource, Engine, EngineError, Magnet, Paths, RemoveMode, Settings, TorrentId,
     TorrentState, TorrentStatus,
 };
 use torrentide_engine_rqbit::RqbitEngine;
-use torrentide_testkit::{PAYLOAD_NAME, isolated_session, payload_torrent};
+use torrentide_testkit::{PAYLOAD_NAME, isolated_session, listening_seed, payload_torrent};
 
 struct Fixture {
     engine: RqbitEngine,
@@ -94,6 +94,63 @@ async fn torrent_id_rejects_invalid_metadata() {
         .unwrap_err();
 
     assert!(matches!(error, EngineError::Backend(_)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn adds_magnet_with_metadata_from_peer() {
+    let seed_dir = tempfile::tempdir().unwrap();
+    let (payload, torrent) = payload_torrent(seed_dir.path()).await;
+    let (_seeder, addr) = listening_seed(seed_dir.path(), &torrent).await;
+    let id = TorrentId::from_info_hash(torrent.info_hash().0);
+    let magnet: Magnet = format!("magnet:?xt=urn:btih:{id}&dn=wrong-name&x.pe={addr}")
+        .parse()
+        .unwrap();
+
+    let leech_dir = tempfile::tempdir().unwrap();
+    let engine = RqbitEngine::new(isolated_session(leech_dir.path(), None).await);
+    let magnet_id = magnet.id();
+    let source = AddSource::Magnet(magnet);
+    assert_eq!(engine.torrent_id(&source).unwrap(), magnet_id);
+    let added = tokio::time::timeout(
+        Duration::from_secs(60),
+        engine.add(
+            source,
+            AddOptions {
+                save_path: leech_dir.path().to_owned(),
+                start_paused: false,
+            },
+        ),
+    )
+    .await
+    .expect("metadata arrives within 60 s")
+    .unwrap();
+
+    assert_eq!(added, id);
+    let resolved = status(&engine, id).expect("resolved torrent in snapshot");
+    assert_eq!(resolved.name.as_deref(), Some(PAYLOAD_NAME));
+    assert_eq!(resolved.size, u64::try_from(payload.len()).unwrap());
+}
+
+#[tokio::test]
+async fn rejects_magnet_without_peer_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = RqbitEngine::new(isolated_session(dir.path(), None).await);
+    let id = TorrentId::from_info_hash([1; 20]);
+    let magnet = format!("magnet:?xt=urn:btih:{id}").parse().unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        engine.add(
+            AddSource::Magnet(magnet),
+            AddOptions {
+                save_path: dir.path().to_owned(),
+                start_paused: false,
+            },
+        ),
+    )
+    .await
+    .expect("magnet without peer sources is rejected within 10 s");
+
+    assert!(matches!(result, Err(EngineError::Backend(_))));
 }
 
 #[tokio::test]

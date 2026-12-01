@@ -14,6 +14,7 @@ pub struct Magnet {
     uri: String,
     id: TorrentId,
     name: Option<String>,
+    trackers: Vec<Url>,
     peers: Vec<SocketAddr>,
 }
 
@@ -49,6 +50,7 @@ impl FromStr for Magnet {
 
         let mut id = None;
         let mut name = None;
+        let mut trackers = Vec::new();
         let mut peers = Vec::new();
         for (key, value) in url.query_pairs() {
             match key.as_ref() {
@@ -71,6 +73,11 @@ impl FromStr for Magnet {
                     id = Some(next_id);
                 }
                 "dn" if name.is_none() => name = Some(value),
+                "tr" => match Url::parse(&value) {
+                    Ok(tracker) if !trackers.contains(&tracker) => trackers.push(tracker),
+                    Ok(_) => {}
+                    Err(_) => tracing::debug!(%value, "ignoring tr without a valid URL"),
+                },
                 "x.pe" => match value.parse::<SocketAddr>() {
                     Ok(peer) if !peers.contains(&peer) => peers.push(peer),
                     Ok(_) => {}
@@ -87,6 +94,7 @@ impl FromStr for Magnet {
             name: name
                 .filter(|name| !name.is_empty())
                 .map(std::borrow::Cow::into_owned),
+            trackers,
             peers,
         })
     }
@@ -109,6 +117,12 @@ impl Magnet {
     #[must_use]
     pub fn name(&self) -> Option<&str> {
         self.name.as_deref()
+    }
+
+    /// Tracker URLs (`tr`) to announce to.
+    #[must_use]
+    pub fn trackers(&self) -> &[Url] {
+        &self.trackers
     }
 
     /// Peer addresses (`x.pe`) to ask for metadata directly.
@@ -201,6 +215,44 @@ mod tests {
     fn empty_first_display_name_is_none() {
         let magnet: Magnet = link("&dn=&dn=Other").parse().unwrap();
         assert_eq!(magnet.name(), None);
+    }
+
+    #[test]
+    fn parses_trackers_in_order() {
+        let magnet: Magnet = link("&tr=http%3A%2F%2Ft.example%2Fannounce&tr=udp://a.example:80")
+            .parse()
+            .unwrap();
+        assert_eq!(
+            magnet
+                .trackers()
+                .iter()
+                .map(Url::as_str)
+                .collect::<Vec<_>>(),
+            ["http://t.example/announce", "udp://a.example:80"]
+        );
+    }
+
+    #[test]
+    fn skips_invalid_trackers() {
+        let magnet: Magnet = link("&tr=not-a-url&tr=http://t.example/announce")
+            .parse()
+            .unwrap();
+        assert_eq!(
+            magnet.trackers(),
+            [Url::parse("http://t.example/announce").unwrap()]
+        );
+    }
+
+    #[test]
+    fn drops_duplicate_trackers() {
+        let magnet: Magnet =
+            link("&tr=http://t.example/announce&tr=http%3A%2F%2Ft.example%2Fannounce")
+                .parse()
+                .unwrap();
+        assert_eq!(
+            magnet.trackers(),
+            [Url::parse("http://t.example/announce").unwrap()]
+        );
     }
 
     #[test]

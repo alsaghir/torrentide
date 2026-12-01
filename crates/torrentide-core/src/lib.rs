@@ -64,6 +64,8 @@ impl fmt::Display for TorrentId {
 pub enum AddSource {
     /// The contents of a `.torrent` file.
     TorrentFile(Vec<u8>),
+    /// A magnet link; the engine fetches the metadata from peers.
+    Magnet(Magnet),
 }
 
 #[derive(Debug)]

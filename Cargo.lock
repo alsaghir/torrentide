@@ -6672,6 +6672,7 @@ dependencies = [
  "tokio",
  "torrentide-core",
  "torrentide-testkit",
+ "url",
 ]
 
 [[package]]

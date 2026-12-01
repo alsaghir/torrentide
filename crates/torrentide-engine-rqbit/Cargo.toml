@@ -15,6 +15,7 @@ publish.workspace = true
 librqbit.workspace = true
 thiserror.workspace = true
 torrentide-core.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

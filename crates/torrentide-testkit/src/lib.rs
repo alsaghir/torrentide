@@ -1,10 +1,14 @@
 //! Isolated librqbit sessions, a generated payload and a seeder for integration and end-to-end tests.
 
-use std::{net::SocketAddr, path::Path, sync::Arc};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    path::Path,
+    sync::Arc,
+};
 
 use librqbit::{
     AddTorrent, AddTorrentOptions, CreateTorrentOptions, CreateTorrentResult, ListenerOptions,
-    Session, SessionOptions, create_torrent, spawn_utils::BlockingSpawner,
+    ManagedTorrent, Session, SessionOptions, create_torrent, spawn_utils::BlockingSpawner,
 };
 
 const PIECE_LENGTH: u32 = 32 * 1024;
@@ -65,6 +69,42 @@ pub async fn payload_torrent(dir: &Path) -> (Vec<u8>, CreateTorrentResult) {
 /// If the session cannot start or the torrent cannot be added.
 pub async fn seed(dir: &Path, torrent: &CreateTorrentResult, peer: SocketAddr) -> Arc<Session> {
     let session = isolated_session(dir, None).await;
+    add_seed(&session, torrent, Some(vec![peer])).await;
+    session
+}
+
+/// Seeds `torrent`, whose data is already in its output folder, on a loopback listener.
+/// Returns once the hash check has passed, with the address peers connect to.
+///
+/// # Panics
+///
+/// If the session or listener cannot start, the torrent cannot be added, or the hash check fails.
+pub async fn listening_seed(
+    dir: &Path,
+    torrent: &CreateTorrentResult,
+) -> (Arc<Session>, SocketAddr) {
+    let session = isolated_session(
+        dir,
+        Some(ListenerOptions {
+            listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+            ..ListenerOptions::default()
+        }),
+    )
+    .await;
+    add_seed(&session, torrent, None)
+        .await
+        .wait_until_completed()
+        .await
+        .expect("seed data passes the hash check");
+    let addr = session.listen_addr().expect("seeder listens");
+    (session, addr)
+}
+
+async fn add_seed(
+    session: &Arc<Session>,
+    torrent: &CreateTorrentResult,
+    initial_peers: Option<Vec<SocketAddr>>,
+) -> Arc<ManagedTorrent> {
     session
         .add_torrent(
             AddTorrent::from_bytes(torrent.as_bytes().expect("torrent serialises")),
@@ -77,11 +117,12 @@ pub async fn seed(dir: &Path, torrent: &CreateTorrentResult, peer: SocketAddr) -
                         .to_owned(),
                 ),
                 overwrite: true,
-                initial_peers: Some(vec![peer]),
+                initial_peers,
                 ..AddTorrentOptions::default()
             }),
         )
         .await
-        .expect("seeding starts");
-    session
+        .expect("seeding starts")
+        .into_handle()
+        .expect("seeder torrent is managed")
 }
