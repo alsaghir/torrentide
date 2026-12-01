@@ -47,6 +47,8 @@ tracing = "0.1"
 tracing-appender = "0.2"
 # `env-filter` for `RUST_LOG`; default features give the `fmt` layer with ANSI and `log` bridging.
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Already in the tree (via librqbit); parses and percent-decodes the magnet query.
+url = "2"
 
 [workspace.lints.rust]
 # `deny` (not `forbid`) so a narrowly scoped `#[allow(unsafe_code)]` with a SAFETY

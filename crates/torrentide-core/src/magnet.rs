@@ -1,0 +1,307 @@
+//! BitTorrent magnet links identify torrents before their metadata is available.
+
+use std::{net::SocketAddr, str::FromStr};
+
+use url::Url;
+
+use crate::TorrentId;
+
+const BTIH_PREFIX: &str = "urn:btih:";
+
+/// A magnet link (BEP 9) to a torrent whose metadata is fetched from peers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Magnet {
+    uri: String,
+    id: TorrentId,
+    name: Option<String>,
+    peers: Vec<SocketAddr>,
+}
+
+/// Why a string could not be parsed as a BitTorrent magnet link.
+#[derive(Debug, thiserror::Error)]
+pub enum MagnetError {
+    /// The input is not a valid URL.
+    #[error("invalid magnet URI")]
+    Invalid(#[from] url::ParseError),
+    /// The URL uses a different scheme.
+    #[error("expected the magnet scheme")]
+    NotMagnet,
+    /// No v1 exact topic was provided.
+    #[error("a v1 info hash (btih) is required")]
+    MissingInfoHash,
+    /// The v1 exact topic has an invalid hash encoding.
+    #[error("invalid v1 info hash in exact topic {0:?}")]
+    InvalidInfoHash(String),
+    /// The v1 exact topics refer to different torrents.
+    #[error("conflicting v1 info hashes")]
+    ConflictingInfoHashes,
+}
+
+impl FromStr for Magnet {
+    type Err = MagnetError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let uri = s.trim();
+        let url = Url::parse(uri)?;
+        if url.scheme() != "magnet" {
+            return Err(MagnetError::NotMagnet);
+        }
+
+        let mut id = None;
+        let mut name = None;
+        let mut peers = Vec::new();
+        for (key, value) in url.query_pairs() {
+            match key.as_ref() {
+                "xt" if value
+                    .get(..BTIH_PREFIX.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(BTIH_PREFIX)) =>
+                {
+                    let hash = &value[BTIH_PREFIX.len()..];
+                    let next_id = match hash.len() {
+                        40 => decode_hex(hash),
+                        32 => decode_base32(hash),
+                        _ => None,
+                    }
+                    .map(TorrentId::from_info_hash)
+                    .ok_or_else(|| MagnetError::InvalidInfoHash(value.into_owned()))?;
+
+                    if id.is_some_and(|previous| previous != next_id) {
+                        return Err(MagnetError::ConflictingInfoHashes);
+                    }
+                    id = Some(next_id);
+                }
+                "dn" if name.is_none() => name = Some(value),
+                "x.pe" => match value.parse::<SocketAddr>() {
+                    Ok(peer) if !peers.contains(&peer) => peers.push(peer),
+                    Ok(_) => {}
+                    // BEP 9 permits hostnames, but parsing does not resolve them.
+                    Err(_) => tracing::debug!(%value, "ignoring x.pe without a socket address"),
+                },
+                _ => {}
+            }
+        }
+
+        Ok(Self {
+            uri: uri.to_owned(),
+            id: id.ok_or(MagnetError::MissingInfoHash)?,
+            name: name
+                .filter(|name| !name.is_empty())
+                .map(std::borrow::Cow::into_owned),
+            peers,
+        })
+    }
+}
+
+impl Magnet {
+    /// The link exactly as given, apart from surrounding whitespace.
+    #[must_use]
+    pub fn uri(&self) -> &str {
+        &self.uri
+    }
+
+    /// The torrent ID from the v1 info hash.
+    #[must_use]
+    pub const fn id(&self) -> TorrentId {
+        self.id
+    }
+
+    /// The display name (`dn`), if the link has one.
+    #[must_use]
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// Peer addresses (`x.pe`) to ask for metadata directly.
+    #[must_use]
+    pub fn peers(&self) -> &[SocketAddr] {
+        &self.peers
+    }
+}
+
+fn decode_hex(hash: &str) -> Option<[u8; 20]> {
+    fn nibble(byte: u8) -> Option<u8> {
+        match byte.to_ascii_lowercase() {
+            b'0'..=b'9' => Some(byte - b'0'),
+            lower @ b'a'..=b'f' => Some(lower - b'a' + 10),
+            _ => None,
+        }
+    }
+
+    let mut bytes = [0; 20];
+    for (out, &[high, low]) in bytes.iter_mut().zip(hash.as_bytes().as_chunks::<2>().0) {
+        *out = (nibble(high)? << 4) | nibble(low)?;
+    }
+    Some(bytes)
+}
+
+fn decode_base32(hash: &str) -> Option<[u8; 20]> {
+    let mut bytes = [0; 20];
+    let mut out = bytes.iter_mut();
+    // Five bits per RFC 4648 symbol; fewer than eight bits carry into the next symbol.
+    let mut buffer = 0u16;
+    let mut bits = 0;
+    for byte in hash.bytes() {
+        let symbol = match byte.to_ascii_uppercase() {
+            upper @ b'A'..=b'Z' => upper - b'A',
+            b'2'..=b'7' => byte - b'2' + 26,
+            _ => return None,
+        };
+        buffer = (buffer << 5) | u16::from(symbol);
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            *out.next()? = (buffer >> bits).to_le_bytes()[0];
+        }
+    }
+    Some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEX: &str = "0123456789abcdef0123456789abcdef01234567";
+    const BASE32: &str = "AERUKZ4JVPG66AJDIVTYTK6N54ASGRLH";
+
+    fn link(query: &str) -> String {
+        format!("magnet:?xt=urn:btih:{HEX}{query}")
+    }
+
+    #[test]
+    fn parses_hex_in_either_case() {
+        let lower: Magnet = link("").parse().unwrap();
+        let upper: Magnet = format!("MAGNET:?xt=URN:BTIH:{}", HEX.to_ascii_uppercase())
+            .parse()
+            .unwrap();
+        assert_eq!(lower.id().to_string(), HEX);
+        assert_eq!(upper.id(), lower.id());
+    }
+
+    #[test]
+    fn parses_base32_in_either_case() {
+        for hash in [BASE32.to_owned(), BASE32.to_ascii_lowercase()] {
+            let magnet: Magnet = format!("magnet:?xt=urn:btih:{hash}").parse().unwrap();
+            assert_eq!(magnet.id().to_string(), HEX);
+        }
+    }
+
+    #[test]
+    fn decodes_first_display_name() {
+        let magnet: Magnet = link("&dn=My%20File&dn=Other+Name").parse().unwrap();
+        assert_eq!(magnet.name(), Some("My File"));
+    }
+
+    #[test]
+    fn missing_display_name_is_none() {
+        let magnet: Magnet = link("").parse().unwrap();
+        assert_eq!(magnet.name(), None);
+    }
+
+    #[test]
+    fn empty_first_display_name_is_none() {
+        let magnet: Magnet = link("&dn=&dn=Other").parse().unwrap();
+        assert_eq!(magnet.name(), None);
+    }
+
+    #[test]
+    fn parses_ipv4_and_ipv6_peers_in_order() {
+        let magnet: Magnet = link("&x.pe=1.2.3.4:6881&x.pe=%5B::1%5D:6881")
+            .parse()
+            .unwrap();
+        assert_eq!(
+            magnet.peers(),
+            [
+                SocketAddr::from(([1, 2, 3, 4], 6881)),
+                "[::1]:6881".parse().unwrap()
+            ]
+        );
+    }
+
+    #[test]
+    fn skips_hostname_peers() {
+        let magnet: Magnet = link("&x.pe=example.org:6881").parse().unwrap();
+        assert_eq!(magnet.peers(), []);
+    }
+
+    #[test]
+    fn drops_duplicate_peers() {
+        let magnet: Magnet = link("&x.pe=[::1]:6881&x.pe=[0:0:0:0:0:0:0:1]:6881")
+            .parse()
+            .unwrap();
+        assert_eq!(
+            magnet.peers(),
+            ["[::1]:6881".parse::<SocketAddr>().unwrap()]
+        );
+    }
+
+    #[test]
+    fn rejects_other_schemes() {
+        assert!(matches!(
+            "https://example.org".parse::<Magnet>(),
+            Err(MagnetError::NotMagnet)
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_urls() {
+        assert!(matches!(
+            "not a URL".parse::<Magnet>(),
+            Err(MagnetError::Invalid(
+                url::ParseError::RelativeUrlWithoutBase
+            ))
+        ));
+    }
+
+    #[test]
+    fn requires_a_v1_info_hash() {
+        assert!(matches!(
+            format!("magnet:?xt=urn:btmh:1220{}", "ab".repeat(32)).parse::<Magnet>(),
+            Err(MagnetError::MissingInfoHash)
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_hash_length() {
+        assert!(matches!(
+            "magnet:?xt=urn:btih:0123".parse::<Magnet>(),
+            Err(MagnetError::InvalidInfoHash(value)) if value == "urn:btih:0123"
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_hash_characters() {
+        for hash in [
+            "g".repeat(40),
+            "0".repeat(32),
+            format!("{}=", &BASE32[..31]),
+        ] {
+            let topic = format!("urn:btih:{hash}");
+            assert!(matches!(
+                format!("magnet:?xt={topic}").parse::<Magnet>(),
+                Err(MagnetError::InvalidInfoHash(value)) if value == topic
+            ));
+        }
+    }
+
+    #[test]
+    fn rejects_conflicting_info_hashes() {
+        assert!(matches!(
+            link(&format!("&xt=urn:btih:{}", "ab".repeat(20))).parse::<Magnet>(),
+            Err(MagnetError::ConflictingInfoHashes)
+        ));
+    }
+
+    #[test]
+    fn accepts_equivalent_info_hashes() {
+        let magnet: Magnet = link(&format!("&xt=urn:btih:{BASE32}")).parse().unwrap();
+        assert_eq!(magnet.id().to_string(), HEX);
+    }
+
+    #[test]
+    fn preserves_uri_except_for_surrounding_whitespace() {
+        let uri =
+            format!("MAGNET:?xt=urn:btmh:ignored&xt=URN%3Abtih%3A{HEX}&dn=My+File&tr=ignored");
+        let magnet: Magnet = format!(" \t{uri}\n ").parse().unwrap();
+        assert_eq!(magnet.uri(), uri);
+    }
+}

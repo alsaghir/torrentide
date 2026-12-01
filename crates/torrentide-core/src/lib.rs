@@ -3,6 +3,7 @@
 mod client;
 mod database;
 pub mod logging;
+mod magnet;
 mod paths;
 mod reconcile;
 mod settings;
@@ -11,6 +12,7 @@ use std::{fmt, path::PathBuf};
 
 pub use client::{Client, ClientError, ClientHandle, Torrent};
 pub use database::{Database, DatabaseError, TorrentRecord};
+pub use magnet::{Magnet, MagnetError};
 pub use paths::{APP_NAME, HomeNotFound, Paths};
 pub use reconcile::{Reconciled, reconcile};
 pub use settings::{
