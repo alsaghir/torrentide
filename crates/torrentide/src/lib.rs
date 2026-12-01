@@ -13,15 +13,15 @@ use std::{
     time::Duration,
 };
 
-use tokio::runtime::{Builder, Runtime};
+use tokio::runtime::{Builder, Handle, Runtime};
 use tokio::task::JoinHandle;
 use torrentide_core::instance::{
     Acquired, Argument, Instance, InstanceError, OwnerGuard, Remote, Request, Response,
 };
 use torrentide_core::logging::LevelFilter;
 use torrentide_core::{
-    APP_NAME, AddOptions, AddSource, Client, ClientHandle, Database, DatabaseError, EngineError,
-    Magnet, Paths, Settings, SettingsFile, SettingsFileError, TorrentId, error_chain,
+    APP_NAME, AddOptions, AddSource, Client, ClientError, ClientHandle, Database, DatabaseError,
+    EngineError, Magnet, Paths, Settings, SettingsFile, SettingsFileError, TorrentId, error_chain,
 };
 use torrentide_engine_rqbit::RqbitEngine;
 use torrentide_gui::{Action, Failure, Notifier, Preferences, RunError, Window, columns};
@@ -237,6 +237,7 @@ impl App {
             Rc::clone(&settings),
             pickers.files,
         );
+        bind_details(&window, handle.client(), &runtime);
         Ok(Self {
             runtime,
             handle,
@@ -437,6 +438,90 @@ fn bind_actions(
     });
 }
 
+fn bind_details(window: &Window, client: &Client, runtime: &Runtime) {
+    let fetch_client = client.clone();
+    let fetch_executor = runtime.handle().clone();
+    let changes = Changes {
+        client: client.clone(),
+        executor: runtime.handle().clone(),
+        notifier: window.notifier(),
+    };
+    let overrides = changes.clone();
+    let files = changes.clone();
+    let file_order = changes.clone();
+    let peers = changes.clone();
+    window.on_add_peers(move |id, addresses| {
+        peers.spawn(id, Failure::AddPeers, move |client| async move {
+            client.add_peers(id, addresses).await.map(drop)
+        });
+    });
+    window.configure_details(
+        move |id| {
+            let client = fetch_client.clone();
+            let fetched = fetch_executor.spawn(async move { client.details(id).await });
+            async move {
+                match fetched.await {
+                    Ok(Ok(details)) => Some(details),
+                    Ok(Err(error)) => {
+                        let error = error_chain(&error);
+                        tracing::warn!(torrent = %id, %error, "could not read torrent details");
+                        None
+                    }
+                    Err(error) => {
+                        tracing::warn!(torrent = %id, %error, "torrent details request did not finish");
+                        None
+                    }
+                }
+            }
+        },
+        move |id, set| {
+            overrides.spawn(id, Failure::TorrentOptions, move |client| async move {
+                client.set_overrides(id, set).await
+            });
+        },
+        move |id, index, wanted| {
+            files.spawn(id, Failure::Files, move |client| async move {
+                client.set_file_wanted(id, index, wanted).await
+            });
+        },
+        move |id, index, first| {
+            file_order.spawn(id, Failure::FileOrder, move |client| async move {
+                client.set_file_download_first(id, index, first).await
+            });
+        },
+        move |id, trackers| {
+            changes.spawn(id, Failure::Trackers, move |client| async move {
+                client.set_trackers(id, trackers).await
+            });
+        },
+    );
+}
+
+/// Changes torrents from the window on the runtime, reporting each failure there.
+#[derive(Clone)]
+struct Changes {
+    client: Client,
+    executor: Handle,
+    notifier: Notifier,
+}
+
+impl Changes {
+    fn spawn<F>(&self, id: TorrentId, failure: Failure, change: impl FnOnce(Client) -> F)
+    where
+        F: Future<Output = Result<(), ClientError>> + Send + 'static,
+    {
+        let change = change(self.client.clone());
+        let notifier = self.notifier.clone();
+        self.executor.spawn(async move {
+            if let Err(error) = change.await {
+                let error = error_chain(&error);
+                tracing::warn!(torrent = %id, %error, ?failure, "could not change a torrent");
+                notifier.report_failure(failure, format!("{id}: {error}"));
+            }
+        });
+    }
+}
+
 fn save_preferences(
     settings: &RefCell<Settings>,
     file: &SettingsFile,
@@ -446,6 +531,7 @@ fn save_preferences(
     let mut updated = settings.borrow().clone();
     updated.downloads.dir = preferences.folder;
     updated.downloads.start_paused = preferences.start_paused;
+    updated.downloads.download_first = preferences.download_first;
     updated.connection.listen_port = preferences.port;
     updated.connection.port_forwarding = preferences.port_forwarding;
     updated.bittorrent = preferences.bittorrent;

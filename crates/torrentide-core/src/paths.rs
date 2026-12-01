@@ -44,6 +44,17 @@ impl Paths {
         }
     }
 
+    /// The directories [`Self::standard`] resolves on Linux for the given XDG base directories,
+    /// so a launcher can prepare files for a client it runs with those `XDG_*_HOME` variables.
+    #[must_use]
+    pub fn xdg(config_home: &Path, data_home: &Path, state_home: &Path) -> Self {
+        Self {
+            config: config_home.join(APP_NAME),
+            data: data_home.join(APP_NAME),
+            state: state_home.join(APP_NAME),
+        }
+    }
+
     /// User-edited configuration, such as the settings file.
     #[must_use]
     pub fn config_dir(&self) -> &Path {
@@ -81,6 +92,18 @@ mod tests {
         }
         let [config, data, state] = dirs(&paths);
         assert!(config != data && data != state && config != state);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn xdg_directories_match_the_standard_ones_on_linux() {
+        let base = directories::BaseDirs::new().expect("tests run with a home directory");
+        let state = base.state_dir().expect("Linux has a state directory");
+
+        assert_eq!(
+            Paths::xdg(base.config_dir(), base.data_dir(), state),
+            Paths::standard().expect("tests run with a home directory")
+        );
     }
 
     #[test]

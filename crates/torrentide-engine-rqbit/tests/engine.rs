@@ -1,20 +1,29 @@
 //! `RqbitEngine` against isolated sessions, with peer connections limited to loopback.
 
 use std::{
+    collections::{BTreeSet, HashSet},
     fs,
-    net::{Ipv6Addr, TcpListener},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener},
     num::{NonZeroU16, NonZeroU32},
     path::Path,
-    time::Duration,
+    sync::Arc,
+    time::{Duration, SystemTime},
 };
 
-use librqbit::{Session, SessionOptions, SessionPersistenceConfig};
+use librqbit::{
+    CreateTorrentResult, DhtSessionConfig, ListenerOptions, ManagedTorrent, Session,
+    SessionOptions, SessionPersistenceConfig, dht::Id20,
+};
 use torrentide_core::{
     AddOptions, AddSource, ClientHandle, Database, Engine, EngineError, Magnet, Paths, RemoveMode,
-    Settings, Speed, StartMode, TorrentId, TorrentState, TorrentStatus,
+    Settings, Speed, StartMode, TorrentId, TorrentState, TorrentStatus, Tracker, TrackerState,
+    Transport, Url,
 };
 use torrentide_engine_rqbit::RqbitEngine;
-use torrentide_testkit::{PAYLOAD_NAME, isolated_session, listening_seed, payload_torrent};
+use torrentide_testkit::{
+    HttpTracker, MULTI_FILE_NAMES, PAYLOAD_NAME, TrackerReply, connect_peer, isolated_session,
+    listening_seed, multi_file_torrent, payload_torrent,
+};
 
 struct Fixture {
     engine: RqbitEngine,
@@ -671,4 +680,431 @@ async fn removed_torrent_stays_removed_after_restart() {
         .expect("engine restarts");
     assert_eq!(engine.snapshot(), []);
     engine.stop().await;
+}
+
+/// A session reachable over loopback, wrapped by an engine; the session shows librqbit's
+/// side of what the engine applied.
+async fn listening_engine(dir: &Path) -> (RqbitEngine, Arc<Session>, SocketAddr) {
+    let session = isolated_session(
+        dir,
+        Some(ListenerOptions {
+            listen_addr: (Ipv4Addr::LOCALHOST, 0).into(),
+            ..ListenerOptions::default()
+        }),
+    )
+    .await;
+    let addr = session.listen_addr().expect("session listens");
+    (RqbitEngine::new(Arc::clone(&session)), session, addr)
+}
+
+/// A session with a DHT that knows no other node, so it never leaves the machine.
+async fn dht_session(dir: &Path) -> Arc<Session> {
+    Session::new_with_opts(
+        dir.to_owned(),
+        SessionOptions {
+            dht: Some(DhtSessionConfig {
+                bootstrap_addrs: Some(Vec::new()),
+                ..DhtSessionConfig::default()
+            }),
+            disable_local_service_discovery: true,
+            ..SessionOptions::default()
+        },
+    )
+    .await
+    .unwrap()
+}
+
+async fn add_in(
+    engine: &RqbitEngine,
+    torrent: &CreateTorrentResult,
+    dir: &Path,
+    start_mode: StartMode,
+) -> TorrentId {
+    let id = engine
+        .add(
+            AddSource::TorrentFile(torrent.as_bytes().unwrap().to_vec()),
+            AddOptions {
+                save_path: dir.to_owned(),
+                start_mode,
+            },
+        )
+        .await
+        .unwrap();
+    let state = match start_mode {
+        StartMode::Running => TorrentState::Running,
+        StartMode::Paused => TorrentState::Paused,
+    };
+    wait_for_state(engine, id, state).await;
+    id
+}
+
+fn managed(session: &Session, id: TorrentId) -> Arc<ManagedTorrent> {
+    session.get(Id20::new(id.info_hash()).into()).unwrap()
+}
+
+async fn wait_until<T>(what: &str, mut poll: impl FnMut() -> Option<T>) -> T {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Some(value) = poll() {
+                return value;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting until {what}"))
+}
+
+fn file_index(engine: &RqbitEngine, id: TorrentId, name: &str) -> usize {
+    engine
+        .files(id)
+        .unwrap()
+        .into_iter()
+        .find(|file| file.path == Path::new(name))
+        .unwrap()
+        .index
+}
+
+#[tokio::test]
+async fn torrent_limits_apply_to_a_running_torrent_until_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, torrent) = payload_torrent(dir.path()).await;
+    let session = isolated_session(dir.path(), None).await;
+    let engine = RqbitEngine::new(Arc::clone(&session));
+    let id = add_in(&engine, &torrent, dir.path(), StartMode::Running).await;
+    let torrent = managed(&session, id);
+    let limits = &torrent.shared().ratelimits;
+
+    let speed = Speed {
+        download_limit: None,
+        upload_limit: NonZeroU32::new(300),
+    };
+    engine.set_torrent_limits(id, &speed).unwrap();
+    engine.pause(id).await.unwrap();
+    engine.resume(id).await.unwrap();
+
+    assert_eq!(limits.get_upload_bps(), NonZeroU32::new(300 * 1024));
+    assert_eq!(limits.get_download_bps(), None);
+    engine.set_torrent_limits(id, &Speed::default()).unwrap();
+    assert_eq!(limits.get_upload_bps(), None);
+    engine.stop().await;
+}
+
+#[tokio::test]
+async fn a_magnet_without_metadata_has_no_files_or_peers_to_configure() {
+    let (_listener, magnet) = unresponsive_peer();
+    let dir = tempfile::tempdir().unwrap();
+    let engine = RqbitEngine::new(isolated_session(dir.path(), None).await);
+    let id = add_magnet(
+        &engine,
+        dir.path(),
+        AddSource::Magnet(magnet),
+        StartMode::Running,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(engine.files(id).unwrap(), []);
+    assert_eq!(engine.peers(id).unwrap(), []);
+    assert!(!engine.is_private(id).unwrap());
+    assert_eq!(engine.trackers(id).unwrap(), []);
+    let pending = |error| matches!(error, EngineError::MetadataPending(pending) if pending == id);
+    assert!(pending(
+        engine
+            .set_torrent_limits(id, &Speed::default())
+            .unwrap_err()
+    ));
+    assert!(pending(
+        engine.set_torrent_dht(id, false).await.unwrap_err()
+    ));
+    assert!(pending(
+        engine
+            .set_wanted_files(id, &HashSet::new())
+            .await
+            .unwrap_err()
+    ));
+    assert!(pending(engine.set_trackers(id, &[]).await.unwrap_err()));
+    assert!(pending(
+        engine.set_download_first(id, &BTreeSet::new()).unwrap_err()
+    ));
+    engine.stop().await;
+}
+
+#[tokio::test]
+async fn details_of_an_unknown_torrent_are_rejected() {
+    let fixture = fixture().await;
+
+    let files = fixture.engine.files(fixture.id).unwrap_err();
+    let peers = fixture.engine.peers(fixture.id).unwrap_err();
+    let trackers = fixture.engine.trackers(fixture.id).unwrap_err();
+
+    assert!(matches!(files, EngineError::UnknownTorrent(id) if id == fixture.id));
+    assert!(matches!(peers, EngineError::UnknownTorrent(id) if id == fixture.id));
+    assert!(matches!(trackers, EngineError::UnknownTorrent(id) if id == fixture.id));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unwanted_file_is_not_downloaded() {
+    let seed_dir = tempfile::tempdir().unwrap();
+    let torrent = multi_file_torrent(seed_dir.path()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _session, addr) = listening_engine(dir.path()).await;
+    let id = add_in(&engine, &torrent, dir.path(), StartMode::Paused).await;
+    let [first, second] = MULTI_FILE_NAMES.map(|name| file_index(&engine, id, name));
+
+    engine
+        .set_wanted_files(id, &HashSet::from([first]))
+        .await
+        .unwrap();
+    engine.resume(id).await.unwrap();
+    let _seeder = connect_peer(seed_dir.path(), &torrent, addr).await;
+
+    let files = wait_until("the wanted file is downloaded", || {
+        let files = engine.files(id).unwrap();
+        files[first].done.eq(&files[first].size).then_some(files)
+    })
+    .await;
+    assert!(files[first].wanted);
+    assert!(!files[second].wanted);
+    assert_eq!(files[second].done, 0);
+    let unwanted = fs::read(dir.path().join(MULTI_FILE_NAMES[1])).unwrap_or_default();
+    assert_ne!(
+        unwanted,
+        fs::read(seed_dir.path().join(MULTI_FILE_NAMES[1])).unwrap()
+    );
+    engine.stop().await;
+}
+
+#[tokio::test]
+async fn every_file_can_be_unwanted() {
+    let dir = tempfile::tempdir().unwrap();
+    let torrent = multi_file_torrent(dir.path()).await;
+    let download_dir = tempfile::tempdir().unwrap();
+    let engine = RqbitEngine::new(isolated_session(download_dir.path(), None).await);
+    let id = add_in(&engine, &torrent, download_dir.path(), StartMode::Paused).await;
+
+    engine.set_wanted_files(id, &HashSet::new()).await.unwrap();
+    engine.resume(id).await.unwrap();
+
+    wait_for_state(&engine, id, TorrentState::Running).await;
+    assert!(engine.files(id).unwrap().iter().all(|file| !file.wanted));
+    engine
+        .set_wanted_files(id, &HashSet::from([0]))
+        .await
+        .unwrap();
+    assert!(engine.files(id).unwrap()[0].wanted);
+    engine.stop().await;
+}
+
+#[tokio::test]
+async fn download_first_files_are_reported_and_kept_across_pause_and_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let torrent = multi_file_torrent(dir.path()).await;
+    let download_dir = tempfile::tempdir().unwrap();
+    let session = isolated_session(download_dir.path(), None).await;
+    let engine = RqbitEngine::new(Arc::clone(&session));
+    let id = add_in(&engine, &torrent, download_dir.path(), StartMode::Paused).await;
+    let mkv = file_index(&engine, id, MULTI_FILE_NAMES[1]);
+    let first = || -> Vec<_> {
+        engine
+            .files(id)
+            .unwrap()
+            .into_iter()
+            .filter(|file| file.download_first)
+            .map(|file| file.index)
+            .collect()
+    };
+
+    engine
+        .set_download_first(id, &BTreeSet::from([mkv]))
+        .unwrap();
+    engine.resume(id).await.unwrap();
+    engine.pause(id).await.unwrap();
+
+    assert_eq!(first(), [mkv]);
+    assert_eq!(managed(&session, id).preferred_files(), [mkv]);
+    let error = engine
+        .set_download_first(id, &BTreeSet::from([usize::MAX]))
+        .unwrap_err();
+    assert!(matches!(error, EngineError::Backend(_)), "{error:?}");
+    engine.set_download_first(id, &BTreeSet::new()).unwrap();
+    assert_eq!(first(), Vec::<usize>::new());
+    engine.stop().await;
+}
+
+#[tokio::test]
+async fn an_out_of_range_file_is_rejected() {
+    let fixture = fixture().await;
+    let id = add_paused(&fixture).await.unwrap();
+    wait_for_state(&fixture.engine, id, TorrentState::Paused).await;
+
+    let error = fixture
+        .engine
+        .set_wanted_files(id, &HashSet::from([1]))
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, EngineError::Backend(_)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn peers_lists_a_connected_peer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, torrent) = payload_torrent(dir.path()).await;
+    let (engine, _session, addr) = listening_engine(dir.path()).await;
+    let id = add_in(&engine, &torrent, dir.path(), StartMode::Running).await;
+    assert_eq!(engine.peers(id).unwrap(), []);
+
+    let leech_dir = tempfile::tempdir().unwrap();
+    let _leecher = connect_peer(leech_dir.path(), &torrent, addr).await;
+
+    let peer = wait_until("the leecher is listed", || {
+        engine.peers(id).unwrap().into_iter().next()
+    })
+    .await;
+    assert!(peer.address.ip().is_loopback());
+    assert_eq!(peer.transport, Some(Transport::Tcp));
+    engine.stop().await;
+}
+
+#[tokio::test]
+async fn changing_a_running_torrents_dht_restarts_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, torrent) = payload_torrent(dir.path()).await;
+    let session = dht_session(dir.path()).await;
+    let engine = RqbitEngine::new(Arc::clone(&session));
+    let id = add_in(&engine, &torrent, dir.path(), StartMode::Running).await;
+    let managed = managed(&session, id);
+    let before = managed.live().unwrap();
+    assert!(managed.shared().is_dht_enabled());
+
+    engine.set_torrent_dht(id, false).await.unwrap();
+    wait_for_state(&engine, id, TorrentState::Running).await;
+    let after = managed.live().unwrap();
+    engine.set_torrent_dht(id, false).await.unwrap();
+
+    assert!(!managed.shared().is_dht_enabled());
+    assert!(!Arc::ptr_eq(&before, &after));
+    assert!(Arc::ptr_eq(&after, &managed.live().unwrap()));
+    engine.stop().await;
+}
+
+#[tokio::test]
+async fn a_paused_torrent_takes_its_dht_choice_when_it_starts() {
+    let fixture = fixture().await;
+    let session = dht_session(fixture.dir.path()).await;
+    let engine = RqbitEngine::new(Arc::clone(&session));
+    let id = add_in(
+        &engine,
+        &payload_torrent(fixture.dir.path()).await.1,
+        fixture.dir.path(),
+        StartMode::Paused,
+    )
+    .await;
+
+    engine.set_torrent_dht(id, false).await.unwrap();
+
+    assert!(!managed(&session, id).shared().is_dht_enabled());
+    assert_eq!(state(&engine, id), Some(TorrentState::Paused));
+    engine.stop().await;
+}
+
+#[tokio::test]
+async fn without_a_session_dht_a_running_torrent_is_not_restarted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, torrent) = payload_torrent(dir.path()).await;
+    let session = isolated_session(dir.path(), None).await;
+    let engine = RqbitEngine::new(Arc::clone(&session));
+    let id = add_in(&engine, &torrent, dir.path(), StartMode::Running).await;
+    let managed = managed(&session, id);
+    let before = managed.live().unwrap();
+
+    engine.set_torrent_dht(id, false).await.unwrap();
+
+    assert!(!managed.shared().is_dht_enabled());
+    assert!(Arc::ptr_eq(&before, &managed.live().unwrap()));
+    engine.stop().await;
+}
+
+async fn running_with_tracker(reply: TrackerReply) -> (RqbitEngine, TorrentId, HttpTracker, Url) {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, torrent) = payload_torrent(dir.path()).await;
+    let engine = RqbitEngine::new(isolated_session(dir.path(), None).await);
+    let id = add_in(&engine, &torrent, dir.path(), StartMode::Running).await;
+    let tracker = HttpTracker::start(reply).await;
+    let url = Url::parse(tracker.url()).unwrap();
+    engine
+        .set_trackers(id, std::slice::from_ref(&url))
+        .await
+        .unwrap();
+    (engine, id, tracker, url)
+}
+
+async fn announced(engine: &RqbitEngine, id: TorrentId) -> Tracker {
+    wait_until("the tracker answers", || {
+        let [tracker] = <[_; 1]>::try_from(engine.trackers(id).unwrap()).unwrap();
+        (tracker.state != TrackerState::Updating).then_some(tracker)
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tracker_added_to_a_running_torrent_is_announced_to() {
+    let (engine, id, tracker, url) = running_with_tracker(TrackerReply::Peers(Vec::new())).await;
+
+    let listed = announced(&engine, id).await;
+
+    assert!(tracker.announces() > 0);
+    assert_eq!(listed.url, url);
+    assert_eq!(
+        listed.state,
+        TrackerState::Working {
+            seeders: Some(1),
+            leechers: Some(0),
+            peers: 0,
+            warning: None,
+        }
+    );
+    assert!(
+        listed
+            .next_announce
+            .is_some_and(|due| due > SystemTime::now())
+    );
+    engine.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejecting_tracker_shows_its_reason() {
+    let reason = "torrent not registered";
+    let (engine, id, _tracker, _) = running_with_tracker(TrackerReply::Reject(reason.into())).await;
+
+    let listed = announced(&engine, id).await;
+
+    assert_eq!(listed.state, TrackerState::Rejected(reason.into()));
+    engine.stop().await;
+}
+
+#[tokio::test]
+async fn a_paused_torrents_new_tracker_is_not_contacted() {
+    let fixture = fixture().await;
+    let id = add_paused(&fixture).await.unwrap();
+    wait_for_state(&fixture.engine, id, TorrentState::Paused).await;
+    let url = Url::parse("http://127.0.0.1:9/announce").unwrap();
+
+    fixture
+        .engine
+        .set_trackers(id, std::slice::from_ref(&url))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        fixture.engine.trackers(id).unwrap(),
+        [Tracker {
+            url,
+            state: TrackerState::NotContacted,
+            next_announce: None,
+        }]
+    );
+    fixture.engine.set_trackers(id, &[]).await.unwrap();
+    assert_eq!(fixture.engine.trackers(id).unwrap(), []);
 }

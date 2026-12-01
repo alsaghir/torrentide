@@ -288,6 +288,10 @@ mod unix {
         let resumed = cli(root.path(), &["resume", id]);
         let running = list_after_checking(root.path());
         let paused_again = cli(root.path(), &["pause", id]);
+        let tracker = "udp://127.0.0.1:9/announce";
+        let set_trackers = cli(root.path(), &["set-trackers", id, tracker]);
+        let trackers = cli(root.path(), &["trackers", id]);
+        let invalid_tracker = cli(root.path(), &["set-trackers", id, "wss://t.example"]);
         let listed = cli(root.path(), &["list"]);
         terminate(&owner);
         assert!(exit_status_within(&mut owner, Duration::from_secs(5)).success());
@@ -305,7 +309,44 @@ mod unix {
         assert_eq!(stdout(resumed), "");
         assert_eq!(stdout(running), format!("0\t{id}\trunning\t0.0%\ta\n"));
         assert_eq!(stdout(paused_again), "");
+        assert_eq!(stdout(set_trackers), "");
+        assert_eq!(
+            stdout(trackers),
+            format!("{tracker}\tnot contacted\t\t\t\n")
+        );
+        assert!(!invalid_tracker.status.success());
+        assert!(
+            String::from_utf8_lossy(&invalid_tracker.stderr)
+                .contains("expected an http, https or udp tracker URL")
+        );
         assert_eq!(stdout(listed), format!("0\t{id}\tpaused\t0.0%\ta\n"));
+    }
+
+    #[test]
+    fn add_peer_requires_an_address_and_a_running_torrent() {
+        let root = root_with(|settings| settings.connection.listen_port = free_port());
+        let file = torrent_file(root.path());
+        let (mut owner, mut lines) = spawn_run(root.path());
+        assert_eq!(lines.next().expect("initial snapshot").unwrap(), "");
+        let id = stdout(add(root.path(), &file));
+        let id = id.trim();
+        let missing = cli(root.path(), &["add-peer", id]);
+        let invalid = cli(root.path(), &["add-peer", id, "127.0.0.1:0"]);
+        let paused = cli(root.path(), &["add-peer", id, "127.0.0.1:9"]);
+        let resumed = cli(root.path(), &["resume", id]);
+        let running = list_after_checking(root.path());
+        let added = cli(root.path(), &["add-peer", id, "127.0.0.1:9", "[::1]:9"]);
+        terminate(&owner);
+        assert!(exit_status_within(&mut owner, Duration::from_secs(5)).success());
+
+        assert!(!missing.status.success());
+        assert!(!invalid.status.success());
+        assert!(String::from_utf8_lossy(&invalid.stderr).contains("port must not be zero"));
+        assert!(!paused.status.success());
+        assert!(String::from_utf8_lossy(&paused.stderr).contains("is not running; resume it"));
+        assert_eq!(stdout(resumed), "");
+        assert!(stdout(running).contains("\trunning\t"));
+        assert_eq!(stdout(added), "");
     }
 
     #[test]

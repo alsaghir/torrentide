@@ -14,16 +14,19 @@ use tokio::time;
 use torrentide::{App, PickedFiles, PickedFolder, Pickers, StartError, forward};
 use torrentide_core::instance::{Acquired, Argument, Instance};
 use torrentide_core::{
-    AddOptions, AddSource, Client, ColorScheme, Paths, RemoveMode, Settings, SettingsFile,
-    SortDirection, StartMode, TableSort, Torrent, TorrentId, TorrentState, WidgetStyle,
-    WindowGeometry,
+    AddOptions, AddSource, Client, ColorScheme, Goal, Paths, RemoveMode, Settings, SettingsFile,
+    SortDirection, Speed, StartMode, TableSort, Torrent, TorrentId, TorrentOverrides, TorrentState,
+    WidgetStyle, WindowGeometry,
 };
 use torrentide_gui::{
     Driver,
     columns::{self, Activity, ColumnId},
     init_testing,
 };
-use torrentide_testkit::{PAYLOAD_NAME, connect_peer, listening_seed, payload_torrent};
+use torrentide_testkit::{
+    MULTI_FILE_NAMES, PAYLOAD_NAME, connect_peer, listening_seed, multi_file_torrent,
+    payload_torrent,
+};
 
 const SNAPSHOT_DEADLINE: Duration = Duration::from_secs(10);
 const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(60);
@@ -1051,6 +1054,84 @@ fn download_from_a_peer_reaches_seeding() {
 }
 
 #[test]
+fn add_peers_dialog_connects_only_after_valid_submission() {
+    init_testing();
+    let (root, paths) = portable_root(free_port(), None);
+    let runtime = Runtime::new().unwrap();
+    let seed_dir = tempfile::tempdir().unwrap();
+    let (content, torrent) = runtime.block_on(payload_torrent(seed_dir.path()));
+    let (_seeder, peer) = runtime.block_on(listening_seed(seed_dir.path(), &torrent));
+    let app = start(&paths, picks(Vec::new())).unwrap();
+    let client = app.client().clone();
+    let id = runtime
+        .block_on(client.add(
+            AddSource::TorrentFile(torrent.as_bytes().unwrap().to_vec()),
+            AddOptions {
+                save_path: root.path().join("downloads"),
+                start_mode: StartMode::Running,
+            },
+        ))
+        .unwrap();
+    run_scenario(
+        app,
+        &runtime,
+        DOWNLOAD_DEADLINE,
+        |mut snapshots, driver| async move {
+            snapshots
+                .wait_for(|torrents| {
+                    torrents.iter().any(|torrent| {
+                        torrent.status.id == id && torrent.status.state == TorrentState::Running
+                    })
+                })
+                .await
+                .unwrap();
+            shown_rows(&driver, 1).await;
+            driver.open_row_menu(PAYLOAD_NAME).await.unwrap();
+            driver.click_menu_item("Add peers…").await.unwrap();
+            driver
+                .set_text("Peer addresses", &format!("{peer}\nnot-an-address"))
+                .await
+                .unwrap();
+            driver.click("Add").await.unwrap();
+            assert!(
+                driver
+                    .editor_text("Peer addresses")
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert_eq!(client.details(id).await.unwrap().peers.len(), 0);
+            assert_eq!(snapshots.borrow()[0].status.done, 0);
+            driver
+                .set_text("Peer addresses", &peer.to_string())
+                .await
+                .unwrap();
+            driver.click("Add").await.unwrap();
+            assert!(
+                driver
+                    .editor_text("Peer addresses")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            snapshots
+                .wait_for(|torrents| {
+                    torrents.iter().any(|torrent| {
+                        let status = &torrent.status;
+                        status.id == id && status.size > 0 && status.done == status.size
+                    })
+                })
+                .await
+                .unwrap();
+        },
+    );
+    assert_eq!(
+        fs::read(root.path().join("downloads").join(PAYLOAD_NAME)).unwrap(),
+        content
+    );
+}
+
+#[test]
 fn seeding_ratio_goal_pauses_after_uploading_to_a_loopback_peer() {
     init_testing();
     let port = free_port();
@@ -1204,4 +1285,175 @@ fn completion_notification(enabled: bool) {
             .notify_on_finish,
         enabled
     );
+}
+
+async fn open_details(driver: &Driver, name: &str) {
+    shown_rows(driver, 1).await;
+    driver.select_row(name).await.unwrap();
+    driver.click("Details").await.unwrap();
+}
+
+// The pane fills the Options tab once the client answers, which the scenario cannot observe.
+async fn wait_for_editor(driver: &Driver, label: &str, text: &str) {
+    while driver.editor_text(label).await.unwrap().as_deref() != Some(text) {}
+}
+
+async fn wait_for_overrides(client: &Client, id: TorrentId, expected: &TorrentOverrides) {
+    while client.details(id).await.unwrap().overrides != *expected {}
+}
+
+#[test]
+fn download_first_rules_and_file_edits_survive_restart() {
+    init_testing();
+    let (root, paths) = portable_root(free_port(), None);
+    let settings_file = SettingsFile::new(&paths);
+    let mut settings = SettingsFile::load_logged(&paths).unwrap();
+    settings.downloads.download_first = vec!["mkv".parse().unwrap()];
+    settings_file.save(&settings).unwrap();
+    let source = root.path().join("source");
+    fs::create_dir(&source).unwrap();
+    let runtime = Runtime::new().unwrap();
+    let torrent = runtime.block_on(multi_file_torrent(&source));
+    let app = start(&paths, picks(Vec::new())).unwrap();
+    let client = app.client().clone();
+    let id = runtime
+        .block_on(client.add(
+            AddSource::TorrentFile(torrent.as_bytes().unwrap().to_vec()),
+            AddOptions {
+                save_path: settings.downloads.dir,
+                start_mode: StartMode::Paused,
+            },
+        ))
+        .unwrap();
+    run_scenario(app, &runtime, SNAPSHOT_DEADLINE, |_, driver| async move {
+        let files = client.details(id).await.unwrap().files;
+        let mkv = files
+            .iter()
+            .find(|file| file.path.ends_with(MULTI_FILE_NAMES[1]))
+            .unwrap();
+        assert!(mkv.download_first);
+        assert_eq!(files.iter().filter(|file| file.download_first).count(), 1);
+        let label = format!("Download {} first", mkv.path.display());
+        open_details(&driver, "source").await;
+        driver.select_tab("Files").await.unwrap();
+        loop {
+            match driver.toggle(&label).await {
+                Ok(()) => break,
+                Err(torrentide_gui::DriveError::NotFound(_)) => {}
+                Err(error) => panic!("{error}"),
+            }
+        }
+        while client
+            .details(id)
+            .await
+            .unwrap()
+            .files
+            .iter()
+            .any(|file| file.download_first)
+        {}
+    });
+
+    let app = start(&paths, picks(Vec::new())).unwrap();
+    let client = app.client().clone();
+    run_scenario(app, &runtime, SNAPSHOT_DEADLINE, |_, _| async move {
+        let files = client.details(id).await.unwrap().files;
+        assert_eq!(files.len(), MULTI_FILE_NAMES.len());
+        assert!(files.iter().all(|file| !file.download_first));
+    });
+}
+
+#[test]
+fn torrent_options_persist_across_restart_until_cleared() {
+    const DOWNLOAD: &str = "Torrent download limit (KiB/s)";
+    const RATIO_GOAL: &str = "Torrent seeding ratio goal";
+    init_testing();
+    let (root, paths) = portable_root(free_port(), None);
+    let runtime = Runtime::new().unwrap();
+    let app = start(&paths, picks(Vec::new())).unwrap();
+    let id = add_paused(app.client(), &runtime, &root, "alpha", 1);
+    let client = app.client().clone();
+    let edited = TorrentOverrides {
+        speed: Speed {
+            download_limit: NonZeroU32::new(48),
+            upload_limit: None,
+        },
+        ratio: Goal::Disabled,
+        ..TorrentOverrides::default()
+    };
+    let expected = edited.clone();
+    run_scenario(app, &runtime, SNAPSHOT_DEADLINE, |_, driver| async move {
+        let saved = TorrentOverrides {
+            speed: Speed {
+                download_limit: NonZeroU32::new(16),
+                upload_limit: None,
+            },
+            ..TorrentOverrides::default()
+        };
+        client.set_overrides(id, saved).await.unwrap();
+        open_details(&driver, "alpha").await;
+        wait_for_editor(&driver, DOWNLOAD, "16").await;
+        driver.set_text(DOWNLOAD, "48").await.unwrap();
+        driver.choose(RATIO_GOAL, "No goal").await.unwrap();
+        driver.click("Apply torrent options").await.unwrap();
+        wait_for_overrides(&client, id, &expected).await;
+    });
+
+    let app = start(&paths, picks(Vec::new())).unwrap();
+    let client = app.client().clone();
+    run_scenario(app, &runtime, SNAPSHOT_DEADLINE, |_, driver| async move {
+        assert_eq!(client.details(id).await.unwrap().overrides, edited);
+        open_details(&driver, "alpha").await;
+        wait_for_editor(&driver, DOWNLOAD, "48").await;
+        assert_eq!(
+            driver.combo_value(RATIO_GOAL).await.unwrap().as_deref(),
+            Some("No goal")
+        );
+        driver.set_text(DOWNLOAD, "").await.unwrap();
+        driver.choose(RATIO_GOAL, "Use global").await.unwrap();
+        driver.click("Apply torrent options").await.unwrap();
+        wait_for_overrides(&client, id, &TorrentOverrides::default()).await;
+    });
+
+    let app = start(&paths, picks(Vec::new())).unwrap();
+    let client = app.client().clone();
+    run_scenario(app, &runtime, SNAPSHOT_DEADLINE, |_, _| async move {
+        assert_eq!(
+            client.details(id).await.unwrap().overrides,
+            TorrentOverrides::default()
+        );
+    });
+}
+
+#[test]
+fn tracker_edits_from_the_details_pane_survive_restart() {
+    const TRACKER: &str = "udp://tracker.example:6969/announce";
+    init_testing();
+    let (root, paths) = portable_root(free_port(), None);
+    let runtime = Runtime::new().unwrap();
+    let app = start(&paths, picks(Vec::new())).unwrap();
+    let id = add_paused(app.client(), &runtime, &root, "alpha", 1);
+    let client = app.client().clone();
+    run_scenario(app, &runtime, SNAPSHOT_DEADLINE, |_, driver| async move {
+        open_details(&driver, "alpha").await;
+        driver.select_tab("Trackers").await.unwrap();
+        // Loading the torrent into the pane resets the editor, and applying is ignored before that.
+        while client.details(id).await.unwrap().trackers.is_empty() {
+            driver.set_text("Tracker URLs", TRACKER).await.unwrap();
+            driver.click("Apply trackers").await.unwrap();
+        }
+    });
+
+    let app = start(&paths, picks(Vec::new())).unwrap();
+    let client = app.client().clone();
+    run_scenario(app, &runtime, SNAPSHOT_DEADLINE, |_, _| async move {
+        let urls: Vec<_> = client
+            .details(id)
+            .await
+            .unwrap()
+            .trackers
+            .into_iter()
+            .map(|tracker| tracker.url.to_string())
+            .collect();
+        assert_eq!(urls, [TRACKER]);
+    });
 }

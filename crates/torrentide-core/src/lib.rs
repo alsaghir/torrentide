@@ -5,28 +5,43 @@ mod database;
 pub mod instance;
 pub mod logging;
 mod magnet;
+mod overrides;
 mod paths;
+mod peer_addr;
 mod queue;
 mod reconcile;
 mod seeding;
 mod settings;
+mod tracker;
 
-use std::{borrow::Cow, fmt, path::PathBuf, str::FromStr};
+use std::{
+    borrow::Cow,
+    collections::{BTreeSet, HashSet},
+    fmt,
+    net::SocketAddr,
+    path::PathBuf,
+    str::FromStr,
+    time::SystemTime,
+};
 
-pub use client::{Client, ClientError, ClientHandle, Finished, Torrent};
+pub use client::{Client, ClientError, ClientHandle, Finished, Torrent, TorrentDetails};
 pub use database::{Database, DatabaseError, PendingMagnet, TorrentProgress, TorrentRecord};
 pub use magnet::{LinkError, Magnet, MagnetError, parse_links, prefill_links};
+pub use overrides::{DhtMode, Goal, TorrentOverrides};
 pub use paths::{APP_NAME, HomeNotFound, Paths};
+pub use peer_addr::{PeerAddr, PeerAddrError};
 pub use queue::QueueMove;
 pub use reconcile::{Reconciled, reconcile};
 pub use seeding::ShareRatio;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 pub use settings::{
-    Appearance, Behaviour, BitTorrent, ColorScheme, ColumnLayout, Connection, Downloads,
-    LoadedSettings, Log, LogLevel, Queue, Ratio, RatioError, Seeding, Settings, SettingsError,
-    SettingsFile, SettingsFileError, SortDirection, Speed, Table, TableSort, WidgetStyle,
-    WindowGeometry,
+    Appearance, Behaviour, BitTorrent, ColorScheme, ColumnLayout, Connection, Downloads, Extension,
+    ExtensionError, LoadedSettings, Log, LogLevel, Queue, Ratio, RatioError, Seeding, Settings,
+    SettingsError, SettingsFile, SettingsFileError, SortDirection, Speed, Table, TableSort,
+    WidgetStyle, WindowGeometry,
 };
+pub use tracker::{TrackerError, TrackerListError, parse_tracker, parse_trackers};
+pub use url::Url;
 
 /// An error from a dependency, kept as the `source` of a Torrentide error.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -203,6 +218,98 @@ pub struct TorrentStatus {
     pub session_downloaded: u64,
 }
 
+/// One file of a torrent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TorrentFile {
+    /// The file's position in the torrent's metadata, which identifies it to the engine.
+    pub index: usize,
+    /// Path relative to the torrent's save folder.
+    pub path: PathBuf,
+    /// Size in bytes.
+    pub size: u64,
+    /// Bytes downloaded and verified.
+    pub done: u64,
+    /// Whether the file is downloaded; unwanted files are skipped.
+    pub wanted: bool,
+    /// Whether the file is downloaded before the files that are not.
+    pub download_first: bool,
+}
+
+/// How a peer connection is carried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport {
+    /// TCP.
+    Tcp,
+    /// uTP over UDP.
+    Utp,
+    /// TCP through a SOCKS proxy.
+    Socks,
+}
+
+/// A peer connected to a torrent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Peer {
+    /// The peer's IP address and port.
+    pub address: SocketAddr,
+    /// The client software the peer announced, if any.
+    pub client: Option<String>,
+    /// How the connection is carried, once it is established.
+    pub transport: Option<Transport>,
+    /// Bytes received from this peer while connected.
+    pub downloaded: u64,
+    /// Bytes sent to this peer while connected.
+    pub uploaded: u64,
+}
+
+/// One of a torrent's trackers and the outcome of announcing to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tracker {
+    /// The announce URL.
+    pub url: Url,
+    /// The outcome of the latest announce.
+    pub state: TrackerState,
+    /// When the next announce is due; `None` unless the torrent is running.
+    pub next_announce: Option<SystemTime>,
+}
+
+/// The outcome of announcing to a tracker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrackerState {
+    /// Never announced to, because the torrent has not run since the tracker was added.
+    NotContacted,
+    /// An announce is due or in flight.
+    Updating,
+    /// The tracker answered the latest announce.
+    Working {
+        /// Peers with the whole torrent, if the tracker reported them.
+        seeders: Option<u64>,
+        /// Peers still downloading, if the tracker reported them.
+        leechers: Option<u64>,
+        /// Peer addresses the tracker returned.
+        peers: usize,
+        /// The tracker's warning message, if any.
+        warning: Option<String>,
+    },
+    /// The tracker refused the announce, with its reason.
+    Rejected(String),
+    /// The tracker could not be reached or its answer could not be read.
+    Failed(String),
+}
+
+impl TrackerState {
+    /// Returns the unlocalized state label used by command-line clients.
+    #[must_use]
+    pub fn label(&self) -> Cow<'_, str> {
+        match self {
+            Self::NotContacted => "not contacted".into(),
+            Self::Updating => "updating".into(),
+            Self::Working { .. } => "working".into(),
+            Self::Rejected(reason) => format!("rejected: {reason}").into(),
+            Self::Failed(error) => format!("error: {error}").into(),
+        }
+    }
+}
+
 /// A torrent operation or engine session could not be completed.
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -212,6 +319,17 @@ pub enum EngineError {
     /// The requested ID did not match a torrent known to the engine.
     #[error("no torrent {0}")]
     UnknownTorrent(TorrentId),
+    /// The request needs the torrent's metadata, which has not arrived yet.
+    #[error("torrent {0} has no metadata yet")]
+    MetadataPending(TorrentId),
+    /// Peer discovery requires a live torrent.
+    #[error(
+        "torrent {0} is not running; resume it and wait until it is running before adding peers"
+    )]
+    TorrentNotRunning(TorrentId),
+    /// Private torrents only discover peers through their trackers.
+    #[error("cannot add peers to private torrent {0}; use its trackers")]
+    PrivateTorrent(TorrentId),
     /// There is no running engine session.
     #[error("the engine is stopped")]
     Stopped,
@@ -310,6 +428,100 @@ pub trait Engine: Send + Sync + 'static {
 
     /// The status of every torrent the engine has, in no particular order.
     fn snapshot(&self) -> Vec<TorrentStatus>;
+
+    /// Applies one torrent's own transfer limits in KiB/s, on top of the global limits.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::UnknownTorrent`] if the engine does not have the torrent;
+    /// [`EngineError::MetadataPending`] until it has its metadata.
+    fn set_torrent_limits(&self, id: TorrentId, limits: &Speed) -> Result<(), EngineError>;
+
+    /// Lets one torrent use the DHT, or stops it from doing so, restarting it if it is
+    /// running so the change takes effect. Private torrents never use the DHT.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::UnknownTorrent`] if the engine does not have the torrent;
+    /// [`EngineError::MetadataPending`] until it has its metadata;
+    /// [`EngineError::Backend`] if a running torrent cannot be restarted.
+    fn set_torrent_dht(
+        &self,
+        id: TorrentId,
+        enabled: bool,
+    ) -> impl Future<Output = Result<(), EngineError>> + Send;
+
+    /// Whether the torrent is private, so peers come only from its trackers; `false` until
+    /// its metadata is known.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::UnknownTorrent`] if the engine does not have the torrent.
+    fn is_private(&self, id: TorrentId) -> Result<bool, EngineError>;
+
+    /// The torrent's files in metadata order; empty until its metadata is known.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::UnknownTorrent`] if the engine does not have the torrent.
+    fn files(&self, id: TorrentId) -> Result<Vec<TorrentFile>, EngineError>;
+
+    /// Downloads only the files with these indexes. An empty set leaves nothing to download.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::UnknownTorrent`] if the engine does not have the torrent;
+    /// [`EngineError::MetadataPending`] until it has its metadata;
+    /// [`EngineError::Backend`] if an index is out of range or the torrent is being checked.
+    fn set_wanted_files(
+        &self,
+        id: TorrentId,
+        wanted: &HashSet<usize>,
+    ) -> impl Future<Output = Result<(), EngineError>> + Send;
+
+    /// Downloads these files, in index order, before the others; an empty set restores the
+    /// usual order. The choice lasts until the session restarts.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::UnknownTorrent`] if the engine does not have the torrent;
+    /// [`EngineError::MetadataPending`] until it has its metadata;
+    /// [`EngineError::Backend`] if an index is out of range.
+    fn set_download_first(&self, id: TorrentId, files: &BTreeSet<usize>)
+    -> Result<(), EngineError>;
+
+    /// The peers the torrent is connected to; empty unless it is running.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::UnknownTorrent`] if the engine does not have the torrent.
+    fn peers(&self, id: TorrentId) -> Result<Vec<Peer>, EngineError>;
+
+    /// Queues manual endpoints for connection and returns the number of new peers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the torrent is unknown, not live, or private.
+    fn add_peers(&self, id: TorrentId, peers: &[PeerAddr]) -> Result<usize, EngineError>;
+
+    /// The torrent's own trackers sorted by URL; empty until its metadata is known.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::UnknownTorrent`] if the engine does not have the torrent.
+    fn trackers(&self, id: TorrentId) -> Result<Vec<Tracker>, EngineError>;
+
+    /// Replaces the torrent's own trackers; a running torrent announces to added ones at once.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::UnknownTorrent`] if the engine does not have the torrent;
+    /// [`EngineError::MetadataPending`] until it has its metadata.
+    fn set_trackers(
+        &self,
+        id: TorrentId,
+        trackers: &[Url],
+    ) -> impl Future<Output = Result<(), EngineError>> + Send;
 
     /// Whether a torrent that still reports checking has been told to pause.
     fn checking_paused(&self, _id: TorrentId) -> bool {

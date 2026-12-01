@@ -32,3 +32,6 @@ torrentide-gui = { workspace = true, features = ["testing"] }
 torrentide-testkit.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+
+[features]
+system-testing = ["torrentide-gui/system-testing"]

@@ -1,14 +1,23 @@
-//! Isolated librqbit sessions, a generated payload and a seeder for integration and end-to-end tests.
+//! Isolated librqbit sessions, generated payloads, a seeder and an HTTP tracker for integration
+//! and end-to-end tests.
 
 use std::{
-    net::{Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{self, AtomicUsize},
+    },
 };
 
 use librqbit::{
     AddTorrent, AddTorrentOptions, CreateTorrentOptions, CreateTorrentResult, ListenerOptions,
     ManagedTorrent, Session, SessionOptions, create_torrent, spawn_utils::BlockingSpawner,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    task::JoinHandle,
 };
 
 const PIECE_LENGTH: u32 = 32 * 1024;
@@ -58,6 +67,33 @@ pub async fn payload_torrent(dir: &Path) -> (Vec<u8>, CreateTorrentResult) {
     .await
     .unwrap();
     (content, torrent)
+}
+
+/// Files of the torrent [`multi_file_torrent`] creates. Each is a whole number of pieces, so
+/// either can be downloaded without writing to the other.
+pub const MULTI_FILE_NAMES: [&str; 2] = ["first.bin", "second.mkv"];
+
+/// Writes [`MULTI_FILE_NAMES`] into the empty `dir` and returns a torrent for them, whose
+/// files sit directly in `dir` when it is the output folder.
+///
+/// # Panics
+///
+/// If the files cannot be written or the torrent cannot be created.
+pub async fn multi_file_torrent(dir: &Path) -> CreateTorrentResult {
+    for (pieces, name) in (3..).zip(MULTI_FILE_NAMES) {
+        let content = vec![pieces; usize::from(pieces) * PIECE_LENGTH as usize];
+        std::fs::write(dir.join(name), content).unwrap();
+    }
+    create_torrent(
+        dir,
+        CreateTorrentOptions {
+            piece_length: Some(PIECE_LENGTH),
+            ..CreateTorrentOptions::default()
+        },
+        &BlockingSpawner::new(1),
+    )
+    .await
+    .unwrap()
 }
 
 /// Dials a loopback peer to seed or download a torrent, depending on which files are in `dir`.
@@ -122,4 +158,112 @@ async fn add_payload(
         .expect("payload torrent starts")
         .into_handle()
         .expect("payload torrent is managed")
+}
+
+/// What [`HttpTracker`] answers every announce with.
+#[derive(Clone, Debug)]
+pub enum TrackerReply {
+    /// Accepts the announce, returning these IPv4 peers with one seeder and no leechers.
+    Peers(Vec<SocketAddrV4>),
+    /// Refuses the announce with this `failure reason`.
+    Reject(String),
+}
+
+/// An HTTP tracker on loopback that counts announces and gives them all the same reply.
+#[derive(Debug)]
+pub struct HttpTracker {
+    url: String,
+    announces: Arc<AtomicUsize>,
+    task: JoinHandle<()>,
+}
+
+impl HttpTracker {
+    /// Starts the tracker on the current Tokio runtime.
+    ///
+    /// # Panics
+    ///
+    /// If it cannot listen on loopback.
+    pub async fn start(reply: TrackerReply) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("tracker listens");
+        let url = format!(
+            "http://{}/announce",
+            listener.local_addr().expect("tracker address")
+        );
+        let body: Arc<[u8]> = bencode_reply(&reply).into();
+        let announces = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&announces);
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(answer(stream, Arc::clone(&body), Arc::clone(&counter)));
+            }
+        });
+        Self {
+            url,
+            announces,
+            task,
+        }
+    }
+
+    /// The announce URL.
+    #[must_use]
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// How many announces it has answered.
+    #[must_use]
+    pub fn announces(&self) -> usize {
+        self.announces.load(atomic::Ordering::Relaxed)
+    }
+}
+
+impl Drop for HttpTracker {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn bencode_reply(reply: &TrackerReply) -> Vec<u8> {
+    let mut body = Vec::new();
+    match reply {
+        TrackerReply::Peers(peers) => {
+            body.extend_from_slice(b"d8:completei1e10:incompletei0e8:intervali1800e5:peers");
+            body.extend_from_slice(format!("{}:", peers.len() * 6).as_bytes());
+            for peer in peers {
+                body.extend_from_slice(&peer.ip().octets());
+                body.extend_from_slice(&peer.port().to_be_bytes());
+            }
+        }
+        TrackerReply::Reject(reason) => {
+            body.extend_from_slice(
+                format!("d14:failure reason{}:{reason}", reason.len()).as_bytes(),
+            );
+        }
+    }
+    body.push(b'e');
+    body
+}
+
+/// Answers one request; a client that hangs up early only loses its own announce.
+async fn answer(mut stream: TcpStream, body: Arc<[u8]>, announces: Arc<AtomicUsize>) {
+    let mut request = Vec::new();
+    let mut buffer = [0; 1024];
+    while !request.ends_with(b"\r\n\r\n") {
+        match stream.read(&mut buffer).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => request.extend_from_slice(&buffer[..read]),
+        }
+    }
+    if !request.starts_with(b"GET /announce?") {
+        return;
+    }
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    if stream.write_all(head.as_bytes()).await.is_ok() && stream.write_all(&body).await.is_ok() {
+        announces.fetch_add(1, atomic::Ordering::Relaxed);
+    }
 }

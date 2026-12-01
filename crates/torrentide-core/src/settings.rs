@@ -5,7 +5,7 @@ mod file;
 use std::{
     fmt,
     num::{NonZeroU16, NonZeroU32},
-    path::PathBuf,
+    path::{Path, PathBuf},
     str::FromStr,
 };
 
@@ -148,6 +148,63 @@ pub struct Downloads {
     /// Add new torrents paused instead of starting them immediately.
     #[serde(default, skip_serializing_if = "is_false")]
     pub start_paused: bool,
+    /// Files of newly added torrents with these extensions are downloaded before the others.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub download_first: Vec<Extension>,
+}
+
+/// A file name extension without its dot, kept in lower case because matching ignores case.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Extension(String);
+
+impl Extension {
+    /// Whether the last extension of `path` is this one, ignoring case.
+    #[must_use]
+    pub fn matches(&self, path: &Path) -> bool {
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.to_lowercase() == self.0)
+    }
+}
+
+/// Text that is not a single file name extension.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("expected a file extension such as mkv, without spaces or inner dots")]
+pub struct ExtensionError;
+
+impl FromStr for Extension {
+    type Err = ExtensionError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let extension = text.strip_prefix('.').unwrap_or(text);
+        let invalid =
+            |character: char| matches!(character, '.' | '/' | '\\') || character.is_whitespace();
+        if extension.is_empty() || extension.contains(invalid) {
+            return Err(ExtensionError);
+        }
+        Ok(Self(extension.to_lowercase()))
+    }
+}
+
+impl TryFrom<String> for Extension {
+    type Error = ExtensionError;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.parse()
+    }
+}
+
+impl From<Extension> for String {
+    fn from(extension: Extension) -> Self {
+        extension.0
+    }
+}
+
+impl fmt::Display for Extension {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
 }
 
 /// How peers reach the client.
@@ -241,6 +298,10 @@ impl Seeding {
 pub struct Ratio(NonZeroU32);
 
 impl Ratio {
+    pub(crate) const fn from_hundredths(hundredths: NonZeroU32) -> Self {
+        Self(hundredths)
+    }
+
     pub(crate) const fn hundredths(self) -> u32 {
         self.0.get()
     }
@@ -465,6 +526,7 @@ impl Settings {
             downloads: Downloads {
                 dir: download_dir,
                 start_paused: false,
+                download_first: Vec::new(),
             },
             connection: Connection {
                 listen_port,
@@ -587,7 +649,7 @@ mod tests {
         let text = DOCUMENT
             .replace(
                 "dir = \"/home/user/Downloads\"",
-                "dir = \"/home/user/Downloads\"\nstart_paused = true",
+                "dir = \"/home/user/Downloads\"\nstart_paused = true\ndownload_first = [\"mkv\", \"mp4\"]",
             )
             .replace(
                 "listen_port = 51413",
@@ -628,6 +690,34 @@ mod tests {
         let written: toml::Table = saved.parse().unwrap();
         assert_eq!(written, original);
         assert_eq!(Settings::from_toml(&saved).unwrap(), loaded);
+    }
+
+    #[test]
+    fn download_first_extensions_ignore_case_and_a_leading_dot() {
+        let extension: Extension = ".MKV".parse().unwrap();
+
+        assert_eq!(extension.to_string(), "mkv");
+        assert!(extension.matches(Path::new("Show/Episode.mkv")));
+        assert!(extension.matches(Path::new("Episode.Mkv")));
+        assert!(!extension.matches(Path::new("Episode.mkv.part")));
+        assert!(!extension.matches(Path::new("mkv")));
+    }
+
+    #[test]
+    fn rejects_invalid_download_first_extensions() {
+        for input in ["", ".", "tar.gz", "m kv", "a/b"] {
+            let text = DOCUMENT.replace(
+                "dir = \"/home/user/Downloads\"",
+                &format!("dir = \"/home/user/Downloads\"\ndownload_first = [{input:?}]"),
+            );
+            let Err(SettingsError::Invalid(error)) = Settings::from_toml(&text) else {
+                panic!("expected an invalid extension: {input:?}");
+            };
+            assert!(
+                error.to_string().contains("expected a file extension"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

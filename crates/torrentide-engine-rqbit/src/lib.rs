@@ -1,24 +1,26 @@
 //! BitTorrent engine for Torrentide, backed by librqbit.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fmt,
     net::{Ipv6Addr, SocketAddr},
     num::NonZeroU32,
     sync::{Arc, Mutex},
+    time::SystemTime,
 };
 
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListenerOptions,
-    ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig, TorrentStats,
-    TorrentStatsState,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, AnnounceResult, DhtSessionConfig,
+    ListenerOptions, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig,
+    TorrentStats, TorrentStatsState, TrackerStatus,
     dht::{DhtPersistenceConfig, Id20},
-    limits::LimitsConfig,
+    limits::{Limits, LimitsConfig},
 };
 use tokio::task::{self, JoinHandle};
 use torrentide_core::{
-    AddOptions, AddSource, BoxError, Engine, EngineError, Magnet, Paths, RemoveMode, Settings,
-    Speed, StartMode, TorrentId, TorrentState, TorrentStatus,
+    AddOptions, AddSource, BoxError, Engine, EngineError, Magnet, Paths, Peer, PeerAddr,
+    RemoveMode, Settings, Speed, StartMode, TorrentFile, TorrentId, TorrentState, TorrentStatus,
+    Tracker, TrackerState, Transport,
 };
 use url::Url;
 
@@ -125,6 +127,19 @@ impl RqbitEngine {
         session
             .get(Id20::new(id.info_hash()).into())
             .ok_or(EngineError::UnknownTorrent(id))
+    }
+
+    /// The torrent, or `None` while it is a magnet whose metadata is not added yet.
+    fn resolved(&self, id: TorrentId) -> Result<Option<Arc<ManagedTorrent>>, EngineError> {
+        let session = self.session()?;
+        if self.pending.lock().unwrap().contains_key(&id) {
+            return Ok(None);
+        }
+        Self::torrent(session, id).map(Some)
+    }
+
+    fn with_metadata(&self, id: TorrentId) -> Result<Arc<ManagedTorrent>, EngineError> {
+        self.resolved(id)?.ok_or(EngineError::MetadataPending(id))
     }
 
     fn spawn_fetch(
@@ -249,6 +264,16 @@ fn rate_limits(speed: &Speed) -> LimitsConfig {
     }
 }
 
+fn set_limits(rates: &Limits, speed: &Speed) {
+    let limits = rate_limits(speed);
+    if rates.get_download_bps() != limits.download_bps {
+        rates.set_download_bps(limits.download_bps);
+    }
+    if rates.get_upload_bps() != limits.upload_bps {
+        rates.set_upload_bps(limits.upload_bps);
+    }
+}
+
 /// librqbit options for `settings`; every file the session writes lives under `paths`.
 fn session_options(paths: &Paths, settings: &Settings) -> SessionOptions {
     // librqbit's defaults would put both files in rqbit's own folders, outside `paths`.
@@ -313,6 +338,42 @@ fn backend(error: impl Into<BoxError>) -> EngineError {
     EngineError::Backend(error.into())
 }
 
+fn is_private(torrent: &ManagedTorrent) -> Result<bool, EngineError> {
+    torrent
+        .with_metadata(|metadata| metadata.info.info().private)
+        .map_err(backend)
+}
+
+fn transport(kind: Option<impl fmt::Display>) -> Result<Option<Transport>, EngineError> {
+    // librqbit does not export its connection kind, only its display name.
+    match kind.map(|kind| kind.to_string()).as_deref() {
+        None => Ok(None),
+        Some("tcp") => Ok(Some(Transport::Tcp)),
+        Some("uTP") => Ok(Some(Transport::Utp)),
+        Some("socks") => Ok(Some(Transport::Socks)),
+        Some(other) => Err(backend(format!("unknown connection kind {other}"))),
+    }
+}
+
+fn tracker_state(status: Option<&TrackerStatus>, live: bool) -> TrackerState {
+    match status {
+        None if live => TrackerState::Updating,
+        None => TrackerState::NotContacted,
+        // A due announce is in flight, so its previous outcome is stale.
+        Some(status) if live && status.next_announce <= SystemTime::now() => TrackerState::Updating,
+        Some(status) => match &status.last_result {
+            AnnounceResult::Ok(announced) => TrackerState::Working {
+                seeders: announced.seeders,
+                leechers: announced.leechers,
+                peers: announced.peers,
+                warning: announced.warning.clone(),
+            },
+            AnnounceResult::Rejected(reason) => TrackerState::Rejected(reason.clone()),
+            AnnounceResult::Failed(error) => TrackerState::Failed(error.clone()),
+        },
+    }
+}
+
 async fn wait_for_task(task: JoinHandle<()>) {
     if let Err(error) = task.await
         && error.is_panic()
@@ -357,14 +418,7 @@ fn canonical_uri(magnet: &Magnet) -> String {
 
 impl Engine for RqbitEngine {
     fn set_rate_limits(&self, limits: &Speed) -> Result<(), EngineError> {
-        let rates = &self.session()?.ratelimits;
-        let limits = rate_limits(limits);
-        if rates.get_download_bps() != limits.download_bps {
-            rates.set_download_bps(limits.download_bps);
-        }
-        if rates.get_upload_bps() != limits.upload_bps {
-            rates.set_upload_bps(limits.upload_bps);
-        }
+        set_limits(&self.session()?.ratelimits, limits);
         Ok(())
     }
 
@@ -572,6 +626,156 @@ impl Engine for RqbitEngine {
             }));
             statuses
         })
+    }
+
+    fn set_torrent_limits(&self, id: TorrentId, limits: &Speed) -> Result<(), EngineError> {
+        set_limits(&self.with_metadata(id)?.shared().ratelimits, limits);
+        Ok(())
+    }
+
+    async fn set_torrent_dht(&self, id: TorrentId, enabled: bool) -> Result<(), EngineError> {
+        let session = self.session()?;
+        let torrent = self.with_metadata(id)?;
+        if torrent.shared().is_dht_enabled() == enabled {
+            return Ok(());
+        }
+        torrent.shared().set_dht_enabled(enabled);
+        // Peer discovery is built when a torrent starts, so only a running torrent that can
+        // use the session's DHT must restart.
+        if torrent.live().is_none() || session.get_dht().is_none() || is_private(&torrent)? {
+            return Ok(());
+        }
+        session.pause(&torrent).await.map_err(backend)?;
+        session.unpause(&torrent).await.map_err(backend)
+    }
+
+    fn is_private(&self, id: TorrentId) -> Result<bool, EngineError> {
+        self.resolved(id)?
+            .map_or(Ok(false), |torrent| is_private(&torrent))
+    }
+
+    fn files(&self, id: TorrentId) -> Result<Vec<TorrentFile>, EngineError> {
+        let Some(torrent) = self.resolved(id)? else {
+            return Ok(Vec::new());
+        };
+        let progress = torrent.stats().file_progress;
+        let wanted = torrent.only_files();
+        let first = torrent.preferred_files();
+        torrent
+            .with_metadata(|metadata| {
+                metadata
+                    .file_infos
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, file)| !file.attrs.padding)
+                    .map(|(index, file)| TorrentFile {
+                        index,
+                        path: file.relative_filename.clone(),
+                        size: file.len,
+                        done: progress.get(index).copied().unwrap_or(0),
+                        wanted: wanted.as_ref().is_none_or(|wanted| wanted.contains(&index)),
+                        download_first: first.contains(&index),
+                    })
+                    .collect()
+            })
+            .map_err(backend)
+    }
+
+    async fn set_wanted_files(
+        &self,
+        id: TorrentId,
+        wanted: &HashSet<usize>,
+    ) -> Result<(), EngineError> {
+        let session = self.session()?;
+        let torrent = self.with_metadata(id)?;
+        session
+            .update_only_files(&torrent, wanted)
+            .await
+            .map_err(backend)
+    }
+
+    fn set_download_first(
+        &self,
+        id: TorrentId,
+        files: &BTreeSet<usize>,
+    ) -> Result<(), EngineError> {
+        let files: Vec<_> = files.iter().copied().collect();
+        self.with_metadata(id)?
+            .set_preferred_files(&files)
+            .map_err(backend)
+    }
+
+    fn peers(&self, id: TorrentId) -> Result<Vec<Peer>, EngineError> {
+        let Some(live) = self.resolved(id)?.and_then(|torrent| torrent.live()) else {
+            return Ok(Vec::new());
+        };
+        #[expect(
+            clippy::default_trait_access,
+            reason = "librqbit does not export the filter type; its default lists live peers"
+        )]
+        let snapshot = live.per_peer_stats_snapshot(Default::default());
+        snapshot
+            .peers
+            .into_iter()
+            .map(|(address, stats)| {
+                Ok(Peer {
+                    address: address.parse().map_err(backend)?,
+                    client: stats.client_name,
+                    transport: transport(stats.conn_kind)?,
+                    downloaded: stats.counters.fetched_bytes,
+                    uploaded: stats.counters.uploaded_bytes,
+                })
+            })
+            .collect()
+    }
+
+    fn add_peers(&self, id: TorrentId, peers: &[PeerAddr]) -> Result<usize, EngineError> {
+        let not_running = || EngineError::TorrentNotRunning(id);
+        let torrent = self.resolved(id)?.ok_or_else(not_running)?;
+        if torrent.live().is_none() {
+            return Err(not_running());
+        }
+        if is_private(&torrent)? {
+            return Err(EngineError::PrivateTorrent(id));
+        }
+        torrent
+            .add_peers(peers.iter().copied().map(SocketAddr::from))
+            .map_err(|error| match error {
+                librqbit::Error::TorrentIsNotLive => not_running(),
+                error => backend(error),
+            })
+    }
+
+    fn trackers(&self, id: TorrentId) -> Result<Vec<Tracker>, EngineError> {
+        let Some(torrent) = self.resolved(id)? else {
+            return Ok(Vec::new());
+        };
+        let live = torrent.live().is_some();
+        let mut statuses = torrent.shared().tracker_statuses();
+        let mut trackers: Vec<_> = torrent
+            .shared()
+            .trackers()
+            .into_iter()
+            .map(|url| {
+                let status = statuses.remove(&url);
+                Tracker {
+                    state: tracker_state(status.as_ref(), live),
+                    next_announce: status.filter(|_| live).map(|status| status.next_announce),
+                    url,
+                }
+            })
+            .collect();
+        trackers.sort_unstable_by(|a, b| a.url.cmp(&b.url));
+        Ok(trackers)
+    }
+
+    async fn set_trackers(&self, id: TorrentId, trackers: &[Url]) -> Result<(), EngineError> {
+        let session = self.session()?;
+        let torrent = self.with_metadata(id)?;
+        session
+            .update_trackers(&torrent, trackers.iter().cloned().collect())
+            .await
+            .map_err(backend)
     }
 
     fn checking_paused(&self, id: TorrentId) -> bool {

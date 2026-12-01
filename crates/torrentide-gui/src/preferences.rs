@@ -7,7 +7,8 @@ use std::{
 };
 
 use torrentide_core::{
-    Behaviour, BitTorrent, ColorScheme, LogLevel, Queue, Seeding, Settings, Speed, WidgetStyle,
+    Behaviour, BitTorrent, ColorScheme, Extension, LogLevel, Queue, Seeding, Settings, Speed,
+    WidgetStyle,
 };
 
 const SCHEMES: [ColorScheme; 3] = [ColorScheme::System, ColorScheme::Light, ColorScheme::Dark];
@@ -42,6 +43,8 @@ pub struct Preferences {
     pub log_level: LogLevel,
     /// Add new torrents without starting them.
     pub start_paused: bool,
+    /// Extensions of the files new torrents download before their others.
+    pub download_first: Vec<Extension>,
     /// Map the listen port using `UPnP` at engine startup.
     pub port_forwarding: bool,
     /// Transfer rate limits.
@@ -64,6 +67,7 @@ impl From<&Settings> for Preferences {
             style: settings.appearance.style,
             log_level: settings.log.level,
             start_paused: settings.downloads.start_paused,
+            download_first: settings.downloads.download_first.clone(),
             port_forwarding: settings.connection.port_forwarding,
             speed: settings.speed.clone(),
             queue: settings.queue.clone(),
@@ -87,6 +91,7 @@ pub(super) struct Draft {
     pub style: i32,
     pub log_level: i32,
     pub start_paused: bool,
+    pub download_first: String,
     pub port_forwarding: bool,
     pub download_limit: String,
     pub upload_limit: String,
@@ -111,6 +116,7 @@ pub(super) struct Dialog {
     pub browsing: bool,
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum InputError {
     Folder,
     Port,
@@ -122,6 +128,7 @@ pub(super) enum InputError {
     QueueMaximum,
     Ratio,
     Minutes,
+    DownloadFirst,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -160,6 +167,12 @@ impl From<&Preferences> for Draft {
             style: choice_index(&STYLES, &preferences.style),
             log_level: choice_index(&LEVELS, &preferences.log_level),
             start_paused: preferences.start_paused,
+            download_first: preferences
+                .download_first
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" "),
             port_forwarding: preferences.port_forwarding,
             download_limit: optional_text(preferences.speed.download_limit),
             upload_limit: optional_text(preferences.speed.upload_limit),
@@ -183,7 +196,7 @@ pub(super) fn scheme_index(scheme: ColorScheme) -> i32 {
     choice_index(&SCHEMES, &scheme)
 }
 
-fn choice_index<T: PartialEq>(choices: &[T], value: &T) -> i32 {
+pub(super) fn choice_index<T: PartialEq>(choices: &[T], value: &T) -> i32 {
     choices
         .iter()
         .position(|choice| choice == value)
@@ -195,18 +208,18 @@ pub(super) fn scheme(index: i32) -> ColorScheme {
     choice(&SCHEMES, index)
 }
 
-fn choice<T: Copy>(choices: &[T], index: i32) -> T {
+pub(super) fn choice<T: Copy>(choices: &[T], index: i32) -> T {
     usize::try_from(index)
         .ok()
         .and_then(|index| choices.get(index).copied())
         .expect("the combo box index matches a preference choice")
 }
 
-fn optional_text(value: Option<impl ToString>) -> String {
+pub(super) fn optional_text(value: Option<impl ToString>) -> String {
     value.map_or_else(String::new, |value| value.to_string())
 }
 
-fn speed_limit(text: &str, error: InputError) -> Result<Option<NonZeroU32>, InputError> {
+pub(super) fn speed_limit(text: &str, error: InputError) -> Result<Option<NonZeroU32>, InputError> {
     let text = text.trim();
     if text.is_empty() {
         return Ok(None);
@@ -242,6 +255,13 @@ impl Draft {
             style: choice(&STYLES, draft.style),
             log_level: choice(&LEVELS, draft.log_level),
             start_paused: draft.start_paused,
+            download_first: draft
+                .download_first
+                .split(|character: char| character == ',' || character.is_whitespace())
+                .filter(|extension| !extension.is_empty())
+                .map(str::parse)
+                .collect::<Result<_, _>>()
+                .map_err(|_parse_error| InputError::DownloadFirst)?,
             port_forwarding: draft.port_forwarding,
             speed: Speed {
                 download_limit: speed_limit(&draft.download_limit, InputError::DownloadLimit)?,

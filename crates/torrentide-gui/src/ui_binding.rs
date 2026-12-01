@@ -3,17 +3,18 @@ use std::{num::NonZeroU32, rc::{Rc, Weak}};
 #[cfg(any(test, feature = "testing"))]
 use i_slint_backend_testing::ElementQuery;
 use slint::Model as _;
-use slint::{CloseRequestResponse, ComponentHandle, LogicalSize, ModelExt as _, ModelRc, PhysicalPosition, PlatformError, VecModel};
+use slint::{CloseRequestResponse, ComponentHandle, LogicalSize, ModelExt as _, ModelRc, PhysicalPosition, PlatformError, SharedString, VecModel};
 use torrentide_core::{ColorScheme, QueueMove, RemoveMode, SortDirection, WindowGeometry, prefill_links};
 
-use super::{ColumnChoice, ColumnSpec, Row, TrayAction, TrayUi, Ui};
+use super::{ColumnChoice, ColumnSpec, FileRow, PeerRow, Row, TrackerRow, TrackerStatus, TrayAction, TrayUi, Ui};
 use crate::columns::{Align, CellKind, Sort};
+use crate::details::OptionsDraft;
 use crate::preferences::{self, Dialog, Draft, InputError, RemoveConfirmation};
 use crate::selection::{ClickMode, Navigation};
 use crate::{Action, Failure, Preferences, Window};
 use generated::{
     Cell, CellAlign, FailureKind, MainWindow, PreferencesDraft, PreferencesError, TableMove, ToolbarAction,
-    TorrentRow, Tray,
+    TorrentOptionsDraft, TorrentRow, Tray,
 };
 
 pub(super) fn create() -> Result<Rc<dyn Ui>, PlatformError> {
@@ -80,6 +81,35 @@ fn torrent_action(action: ToolbarAction) -> Action {
         ToolbarAction::QueueBottom => Action::Move(QueueMove::Bottom),
         ToolbarAction::RemoveKeepingFiles => Action::Remove(RemoveMode::KeepFiles),
         ToolbarAction::RemoveDeletingFiles => Action::Remove(RemoveMode::DeleteFiles),
+    }
+}
+
+fn input_error(error: InputError) -> PreferencesError {
+    match error {
+        InputError::Folder => PreferencesError::Folder,
+        InputError::Port => PreferencesError::Port,
+        InputError::Save => PreferencesError::Save,
+        InputError::FolderEncoding => PreferencesError::FolderEncoding,
+        InputError::Browse => PreferencesError::Browse,
+        InputError::DownloadLimit => PreferencesError::DownloadLimit,
+        InputError::UploadLimit => PreferencesError::UploadLimit,
+        InputError::QueueMaximum => PreferencesError::QueueMaximum,
+        InputError::Ratio => PreferencesError::Ratio,
+        InputError::Minutes => PreferencesError::Minutes,
+        InputError::DownloadFirst => PreferencesError::DownloadFirst,
+    }
+}
+
+/// Updates `model` in place when its length is unchanged, so list views keep their scroll position.
+fn sync_model<T: Clone + PartialEq + 'static>(model: &ModelRc<T>, rows: Vec<T>, set: impl FnOnce(ModelRc<T>)) {
+    if model.row_count() == rows.len() {
+        for (index, row) in rows.into_iter().enumerate() {
+            if model.row_data(index).as_ref() != Some(&row) {
+                model.set_row_data(index, row);
+            }
+        }
+    } else {
+        set(ModelRc::new(VecModel::from(rows)));
     }
 }
 
@@ -206,14 +236,7 @@ impl Ui for Binding {
                 window.add_clicked();
             }
         });
-        self.0
-            .on_magnet_prefill(|text| prefill_links(text.as_str()).into());
-        let target = Weak::clone(window);
-        self.0.on_add_magnets(move |text| {
-            target.upgrade().map_or_else(Default::default, |window| {
-                window.submit_magnets(text.as_str()).into()
-            })
-        });
+        self.bind_entry_dialog(window);
         let target = Weak::clone(window);
         self.0.on_action_clicked(move |action| {
             if let Some(window) = target.upgrade() {
@@ -244,6 +267,7 @@ impl Ui for Binding {
                 window.browse_preferences();
             }
         });
+        self.bind_details(window);
     }
 
     fn set_columns(&self, columns: &[ColumnSpec], choices: &[ColumnChoice]) {
@@ -308,12 +332,17 @@ impl Ui for Binding {
             let kind = match kind {
                 Failure::AddFile => FailureKind::AddFile,
                 Failure::AddMagnet => FailureKind::AddMagnet,
+                Failure::AddPeers => FailureKind::AddPeers,
                 Failure::Pause => FailureKind::Pause,
                 Failure::Resume => FailureKind::Resume,
                 Failure::ForceStart => FailureKind::ForceStart,
                 Failure::QueueMove => FailureKind::QueueMove,
                 Failure::Remove => FailureKind::Remove,
                 Failure::EngineSettings => FailureKind::EngineSettings,
+                Failure::TorrentOptions => FailureKind::TorrentOptions,
+                Failure::Files => FailureKind::Files,
+                Failure::FileOrder => FailureKind::FileOrder,
+                Failure::Trackers => FailureKind::Trackers,
             };
             (kind, detail)
         });
@@ -359,19 +388,7 @@ impl Ui for Binding {
     }
 
     fn show_preferences_error(&self, error: InputError, detail: String) {
-        let kind = match error {
-            InputError::Folder => PreferencesError::Folder,
-            InputError::Port => PreferencesError::Port,
-            InputError::Save => PreferencesError::Save,
-            InputError::FolderEncoding => PreferencesError::FolderEncoding,
-            InputError::Browse => PreferencesError::Browse,
-            InputError::DownloadLimit => PreferencesError::DownloadLimit,
-            InputError::UploadLimit => PreferencesError::UploadLimit,
-            InputError::QueueMaximum => PreferencesError::QueueMaximum,
-            InputError::Ratio => PreferencesError::Ratio,
-            InputError::Minutes => PreferencesError::Minutes,
-        };
-        self.0.invoke_show_preferences_error(kind, detail.into());
+        self.0.invoke_show_preferences_error(input_error(error), detail.into());
     }
 
     fn set_preferences_browsing(&self, browsing: bool) {
@@ -380,6 +397,66 @@ impl Ui for Binding {
 
     fn set_preferences_folder(&self, folder: &str) {
         self.0.invoke_set_preferences_folder(folder.into());
+    }
+
+    fn set_details_visible(&self, visible: bool) {
+        self.0.set_details_visible(visible);
+    }
+
+    fn set_details(&self, files: &[FileRow], peers: &[PeerRow], trackers: &[TrackerRow], private: bool) {
+        let files = files.iter().map(|file| generated::FileRow {
+            index: file.index,
+            path: file.path.clone(),
+            size: file.size.clone(),
+            progress: file.progress.clone(),
+            wanted: file.wanted,
+            download_first: file.download_first,
+        }).collect();
+        sync_model(&self.0.get_files(), files, |model| self.0.set_files(model));
+        let peers = peers.iter().map(|peer| generated::PeerRow {
+            address: peer.address.clone(),
+            client: peer.client.clone(),
+            transport: peer.transport.clone(),
+            downloaded: peer.downloaded.clone(),
+            uploaded: peer.uploaded.clone(),
+        }).collect();
+        sync_model(&self.0.get_peers(), peers, |model| self.0.set_peers(model));
+        let trackers = trackers.iter().map(|tracker| generated::TrackerRow {
+            url: tracker.url.clone(),
+            status: match tracker.status {
+                TrackerStatus::NotContacted => generated::TrackerStatus::NotContacted,
+                TrackerStatus::Updating => generated::TrackerStatus::Updating,
+                TrackerStatus::Working => generated::TrackerStatus::Working,
+                TrackerStatus::Rejected => generated::TrackerStatus::Rejected,
+                TrackerStatus::Failed => generated::TrackerStatus::Failed,
+            },
+            message: tracker.message.clone(),
+            seeders: tracker.seeders.clone(),
+            leechers: tracker.leechers.clone(),
+            peers: tracker.peers.clone(),
+            next_announce: tracker.next_announce.clone(),
+        }).collect();
+        sync_model(&self.0.get_trackers(), trackers, |model| self.0.set_trackers(model));
+        self.0.set_torrent_private(private);
+    }
+
+    fn torrent_options(&self) -> OptionsDraft {
+        self.0.invoke_torrent_options().into()
+    }
+
+    fn show_torrent_options(&self, draft: OptionsDraft) {
+        self.0.invoke_show_torrent_options(draft.into());
+    }
+
+    fn set_torrent_options_error(&self, error: Option<InputError>) {
+        match error {
+            Some(error) => self.0.invoke_show_torrent_options_error(input_error(error)),
+            None => self.0.set_torrent_options_error(SharedString::default()),
+        }
+    }
+
+    fn show_trackers_input(&self, text: &str) {
+        self.0.invoke_show_trackers_input(text.into());
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -454,6 +531,86 @@ impl Binding {
             }
         });
     }
+
+    fn bind_entry_dialog(&self, window: &Weak<Window>) {
+        self.0
+            .on_magnet_prefill(|text| prefill_links(text.as_str()).into());
+        let target = Weak::clone(window);
+        self.0.on_add_magnets(move |text| {
+            target.upgrade().map_or_else(Default::default, |window| {
+                window.submit_magnets(text.as_str()).into()
+            })
+        });
+        let weak = Weak::clone(window);
+        self.0.on_capture_peer_target(move || {
+            weak.upgrade().is_some_and(|window| window.capture_peer_target())
+        });
+        let weak = Weak::clone(window);
+        self.0.on_add_peers(move |text| {
+            weak.upgrade().map_or(0, |window| window.submit_peers(text.as_str()))
+        });
+    }
+
+    fn bind_details(&self, window: &Weak<Window>) {
+        let target = Weak::clone(window);
+        self.0.on_toggle_details(move || {
+            if let Some(window) = target.upgrade() {
+                window.toggle_details();
+            }
+        });
+        let target = Weak::clone(window);
+        self.0.on_apply_torrent_options(move |draft| {
+            if let Some(window) = target.upgrade() {
+                window.apply_torrent_options(&draft.into());
+            }
+        });
+        let target = Weak::clone(window);
+        self.0.on_file_toggled(move |index, wanted| {
+            if let Some(window) = target.upgrade() {
+                window.file_toggled(index, wanted);
+            }
+        });
+        let target = Weak::clone(window);
+        self.0.on_file_first_toggled(move |index, first| {
+            if let Some(window) = target.upgrade() {
+                window.file_first_toggled(index, first);
+            }
+        });
+        let target = Weak::clone(window);
+        self.0.on_apply_trackers(move |text| {
+            target.upgrade().map_or_else(Default::default, |window| {
+                window.apply_trackers(text.as_str()).into()
+            })
+        });
+    }
+}
+
+impl From<TorrentOptionsDraft> for OptionsDraft {
+    fn from(draft: TorrentOptionsDraft) -> Self {
+        Self {
+            download_limit: draft.download_limit.into(),
+            upload_limit: draft.upload_limit.into(),
+            ratio_goal: draft.ratio_goal,
+            ratio: draft.ratio.into(),
+            minutes_goal: draft.minutes_goal,
+            minutes: draft.minutes.into(),
+            dht: draft.dht,
+        }
+    }
+}
+
+impl From<OptionsDraft> for TorrentOptionsDraft {
+    fn from(draft: OptionsDraft) -> Self {
+        Self {
+            download_limit: draft.download_limit.into(),
+            upload_limit: draft.upload_limit.into(),
+            ratio_goal: draft.ratio_goal,
+            ratio: draft.ratio.into(),
+            minutes_goal: draft.minutes_goal,
+            minutes: draft.minutes.into(),
+            dht: draft.dht,
+        }
+    }
 }
 
 impl From<PreferencesDraft> for Draft {
@@ -467,6 +624,7 @@ impl From<PreferencesDraft> for Draft {
             style: draft.style,
             log_level: draft.log_level,
             start_paused: draft.start_paused,
+            download_first: draft.download_first.into(),
             port_forwarding: draft.port_forwarding,
             download_limit: draft.download_limit.into(),
             upload_limit: draft.upload_limit.into(),
@@ -497,6 +655,7 @@ impl From<Draft> for PreferencesDraft {
             style: draft.style,
             log_level: draft.log_level,
             start_paused: draft.start_paused,
+            download_first: draft.download_first.into(),
             port_forwarding: draft.port_forwarding,
             download_limit: draft.download_limit.into(),
             upload_limit: draft.upload_limit.into(),

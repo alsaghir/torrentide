@@ -63,3 +63,5 @@ deny = [
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# The librqbit fork that carries patches not yet released upstream.
+allow-git = ["https://github.com/alsaghir/rqbit"]

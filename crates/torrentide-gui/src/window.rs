@@ -6,6 +6,7 @@ use std::fmt::{self, Write as _};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak as RcWeak};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 #[cfg(any(test, feature = "testing"))]
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
@@ -18,11 +19,12 @@ use slint::{EventLoopError, Model, PlatformError, VecModel};
 use tokio::sync::oneshot;
 use tokio::sync::watch;
 use torrentide_core::{
-    self, Behaviour, ColorScheme, ColumnLayout, Magnet, SortDirection, Table, TableSort, Torrent,
-    TorrentId, WidgetStyle, WindowGeometry,
+    self, Behaviour, ColorScheme, ColumnLayout, Magnet, PeerAddr, SortDirection, Table, TableSort,
+    Torrent, TorrentDetails, TorrentId, TorrentOverrides, Url, WidgetStyle, WindowGeometry,
 };
 
 use crate::columns::{self, Activity, CellValue, Column, ColumnId, Rate, Sort, TableLayout};
+use crate::details::{self, OptionsDraft};
 use crate::preferences::{Dialog, Draft, InputError, Panel, RemoveConfirmation};
 use crate::selection::{ClickMode, Navigation, Selection};
 use crate::ui::{self, Cell, ColumnChoice, ColumnSpec, Row, TrayAction, TrayUi, Ui};
@@ -96,6 +98,8 @@ pub enum Failure {
     AddFile,
     /// Adding a magnet link failed.
     AddMagnet,
+    /// Adding peers to a torrent failed.
+    AddPeers,
     /// Pausing a torrent failed.
     Pause,
     /// Resuming a torrent failed.
@@ -108,6 +112,14 @@ pub enum Failure {
     Remove,
     /// Applying saved settings to the running engine failed.
     EngineSettings,
+    /// Saving or applying a torrent's own options failed.
+    TorrentOptions,
+    /// Choosing which files of a torrent to download failed.
+    Files,
+    /// Choosing which files of a torrent to download first failed.
+    FileOrder,
+    /// Changing a torrent's trackers failed.
+    Trackers,
 }
 
 /// A handle that can report an action failure from any thread.
@@ -613,6 +625,8 @@ pub struct Window {
     geometry_closed: RefCell<Option<Box<GeometryClosed>>>,
     add: RefCell<Option<Rc<AddCallback>>>,
     add_magnets: RefCell<Option<Rc<MagnetsCallback>>>,
+    add_peers: RefCell<Option<Rc<PeersCallback>>>,
+    peer_target: ValueCell<Option<TorrentId>>,
     action: RefCell<Option<Rc<ActionCallback>>>,
     rows: Rc<VecModel<Row>>,
     shown: RefCell<Vec<ShownRow>>,
@@ -624,6 +638,12 @@ pub struct Window {
     preferences: RefCell<Option<Rc<Panel>>>,
     preferences_generation: ValueCell<u64>,
     remove_confirmation: ValueCell<RemoveConfirmation>,
+    details_visible: ValueCell<bool>,
+    /// The only selected torrent, whose details the pane shows.
+    details_target: ValueCell<Option<TorrentId>>,
+    /// The torrent whose saved options fill the Options tab, so a refresh keeps unapplied edits.
+    options_for: ValueCell<Option<TorrentId>>,
+    details: RefCell<Option<Rc<details::Panel>>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -661,6 +681,7 @@ type GeometryClosed = dyn Fn(WindowGeometry);
 type ColumnsChanged = dyn Fn(Vec<ColumnLayout>);
 type AddCallback = dyn Fn();
 type MagnetsCallback = dyn Fn(Vec<Magnet>);
+type PeersCallback = dyn Fn(TorrentId, Vec<PeerAddr>);
 type ActionCallback = dyn Fn(Action, Vec<TorrentId>);
 
 /// The torrent a row last displayed, so an unchanged torrent skips formatting entirely.
@@ -720,6 +741,8 @@ impl Window {
             geometry_closed: RefCell::default(),
             add: RefCell::default(),
             add_magnets: RefCell::default(),
+            add_peers: RefCell::default(),
+            peer_target: ValueCell::default(),
             action: RefCell::default(),
             rows: Rc::default(),
             shown: RefCell::default(),
@@ -731,6 +754,10 @@ impl Window {
             preferences: RefCell::default(),
             preferences_generation: ValueCell::default(),
             remove_confirmation: ValueCell::default(),
+            details_visible: ValueCell::default(),
+            details_target: ValueCell::default(),
+            options_for: ValueCell::default(),
+            details: RefCell::default(),
         });
         WINDOWS.with_borrow_mut(|windows| windows.insert(target.0, Rc::downgrade(&window)));
         window.hydrate(&*window.ui(), window.scheme.get());
@@ -762,6 +789,8 @@ impl Window {
         if let Some(panel) = self.preferences.borrow().as_ref() {
             ui.set_running_preferences(&(panel.current)());
         }
+        ui.set_details_visible(self.details_visible.get());
+        self.refresh_details();
     }
 
     fn replacement(
@@ -775,6 +804,7 @@ impl Window {
         let old = self.ui();
         let new = ui::create(style)?;
         self.hydrate(&*new, scheme);
+        new.show_torrent_options(old.torrent_options());
         new.set_geometry(&old.geometry());
         if old.is_visible() {
             new.set_position(old.position());
@@ -1196,6 +1226,39 @@ impl Window {
         self.add_magnets.replace(Some(Rc::new(callback)));
     }
 
+    /// Registers how to add the peer addresses accepted by the dialog.
+    pub fn on_add_peers(&self, callback: impl Fn(TorrentId, Vec<PeerAddr>) + 'static) {
+        self.add_peers.replace(Some(Rc::new(callback)));
+    }
+
+    pub(super) fn capture_peer_target(&self) -> bool {
+        let target = self.details_target.get();
+        self.peer_target.set(target);
+        target.is_some()
+    }
+
+    pub(super) fn submit_peers(&self, text: &str) -> i32 {
+        let mut peers = Vec::new();
+        for (index, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(peer) = line.parse() else {
+                return i32::try_from(index + 1).unwrap_or(i32::MAX);
+            };
+            peers.push(peer);
+        }
+        if peers.is_empty() {
+            return -1;
+        }
+        let callback = self.add_peers.borrow().clone();
+        if let (Some(id), Some(callback)) = (self.peer_target.replace(None), callback) {
+            callback(id, peers);
+        }
+        0
+    }
+
     pub(super) fn submit_magnets(&self, text: &str) -> String {
         let magnets = match torrentide_core::parse_links(text) {
             Ok(magnets) => magnets,
@@ -1311,11 +1374,13 @@ impl Window {
         let mut can_pause = false;
         let mut can_resume = false;
         let mut selected_count = 0usize;
+        let mut selected_id = None;
         for (index, row) in shown.iter().enumerate() {
             let label = columns::torrent_label(&row.torrent);
             let selected = selection.contains(row.torrent.status.id);
             if selected {
                 selected_count += 1;
+                selected_id = Some(row.torrent.status.id);
                 can_pause |= Action::Pause.applies_to(&row.torrent.status.state);
                 can_resume |= Action::Resume.applies_to(&row.torrent.status.state);
             }
@@ -1333,6 +1398,7 @@ impl Window {
                 }),
             }
         }
+        let details_target = selected_id.filter(|_| selected_count == 1);
         let selected_count = i32::try_from(selected_count).unwrap_or(i32::MAX);
         self.actions.set(Actions {
             can_pause,
@@ -1340,6 +1406,160 @@ impl Window {
             selected_count,
         });
         self.ui().set_actions(can_pause, can_resume, selected_count);
+        self.show_details_of(details_target);
+    }
+
+    /// Registers how the details pane reads a torrent's details and applies changes to it.
+    ///
+    /// `fetch` resolves to `None` when the details cannot be read; the pane then keeps showing
+    /// the last ones.
+    pub fn configure_details<F>(
+        &self,
+        fetch: impl Fn(TorrentId) -> F + 'static,
+        set_overrides: impl Fn(TorrentId, TorrentOverrides) + 'static,
+        set_file_wanted: impl Fn(TorrentId, usize, bool) + 'static,
+        set_file_download_first: impl Fn(TorrentId, usize, bool) + 'static,
+        set_trackers: impl Fn(TorrentId, Vec<Url>) + 'static,
+    ) where
+        F: Future<Output = Option<TorrentDetails>> + 'static,
+    {
+        self.details.replace(Some(Rc::new(details::Panel {
+            fetch: Box::new(move |id| Box::pin(fetch(id))),
+            set_overrides: Box::new(set_overrides),
+            set_file_wanted: Box::new(set_file_wanted),
+            set_file_download_first: Box::new(set_file_download_first),
+            set_trackers: Box::new(set_trackers),
+        })));
+        self.refresh_details();
+    }
+
+    pub(super) fn toggle_details(&self) {
+        let visible = !self.details_visible.get();
+        self.details_visible.set(visible);
+        self.ui().set_details_visible(visible);
+        if visible {
+            // Reopening shows the saved options again rather than edits left when it was closed.
+            self.options_for.set(None);
+            self.ui().show_torrent_options(OptionsDraft::default());
+            self.ui().show_trackers_input("");
+            self.refresh_details();
+        }
+    }
+
+    fn show_details_of(&self, target: Option<TorrentId>) {
+        if self.details_target.replace(target) != target {
+            self.options_for.set(None);
+            let ui = self.ui();
+            ui.set_details(&[], &[], &[], false);
+            ui.show_torrent_options(OptionsDraft::default());
+            ui.show_trackers_input("");
+        }
+        self.refresh_details();
+    }
+
+    fn refresh_details(&self) {
+        if !self.details_visible.get() {
+            return;
+        }
+        let Some(id) = self.details_target.get() else {
+            return;
+        };
+        let Some(panel) = self.details.borrow().clone() else {
+            return;
+        };
+        let details = (panel.fetch)(id);
+        let target = RcWeak::clone(&self.weak);
+        let task = slint::spawn_local(async move {
+            let Some(details) = details.await else {
+                return;
+            };
+            if let Some(window) = target.upgrade()
+                && window.details_visible.get()
+                && window.details_target.get() == Some(id)
+            {
+                window.render_details(id, &details);
+            }
+        });
+        if let Err(error) = task {
+            eprintln!("torrentide: could not refresh the torrent details: {error}");
+        }
+    }
+
+    fn render_details(&self, id: TorrentId, details: &TorrentDetails) {
+        let ui = self.ui();
+        ui.set_details(
+            &details::file_rows(&details.files),
+            &details::peer_rows(&details.peers),
+            &details::tracker_rows(&details.trackers, SystemTime::now()),
+            details.private,
+        );
+        if self.options_for.replace(Some(id)) != Some(id) {
+            ui.show_torrent_options(OptionsDraft::from(&details.overrides));
+            ui.show_trackers_input(&details::trackers_text(&details.trackers));
+        }
+    }
+
+    pub(super) fn apply_torrent_options(&self, draft: &OptionsDraft) {
+        // Until the shown torrent's options are loaded, the draft belongs to no torrent.
+        let Some(id) = self
+            .details_target
+            .get()
+            .filter(|id| self.options_for.get() == Some(*id))
+        else {
+            return;
+        };
+        let Some(panel) = self.details.borrow().clone() else {
+            return;
+        };
+        match draft.validate() {
+            Ok(overrides) => {
+                self.ui().set_torrent_options_error(None);
+                (panel.set_overrides)(id, overrides);
+            }
+            Err(error) => self.ui().set_torrent_options_error(Some(error)),
+        }
+    }
+
+    pub(super) fn file_toggled(&self, index: i32, wanted: bool) {
+        self.change_file(index, |panel, id, index| {
+            (panel.set_file_wanted)(id, index, wanted);
+        });
+    }
+
+    pub(super) fn file_first_toggled(&self, index: i32, first: bool) {
+        self.change_file(index, |panel, id, index| {
+            (panel.set_file_download_first)(id, index, first);
+        });
+    }
+
+    fn change_file(&self, index: i32, change: impl FnOnce(&details::Panel, TorrentId, usize)) {
+        let (Some(id), Ok(index)) = (self.details_target.get(), usize::try_from(index)) else {
+            return;
+        };
+        let Some(panel) = self.details.borrow().clone() else {
+            return;
+        };
+        change(&panel, id, index);
+    }
+
+    /// Replaces the shown torrent's trackers with those in `text`, one URL per line, and
+    /// returns why it cannot, if so.
+    pub(super) fn apply_trackers(&self, text: &str) -> String {
+        let Some(id) = self
+            .details_target
+            .get()
+            .filter(|id| self.options_for.get() == Some(*id))
+        else {
+            return String::new();
+        };
+        let trackers = match torrentide_core::parse_trackers(text) {
+            Ok(trackers) => trackers,
+            Err(error) => return error.to_string(),
+        };
+        if let Some(panel) = self.details.borrow().clone() {
+            (panel.set_trackers)(id, trackers);
+        }
+        String::new()
     }
 
     /// Returns a handle for closing this window from another thread.
@@ -3315,6 +3535,10 @@ mod tests {
             }
             driver.select_tab("Downloads").await.unwrap();
             driver.toggle("Start torrents paused").await.unwrap();
+            driver
+                .set_text("Download first (extensions)", ".MKV, mp4  srt")
+                .await
+                .unwrap();
             driver.select_tab("Connection").await.unwrap();
             driver.toggle("Port forwarding (UPnP)").await.unwrap();
             assert!(driver.on_ui(|ui| ui.preferences_restart()).await.unwrap());
@@ -3349,6 +3573,9 @@ mod tests {
             start_minimized: true,
         };
         expected.start_paused = true;
+        expected.download_first = ["mkv", "mp4", "srt"]
+            .map(|extension| extension.parse().unwrap())
+            .to_vec();
         expected.port_forwarding = false;
         expected.speed.download_limit = u32::MAX.try_into().ok();
         expected.speed.upload_limit = 64_u32.try_into().ok();
@@ -3397,6 +3624,21 @@ mod tests {
                 Some(
                     "Enter a seeding ratio from 0.01 to 42949672.95, with at most two decimal places."
                 )
+            );
+            driver.set_text("Seeding ratio", "2").await.unwrap();
+            driver.select_tab("Downloads").await.unwrap();
+            driver
+                .set_text("Download first (extensions)", "mkv tar.gz")
+                .await
+                .unwrap();
+            driver.click("Save").await.unwrap();
+            assert_eq!(
+                driver
+                    .text_value("Preferences error")
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("Enter file extensions such as mkv, separated by spaces or commas.")
             );
         });
     }
@@ -3497,6 +3739,52 @@ mod tests {
             driver.click("Keep Files").await.unwrap();
             assert_eq!(calls.borrow().last(), Some(&expect));
             assert_eq!(calls.borrow().len(), 4);
+        });
+    }
+
+    #[test]
+    fn add_peers_validates_every_line_before_submitting_ipv4_and_ipv6() {
+        init_testing();
+        let window = Window::new(columns::builtin(), None, WidgetStyle::Fluent).unwrap();
+        let alpha = torrent("Alpha");
+        let id = alpha.status.id;
+        window.show_torrents(&[alpha]);
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let recorded = Rc::clone(&calls);
+        window.on_add_peers(move |id, peers| recorded.borrow_mut().push((id, peers)));
+        let driver = window.driver();
+        drive_window(&window, async move {
+            driver.select_row("Alpha").await.unwrap();
+            driver.click("Add peers…").await.unwrap();
+            driver
+                .set_text("Peer addresses", "127.0.0.1:6881\n\n::1:6881")
+                .await
+                .unwrap();
+            driver.click("Add").await.unwrap();
+            assert_eq!(calls.borrow().len(), 0);
+            assert!(
+                driver
+                    .value(AccessibleRole::Text, "Peer address error")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .contains("Line 3:")
+            );
+            driver
+                .set_text("Peer addresses", "127.0.0.1:6881\n[::1]:6881")
+                .await
+                .unwrap();
+            driver.click("Add").await.unwrap();
+            assert_eq!(
+                *calls.borrow(),
+                [(
+                    id,
+                    vec![
+                        "127.0.0.1:6881".parse().unwrap(),
+                        "[::1]:6881".parse().unwrap()
+                    ]
+                )]
+            );
         });
     }
 
@@ -3810,5 +4098,297 @@ mod tests {
         assert_eq!(window.cell_texts().len(), 1);
         window.show_torrents(&[]);
         assert_eq!(window.cell_texts().len(), 0);
+    }
+
+    const DETAILS_PLACEHOLDER: &str = "Torrent details";
+    const TRACKER: &str = "http://tracker.example/announce";
+
+    #[derive(Default)]
+    struct DetailsCalls {
+        fetched: Vec<TorrentId>,
+        overrides: Vec<(TorrentId, TorrentOverrides)>,
+        wanted: Vec<(TorrentId, usize, bool)>,
+        first: Vec<(TorrentId, usize, bool)>,
+        trackers: Vec<(TorrentId, Vec<Url>)>,
+    }
+
+    fn torrent_details() -> TorrentDetails {
+        TorrentDetails {
+            overrides: TorrentOverrides {
+                speed: torrentide_core::Speed {
+                    download_limit: std::num::NonZeroU32::new(32),
+                    upload_limit: None,
+                },
+                ..TorrentOverrides::default()
+            },
+            private: false,
+            files: vec![torrentide_core::TorrentFile {
+                index: 0,
+                path: "album/track.flac".into(),
+                size: 2048,
+                done: 1024,
+                wanted: true,
+                download_first: false,
+            }],
+            peers: vec![torrentide_core::Peer {
+                address: "10.0.0.7:6881".parse().expect("valid socket address"),
+                client: Some("Transmission 4.0".into()),
+                transport: Some(torrentide_core::Transport::Tcp),
+                downloaded: 4096,
+                uploaded: 0,
+            }],
+            trackers: vec![torrentide_core::Tracker {
+                url: TRACKER.parse().expect("valid tracker URL"),
+                state: torrentide_core::TrackerState::Rejected("unregistered torrent".into()),
+                next_announce: None,
+            }],
+        }
+    }
+
+    fn details_window() -> (Rc<Window>, Rc<RefCell<DetailsCalls>>) {
+        init_testing();
+        let window =
+            Window::new(columns::builtin(), None, WidgetStyle::Fluent).expect("create test window");
+        let calls = Rc::new(RefCell::new(DetailsCalls::default()));
+        let fetched = Rc::clone(&calls);
+        let overrides = Rc::clone(&calls);
+        let wanted = Rc::clone(&calls);
+        let first = Rc::clone(&calls);
+        let trackers = Rc::clone(&calls);
+        window.configure_details(
+            move |id| {
+                fetched.borrow_mut().fetched.push(id);
+                std::future::ready(Some(torrent_details()))
+            },
+            move |id, set| overrides.borrow_mut().overrides.push((id, set)),
+            move |id, index, set| wanted.borrow_mut().wanted.push((id, index, set)),
+            move |id, index, set| first.borrow_mut().first.push((id, index, set)),
+            move |id, set| trackers.borrow_mut().trackers.push((id, set)),
+        );
+        window.show_torrents(&varied_sizes());
+        (window, calls)
+    }
+
+    fn placeholder(window: &Window) -> Option<SharedString> {
+        find_labelled(&*window.ui(), AccessibleRole::Text, DETAILS_PLACEHOLDER)
+            .and_then(|text| text.accessible_value())
+    }
+
+    /// Lets the event loop run queued work until `check` finds something, failing after a
+    /// bounded number of turns.
+    async fn settled<T: Send + 'static>(
+        driver: &Driver,
+        check: impl Fn(&dyn Ui) -> Option<T> + Clone + Send + 'static,
+    ) -> T {
+        for _ in 0..100 {
+            if let Some(found) = driver
+                .on_ui(check.clone())
+                .await
+                .expect("window is running")
+            {
+                return found;
+            }
+        }
+        panic!("the window did not settle");
+    }
+
+    async fn shown(driver: &Driver, role: AccessibleRole, label: &'static str) {
+        settled(driver, move |ui| find_labelled(ui, role, label).map(drop)).await;
+    }
+
+    async fn checked(driver: &Driver, label: &'static str) -> Option<bool> {
+        driver
+            .on_ui(move |ui| {
+                find_labelled(ui, AccessibleRole::Checkbox, label)
+                    .and_then(|checkbox| checkbox.accessible_checked())
+            })
+            .await
+            .expect("window is running")
+    }
+
+    #[test]
+    fn details_pane_toggles_from_the_toolbar_and_ctrl_i() {
+        let (window, calls) = details_window();
+        show(&window);
+        assert_eq!(placeholder(&window), None);
+        button(&window, "Details").mock_single_click(PointerEventButton::Left);
+        assert_eq!(
+            placeholder(&window).as_deref(),
+            Some("Select one torrent to see its details.")
+        );
+        press(&window, &[Key::Control], "i");
+        assert_eq!(placeholder(&window), None);
+        press(&window, &[Key::Control], "i");
+        assert!(
+            placeholder(&window).is_some(),
+            "Ctrl+I shows the pane again"
+        );
+        assert!(calls.borrow().fetched.is_empty(), "nothing is selected");
+    }
+
+    #[test]
+    fn details_pane_shows_a_placeholder_unless_exactly_one_torrent_is_selected() {
+        let (window, calls) = details_window();
+        show(&window);
+        button(&window, "Details").mock_single_click(PointerEventButton::Left);
+        press(&window, &[Key::Control], "a");
+        assert!(
+            placeholder(&window).is_some(),
+            "three torrents are selected"
+        );
+        find_labelled(&*window.ui(), AccessibleRole::ListItem, "Alpha")
+            .expect("Alpha row")
+            .mock_single_click(PointerEventButton::Left);
+        assert_eq!(placeholder(&window), None);
+        assert_eq!(calls.borrow().fetched, [TorrentId::from_info_hash([1; 20])]);
+        with_modifiers(&window, &[Key::Control], |_| {
+            find_labelled(&*window.ui(), AccessibleRole::ListItem, "Bravo")
+                .expect("Bravo row")
+                .mock_single_click(PointerEventButton::Left);
+        });
+        assert!(placeholder(&window).is_some(), "two torrents are selected");
+    }
+
+    #[test]
+    fn details_pane_lists_files_and_peers_and_toggles_a_file_and_its_order() {
+        let (window, calls) = details_window();
+        let driver = window.driver();
+        drive_window(&window, async move {
+            driver.select_row("Alpha").await.unwrap();
+            driver.click("Details").await.unwrap();
+            driver.select_tab("Files").await.unwrap();
+            let file = "album/track.flac";
+            shown(&driver, AccessibleRole::Checkbox, file).await;
+            assert_eq!(checked(&driver, file).await, Some(true));
+            driver.toggle(file).await.unwrap();
+            assert_eq!(checked(&driver, file).await, Some(false));
+            let first = "Download album/track.flac first";
+            assert_eq!(checked(&driver, first).await, Some(false));
+            driver.toggle(first).await.unwrap();
+            assert_eq!(checked(&driver, first).await, Some(true));
+            driver.select_tab("Peers").await.unwrap();
+            shown(&driver, AccessibleRole::ListItem, "10.0.0.7:6881").await;
+        });
+        assert_eq!(
+            calls.borrow().wanted,
+            [(TorrentId::from_info_hash([1; 20]), 0, false)]
+        );
+        assert_eq!(
+            calls.borrow().first,
+            [(TorrentId::from_info_hash([1; 20]), 0, true)]
+        );
+    }
+
+    #[test]
+    fn details_pane_applies_valid_options_and_reports_invalid_ones() {
+        let (window, calls) = details_window();
+        let driver = window.driver();
+        drive_window(&window, async move {
+            driver.select_row("Alpha").await.unwrap();
+            driver.click("Details").await.unwrap();
+            let download = "Torrent download limit (KiB/s)";
+            settled(&driver, move |ui| {
+                find_labelled(ui, AccessibleRole::TextInput, download)
+                    .and_then(|editor| editor.accessible_value())
+                    .filter(|text| text == "32")
+            })
+            .await;
+            driver
+                .choose("Torrent seeding ratio goal", "Stop at ratio")
+                .await
+                .unwrap();
+            driver
+                .set_text("Torrent seeding ratio", "lots")
+                .await
+                .unwrap();
+            driver.click("Apply torrent options").await.unwrap();
+            assert_eq!(
+                driver
+                    .text_value("Torrent options error")
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(
+                    "Enter a seeding ratio from 0.01 to 42949672.95, with at most two decimal places."
+                )
+            );
+            driver
+                .set_text("Torrent seeding ratio", "1.5")
+                .await
+                .unwrap();
+            driver
+                .set_text("Torrent upload limit (KiB/s)", "64")
+                .await
+                .unwrap();
+            driver.choose("Torrent DHT", "Off").await.unwrap();
+            driver.click("Apply torrent options").await.unwrap();
+            assert_eq!(
+                driver.text_value("Torrent options error").await.unwrap(),
+                None
+            );
+        });
+        let expected = TorrentOverrides {
+            speed: torrentide_core::Speed {
+                download_limit: std::num::NonZeroU32::new(32),
+                upload_limit: std::num::NonZeroU32::new(64),
+            },
+            ratio: torrentide_core::Goal::Value("1.5".parse().expect("valid ratio")),
+            minutes: torrentide_core::Goal::Global,
+            dht: torrentide_core::DhtMode::Disabled,
+        };
+        assert_eq!(
+            calls.borrow().overrides,
+            [(TorrentId::from_info_hash([1; 20]), expected)]
+        );
+    }
+
+    #[test]
+    fn details_pane_lists_trackers_and_applies_a_valid_list() {
+        let (window, calls) = details_window();
+        let driver = window.driver();
+        drive_window(&window, async move {
+            driver.select_row("Alpha").await.unwrap();
+            driver.click("Details").await.unwrap();
+            driver.select_tab("Trackers").await.unwrap();
+            let status = settled(&driver, |ui| {
+                find_labelled(ui, AccessibleRole::ListItem, TRACKER)
+                    .and_then(|row| row.accessible_value())
+            })
+            .await;
+            assert_eq!(status, "Rejected: unregistered torrent");
+            assert_eq!(
+                driver.editor_text("Tracker URLs").await.unwrap().as_deref(),
+                Some("http://tracker.example/announce\n")
+            );
+            driver
+                .set_text(
+                    "Tracker URLs",
+                    "udp://tracker.example:6969\nwss://tracker.example",
+                )
+                .await
+                .unwrap();
+            driver.click("Apply trackers").await.unwrap();
+            assert_eq!(
+                driver
+                    .text_value("Trackers error")
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("line 2: expected an http, https or udp tracker URL")
+            );
+            driver
+                .set_text("Tracker URLs", "udp://tracker.example:6969\n")
+                .await
+                .unwrap();
+            driver.click("Apply trackers").await.unwrap();
+            assert_eq!(driver.text_value("Trackers error").await.unwrap(), None);
+        });
+        let expected = "udp://tracker.example:6969"
+            .parse()
+            .expect("valid tracker URL");
+        assert_eq!(
+            calls.borrow().trackers,
+            [(TorrentId::from_info_hash([1; 20]), vec![expected])]
+        );
     }
 }

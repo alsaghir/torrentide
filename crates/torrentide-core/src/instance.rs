@@ -21,7 +21,10 @@ use tokio::{
     time::{self, Instant},
 };
 
-use crate::{AddSource, Client, Paths, StartMode, Torrent, TorrentId, error_chain, magnet};
+use crate::{
+    AddSource, Client, Paths, PeerAddr, StartMode, Torrent, TorrentId, Tracker, TrackerState,
+    error_chain, magnet, parse_tracker,
+};
 
 const VERSION: u32 = 1;
 const MAX_FILE_MIB: usize = 32;
@@ -154,6 +157,25 @@ pub enum Request {
         /// Torrent IDs to resume.
         ids: Vec<TorrentId>,
     },
+    /// Reads a torrent's own trackers.
+    Trackers {
+        /// The torrent.
+        id: TorrentId,
+    },
+    /// Replaces a torrent's own trackers.
+    SetTrackers {
+        /// The torrent.
+        id: TorrentId,
+        /// Announce URLs; an empty list removes every tracker.
+        urls: Vec<String>,
+    },
+    /// Queues manual peer endpoints for a running torrent.
+    AddPeers {
+        /// The torrent.
+        id: TorrentId,
+        /// Endpoints to try.
+        peers: Vec<PeerAddr>,
+    },
     /// Raises the owner's main window, if it has one.
     Show,
 }
@@ -170,6 +192,8 @@ pub enum Response {
     },
     /// The live snapshot in queue order.
     Torrents(Vec<Row>),
+    /// A torrent's trackers sorted by URL.
+    Trackers(Vec<TrackerRow>),
     /// The server could not complete the request.
     Error {
         /// Human-readable reason.
@@ -212,6 +236,42 @@ impl From<&Torrent> for Row {
     }
 }
 
+/// One tracker of a torrent.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct TrackerRow {
+    /// The announce URL.
+    pub url: String,
+    /// Unlocalized announce state.
+    pub state: String,
+    /// Seeders the tracker reported.
+    pub seeders: Option<u64>,
+    /// Leechers the tracker reported.
+    pub leechers: Option<u64>,
+    /// Peer addresses the tracker returned.
+    pub peers: Option<usize>,
+}
+
+impl From<&Tracker> for TrackerRow {
+    fn from(tracker: &Tracker) -> Self {
+        let (seeders, leechers, peers) = match tracker.state {
+            TrackerState::Working {
+                seeders,
+                leechers,
+                peers,
+                ..
+            } => (seeders, leechers, Some(peers)),
+            _ => (None, None, None),
+        };
+        Self {
+            url: tracker.url.to_string(),
+            state: tracker.state.label().into_owned(),
+            seeders,
+            leechers,
+            peers,
+        }
+    }
+}
+
 /// An ownership, transport, or request failure.
 #[derive(Debug, thiserror::Error)]
 pub enum InstanceError {
@@ -242,6 +302,15 @@ pub enum InstanceError {
     /// The requested magnet URI failed torrent magnet validation.
     #[error(transparent)]
     Magnet(#[from] crate::MagnetError),
+    /// A tracker URL was invalid.
+    #[error("invalid tracker URL {url}")]
+    Tracker {
+        /// The rejected text.
+        url: String,
+        /// Why it was rejected.
+        #[source]
+        source: crate::TrackerError,
+    },
     /// The encoded or received message exceeds the protocol's line limit.
     #[error("instance message is too large")]
     LineTooLarge,
@@ -593,6 +662,31 @@ async fn dispatch(
             for id in ids {
                 client.resume(id).await.map_err(rejected)?;
             }
+            Ok(Response::Ok)
+        }
+        Request::Trackers { id } => Ok(Response::Trackers(
+            client
+                .details(id)
+                .await
+                .map_err(rejected)?
+                .trackers
+                .iter()
+                .map(TrackerRow::from)
+                .collect(),
+        )),
+        Request::SetTrackers { id, urls } => {
+            let trackers = urls
+                .into_iter()
+                .map(|url| match parse_tracker(&url) {
+                    Ok(tracker) => Ok(tracker),
+                    Err(source) => Err(InstanceError::Tracker { url, source }),
+                })
+                .collect::<Result<_, _>>()?;
+            client.set_trackers(id, trackers).await.map_err(rejected)?;
+            Ok(Response::Ok)
+        }
+        Request::AddPeers { id, peers } => {
+            client.add_peers(id, peers).await.map_err(rejected)?;
             Ok(Response::Ok)
         }
         Request::Show => Ok(if show() {

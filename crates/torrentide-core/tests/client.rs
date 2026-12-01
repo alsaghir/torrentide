@@ -1,6 +1,7 @@
 //! The client actor: publishing an engine's torrents and forwarding calls to it.
 
 use std::{
+    collections::{BTreeSet, HashMap, HashSet},
     future::{Ready, ready},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -16,9 +17,10 @@ use torrentide_core::instance::{
     Acquired, AddItem, Instance, OwnerGuard, Remote, Request, Response,
 };
 use torrentide_core::{
-    AddOptions, AddSource, ClientError, ClientHandle, Database, Engine, EngineError, Magnet, Paths,
-    PendingMagnet, Queue, QueueMove, RemoveMode, Settings, ShareRatio, Speed, StartMode, Torrent,
-    TorrentId, TorrentState, TorrentStatus,
+    AddOptions, AddSource, ClientError, ClientHandle, Database, DhtMode, Engine, EngineError, Goal,
+    Magnet, Paths, Peer, PendingMagnet, Queue, QueueMove, RemoveMode, Settings, ShareRatio, Speed,
+    StartMode, Torrent, TorrentFile, TorrentId, TorrentOverrides, TorrentState, TorrentStatus,
+    Tracker, TrackerState, Url,
 };
 
 const TICK: Duration = Duration::from_secs(1);
@@ -91,6 +93,46 @@ async fn instance_round_trips_all_requests() {
     ));
     let result = remote.request(Request::List).await.unwrap();
     assert!(matches!(result, Response::Torrents(rows) if rows[0].state == "paused"));
+    let urls = ["udp://b.example:1/announce", "http://a.example/announce"].map(String::from);
+    assert!(matches!(
+        remote
+            .request(Request::SetTrackers {
+                id: id(7),
+                urls: urls.to_vec(),
+            })
+            .await
+            .unwrap(),
+        Response::Ok
+    ));
+    let result = remote
+        .request(Request::Trackers { id: id(7) })
+        .await
+        .unwrap();
+    let Response::Trackers(trackers) = result else {
+        panic!("expected Trackers, got {result:?}")
+    };
+    let trackers: Vec<_> = trackers
+        .iter()
+        .map(|tracker| (tracker.url.as_str(), tracker.state.as_str()))
+        .collect();
+    assert_eq!(
+        trackers,
+        [
+            (urls[1].as_str(), "not contacted"),
+            (urls[0].as_str(), "not contacted")
+        ]
+    );
+    let error = remote
+        .request(Request::SetTrackers {
+            id: id(7),
+            urls: vec!["wss://c.example".into()],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "invalid tracker URL wss://c.example: expected an http, https or udp tracker URL"
+    );
     assert!(matches!(
         remote.request(Request::Show).await.unwrap(),
         Response::NoWindow
@@ -128,7 +170,24 @@ type Torrents = Arc<Mutex<Vec<TorrentStatus>>>;
 ///
 // A torrent file is one byte `b`; its id is `b` repeated. Adding to [`UNWRITABLE`] fails.
 #[derive(Clone)]
-struct SharedEngine(Torrents, Arc<Mutex<Option<PathBuf>>>, Restart);
+struct SharedEngine(
+    Torrents,
+    Arc<Mutex<Option<PathBuf>>>,
+    Restart,
+    Arc<Mutex<PerTorrent>>,
+);
+
+/// What the client applied to each torrent. Every torrent has [`FILES`] files.
+#[derive(Default)]
+struct PerTorrent {
+    limits: HashMap<TorrentId, Speed>,
+    dht: HashMap<TorrentId, bool>,
+    wanted: HashMap<TorrentId, HashSet<usize>>,
+    first: HashMap<TorrentId, BTreeSet<usize>>,
+    trackers: HashMap<TorrentId, Vec<Url>>,
+}
+
+const FILES: [&str; 2] = ["notes.txt", "movie.MKV"];
 
 #[derive(Clone, Copy)]
 enum Restart {
@@ -144,6 +203,7 @@ impl SharedEngine {
             Arc::new(Mutex::new(torrents)),
             Arc::default(),
             Restart::Ready,
+            Arc::default(),
         )
     }
 
@@ -169,6 +229,34 @@ impl SharedEngine {
             }
             None => Err(EngineError::UnknownTorrent(id)),
         })
+    }
+
+    /// Whether the torrent has metadata; fails like a real engine for a missing torrent.
+    fn resolved(&self, id: TorrentId) -> Result<bool, EngineError> {
+        self.running()?;
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|torrent| torrent.id == id)
+            .map(|torrent| torrent.state != TorrentState::FetchingMetadata)
+            .ok_or(EngineError::UnknownTorrent(id))
+    }
+
+    fn with_metadata(&self, id: TorrentId) -> Result<(), EngineError> {
+        if self.resolved(id)? {
+            Ok(())
+        } else {
+            Err(EngineError::MetadataPending(id))
+        }
+    }
+
+    fn limits(&self, id: TorrentId) -> Option<Speed> {
+        self.3.lock().unwrap().limits.get(&id).cloned()
+    }
+
+    fn dht(&self, id: TorrentId) -> Option<bool> {
+        self.3.lock().unwrap().dht.get(&id).copied()
     }
 
     fn set_session_uploaded(&self, id: TorrentId, uploaded: u64) {
@@ -204,6 +292,11 @@ impl Engine for SharedEngine {
                 rollback: "old session failed".into(),
             }));
         }
+        // A new session forgets per-torrent limits and file order.
+        let mut per_torrent = self.3.lock().unwrap();
+        per_torrent.limits.clear();
+        per_torrent.first.clear();
+        drop(per_torrent);
         torrents.retain(|torrent| torrent.id != magnet().id());
         for torrent in torrents.iter_mut() {
             torrent.session_uploaded = 0;
@@ -276,6 +369,111 @@ impl Engine for SharedEngine {
 
     fn snapshot(&self) -> Vec<TorrentStatus> {
         self.0.lock().unwrap().clone()
+    }
+
+    fn set_torrent_limits(&self, id: TorrentId, limits: &Speed) -> Result<(), EngineError> {
+        self.with_metadata(id)?;
+        self.3.lock().unwrap().limits.insert(id, limits.clone());
+        Ok(())
+    }
+
+    fn set_torrent_dht(
+        &self,
+        id: TorrentId,
+        enabled: bool,
+    ) -> impl Future<Output = Result<(), EngineError>> {
+        ready(self.with_metadata(id).map(|()| {
+            self.3.lock().unwrap().dht.insert(id, enabled);
+        }))
+    }
+
+    fn is_private(&self, id: TorrentId) -> Result<bool, EngineError> {
+        self.resolved(id).map(|_| false)
+    }
+
+    fn files(&self, id: TorrentId) -> Result<Vec<TorrentFile>, EngineError> {
+        if !self.resolved(id)? {
+            return Ok(Vec::new());
+        }
+        let per_torrent = self.3.lock().unwrap();
+        let wanted = per_torrent.wanted.get(&id);
+        let first = per_torrent.first.get(&id);
+        Ok(FILES
+            .iter()
+            .enumerate()
+            .map(|(index, name)| TorrentFile {
+                index,
+                path: PathBuf::from(name),
+                size: 50,
+                done: 0,
+                wanted: wanted.is_none_or(|wanted| wanted.contains(&index)),
+                download_first: first.is_some_and(|first| first.contains(&index)),
+            })
+            .collect())
+    }
+
+    fn set_wanted_files(
+        &self,
+        id: TorrentId,
+        wanted: &HashSet<usize>,
+    ) -> impl Future<Output = Result<(), EngineError>> {
+        ready(self.with_metadata(id).map(|()| {
+            self.3.lock().unwrap().wanted.insert(id, wanted.clone());
+        }))
+    }
+
+    fn set_download_first(
+        &self,
+        id: TorrentId,
+        files: &BTreeSet<usize>,
+    ) -> Result<(), EngineError> {
+        self.with_metadata(id)?;
+        self.3.lock().unwrap().first.insert(id, files.clone());
+        Ok(())
+    }
+
+    fn peers(&self, id: TorrentId) -> Result<Vec<Peer>, EngineError> {
+        self.resolved(id).map(|_| Vec::new())
+    }
+
+    fn add_peers(
+        &self,
+        _: TorrentId,
+        _: &[torrentide_core::PeerAddr],
+    ) -> Result<usize, EngineError> {
+        unreachable!("these scenarios don't use manual peer discovery")
+    }
+
+    fn trackers(&self, id: TorrentId) -> Result<Vec<Tracker>, EngineError> {
+        self.resolved(id)?;
+        let per_torrent = self.3.lock().unwrap();
+        let mut trackers: Vec<_> = per_torrent
+            .trackers
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .map(|url| Tracker {
+                url: url.clone(),
+                state: TrackerState::NotContacted,
+                next_announce: None,
+            })
+            .collect();
+        trackers.sort_unstable_by(|a, b| a.url.cmp(&b.url));
+        Ok(trackers)
+    }
+
+    fn set_trackers(
+        &self,
+        id: TorrentId,
+        trackers: &[Url],
+    ) -> impl Future<Output = Result<(), EngineError>> {
+        ready(self.with_metadata(id).map(|()| {
+            self.3
+                .lock()
+                .unwrap()
+                .trackers
+                .insert(id, trackers.to_vec());
+        }))
     }
 }
 
@@ -1171,4 +1369,299 @@ async fn seeding_goals_do_not_pause_forced_seeds_or_unlimited_seeds() {
     after_tick(&fixture.handle, TICK).await;
     assert_eq!(states(&fixture.handle), [TorrentState::Running]);
     assert!(!db.torrents().unwrap()[0].goal_reached);
+}
+
+fn limited(upload: u32) -> TorrentOverrides {
+    TorrentOverrides {
+        speed: Speed {
+            download_limit: None,
+            upload_limit: std::num::NonZeroU32::new(upload),
+        },
+        dht: DhtMode::Disabled,
+        ..TorrentOverrides::default()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn overrides_beat_global_settings_and_clearing_falls_back() {
+    let fixture = spawn(vec![status(1, TorrentState::Running)]).await;
+    let client = fixture.handle.client();
+    assert_eq!(fixture.engine.limits(id(1)), Some(Speed::default()));
+    assert_eq!(fixture.engine.dht(id(1)), Some(true));
+
+    client.set_overrides(id(1), limited(10)).await.unwrap();
+    assert_eq!(fixture.engine.limits(id(1)), Some(limited(10).speed));
+    assert_eq!(fixture.engine.dht(id(1)), Some(false));
+    assert_eq!(client.details(id(1)).await.unwrap().overrides, limited(10));
+
+    client
+        .set_overrides(id(1), TorrentOverrides::default())
+        .await
+        .unwrap();
+    assert_eq!(fixture.engine.limits(id(1)), Some(Speed::default()));
+    assert_eq!(fixture.engine.dht(id(1)), Some(true));
+    assert_eq!(
+        client.details(id(1)).await.unwrap().overrides,
+        TorrentOverrides::default()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_torrent_cannot_use_the_dht_while_it_is_off_globally() {
+    let fixture = spawn(vec![status(2, TorrentState::Running)]).await;
+    let client = fixture.handle.client();
+    let overrides = TorrentOverrides {
+        dht: DhtMode::Enabled,
+        ..TorrentOverrides::default()
+    };
+    client.set_overrides(id(2), overrides).await.unwrap();
+    assert_eq!(fixture.engine.dht(id(2)), Some(true));
+
+    let mut settings = Settings::first_run(&fixture.paths);
+    settings.bittorrent.dht = false;
+    client.apply(settings).await.unwrap();
+
+    assert_eq!(fixture.engine.dht(id(2)), Some(false));
+}
+
+#[tokio::test(start_paused = true)]
+async fn overrides_survive_restart_and_are_applied_again() {
+    let fixture = spawn(vec![status(1, TorrentState::Running)]).await;
+    fixture
+        .handle
+        .client()
+        .set_overrides(id(1), limited(10))
+        .await
+        .unwrap();
+    let engine = fixture.handle.shutdown().await;
+    *engine.3.lock().unwrap() = PerTorrent::default();
+
+    let database = Database::open(&fixture.paths).unwrap();
+    let handle = ClientHandle::spawn(
+        engine.clone(),
+        database,
+        TICK,
+        &Settings::first_run(&fixture.paths),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(engine.limits(id(1)), Some(limited(10).speed));
+    assert_eq!(engine.dht(id(1)), Some(false));
+    assert_eq!(
+        handle.client().details(id(1)).await.unwrap().overrides,
+        limited(10)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_restart_gets_the_torrent_limits_again() {
+    let fixture = spawn(vec![status(2, TorrentState::Running)]).await;
+    let client = fixture.handle.client();
+    client.set_overrides(id(2), limited(10)).await.unwrap();
+
+    client
+        .apply(Settings::first_run(&fixture.paths))
+        .await
+        .unwrap();
+
+    assert_eq!(fixture.engine.limits(id(2)), Some(limited(10).speed));
+}
+
+#[tokio::test(start_paused = true)]
+async fn removing_a_torrent_drops_its_overrides() {
+    let fixture = spawn(vec![status(1, TorrentState::Running)]).await;
+    let client = fixture.handle.client();
+    client.set_overrides(id(1), limited(10)).await.unwrap();
+
+    client.remove(id(1), RemoveMode::KeepFiles).await.unwrap();
+    client
+        .add(torrent_file(1), options("downloads"))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        client.details(id(1)).await.unwrap().overrides,
+        TorrentOverrides::default()
+    );
+    assert_eq!(
+        Database::open(&fixture.paths)
+            .unwrap()
+            .torrent_overrides()
+            .unwrap(),
+        HashMap::new()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn overrides_of_an_unknown_torrent_are_refused() {
+    let fixture = spawn(Vec::new()).await;
+
+    let error = fixture
+        .handle
+        .client()
+        .set_overrides(id(1), limited(10))
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, ClientError::Engine(EngineError::UnknownTorrent(missing)) if missing == id(1)),
+        "{error:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn overrides_reach_a_magnet_once_its_metadata_arrives() {
+    let fixture = spawn(vec![status(1, TorrentState::FetchingMetadata)]).await;
+    let client = fixture.handle.client();
+
+    client.set_overrides(id(1), limited(10)).await.unwrap();
+    assert_eq!(fixture.engine.limits(id(1)), None);
+
+    fixture.engine.0.lock().unwrap()[0].state = TorrentState::Running;
+    after_tick(&fixture.handle, TICK).await;
+
+    assert_eq!(fixture.engine.limits(id(1)), Some(limited(10).speed));
+}
+
+#[tokio::test(start_paused = true)]
+async fn torrent_seeding_goals_beat_the_global_goal() {
+    use TorrentState::{Paused, Running};
+
+    let fixture = spawn(vec![seed_status(2, Running), seed_status(3, Running)]).await;
+    let client = fixture.handle.client();
+    let mut settings = Settings::first_run(&fixture.paths);
+    settings.seeding.ratio = Some("0.50".parse().unwrap());
+    client.apply(settings).await.unwrap();
+    let no_goal = TorrentOverrides {
+        ratio: Goal::Disabled,
+        ..TorrentOverrides::default()
+    };
+    let higher_goal = TorrentOverrides {
+        ratio: Goal::Value("1".parse().unwrap()),
+        ..TorrentOverrides::default()
+    };
+    client.set_overrides(id(2), no_goal).await.unwrap();
+    client.set_overrides(id(3), higher_goal).await.unwrap();
+
+    fixture.engine.set_session_uploaded(id(2), 100);
+    fixture.engine.set_session_uploaded(id(3), 50);
+    after_tick(&fixture.handle, TICK).await;
+    assert_eq!(states(&fixture.handle), [Running, Running]);
+
+    fixture.engine.set_session_uploaded(id(3), 100);
+    after_tick(&fixture.handle, TICK).await;
+    assert_eq!(states(&fixture.handle), [Running, Paused]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn toggling_a_file_keeps_the_other_files_choice() {
+    let fixture = spawn(vec![status(1, TorrentState::Running)]).await;
+    let client = fixture.handle.client();
+    let wanted = || async {
+        client
+            .details(id(1))
+            .await
+            .unwrap()
+            .files
+            .iter()
+            .map(|file| file.wanted)
+            .collect::<Vec<_>>()
+    };
+
+    client.set_file_wanted(id(1), 0, false).await.unwrap();
+    assert_eq!(wanted().await, [false, true]);
+    client.set_file_wanted(id(1), 1, false).await.unwrap();
+    assert_eq!(wanted().await, [false, false]);
+    client.set_file_wanted(id(1), 0, true).await.unwrap();
+    assert_eq!(wanted().await, [true, false]);
+}
+
+fn download_first(fixture: &Fixture, id: TorrentId) -> Option<BTreeSet<usize>> {
+    fixture.engine.3.lock().unwrap().first.get(&id).cloned()
+}
+
+#[tokio::test(start_paused = true)]
+async fn added_torrents_download_files_with_a_chosen_extension_first() {
+    let fixture = spawn(vec![status(2, TorrentState::Running)]).await;
+    let client = fixture.handle.client();
+    let mut settings = Settings::first_run(&fixture.paths);
+    settings.downloads.download_first = vec!["mkv".parse().unwrap()];
+    client.apply(settings.clone()).await.unwrap();
+
+    client
+        .add(torrent_file(3), options("downloads"))
+        .await
+        .unwrap();
+
+    let files = client.details(id(3)).await.unwrap().files;
+    let first: Vec<_> = files.iter().map(|file| file.download_first).collect();
+    assert_eq!(first, [false, true]);
+    assert_eq!(download_first(&fixture, id(2)), None);
+    client.apply(settings).await.unwrap();
+    assert_eq!(download_first(&fixture, id(3)), Some(BTreeSet::from([1])));
+}
+
+#[tokio::test(start_paused = true)]
+async fn download_first_choices_survive_restart() {
+    let fixture = spawn(vec![status(1, TorrentState::Running)]).await;
+    let client = fixture.handle.client();
+    client
+        .set_file_download_first(id(1), 0, true)
+        .await
+        .unwrap();
+    client
+        .set_file_download_first(id(1), 1, true)
+        .await
+        .unwrap();
+    client
+        .set_file_download_first(id(1), 1, false)
+        .await
+        .unwrap();
+    let engine = fixture.handle.shutdown().await;
+    *engine.3.lock().unwrap() = PerTorrent::default();
+
+    let database = Database::open(&fixture.paths).unwrap();
+    let handle = ClientHandle::spawn(
+        engine.clone(),
+        database,
+        TICK,
+        &Settings::first_run(&fixture.paths),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        engine.3.lock().unwrap().first.get(&id(1)),
+        Some(&BTreeSet::from([0]))
+    );
+    handle
+        .client()
+        .remove(id(1), RemoveMode::KeepFiles)
+        .await
+        .unwrap();
+    assert_eq!(
+        Database::open(&fixture.paths)
+            .unwrap()
+            .download_first_files()
+            .unwrap(),
+        HashMap::new()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn download_first_waits_for_metadata() {
+    let fixture = spawn(vec![status(1, TorrentState::FetchingMetadata)]).await;
+
+    let error = fixture
+        .handle
+        .client()
+        .set_file_download_first(id(1), 0, true)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, ClientError::Engine(EngineError::MetadataPending(pending)) if pending == id(1)),
+        "{error:?}"
+    );
 }

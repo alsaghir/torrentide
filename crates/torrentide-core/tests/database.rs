@@ -1,11 +1,16 @@
 //! The database file on disk, under a temporary portable root.
 
-use std::{fs, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    fs,
+    num::NonZeroU32,
+    time::Duration,
+};
 
 use rusqlite::Connection;
 use torrentide_core::{
-    Database, DatabaseError, Magnet, Paths, QueueMove, StartMode, TorrentId, TorrentProgress,
-    TorrentRecord,
+    Database, DatabaseError, DhtMode, Goal, Magnet, Paths, QueueMove, Speed, StartMode, TorrentId,
+    TorrentOverrides, TorrentProgress, TorrentRecord,
 };
 
 fn portable() -> (tempfile::TempDir, Paths) {
@@ -27,7 +32,7 @@ fn opening_creates_the_current_schema() {
     drop(Database::open(&paths).unwrap());
 
     let connection = Connection::open(Database::file_path(&paths)).unwrap();
-    assert_eq!(user_version(&connection), 5);
+    assert_eq!(user_version(&connection), 7);
     let torrents: i64 = connection
         .query_row("SELECT count(*) FROM torrent", [], |row| row.get(0))
         .unwrap();
@@ -87,7 +92,9 @@ fn migrating_from_version_four_preserves_uploads_and_intent() {
     let connection = Connection::open(Database::file_path(&paths)).unwrap();
     connection
         .execute_batch(
-            "ALTER TABLE torrent DROP COLUMN seeding_time_ms;
+            "DROP TABLE download_first_file;
+             DROP TABLE torrent_override;
+             ALTER TABLE torrent DROP COLUMN seeding_time_ms;
              ALTER TABLE torrent DROP COLUMN goal_reached;
              UPDATE torrent SET uploaded = 123, forced = 1;
              PRAGMA user_version = 4;",
@@ -110,7 +117,7 @@ fn a_newer_schema_is_refused() {
     drop(Database::open(&paths).unwrap());
     Connection::open(Database::file_path(&paths))
         .unwrap()
-        .pragma_update(None, "user_version", 6)
+        .pragma_update(None, "user_version", 8)
         .unwrap();
 
     let error = Database::open(&paths).unwrap_err();
@@ -119,8 +126,8 @@ fn a_newer_schema_is_refused() {
         matches!(
             error,
             DatabaseError::TooNew {
-                found: 6,
-                supported: 5,
+                found: 8,
+                supported: 7,
                 ..
             }
         ),
@@ -351,4 +358,185 @@ fn an_out_of_range_upload_total_leaves_the_batch_unwritten() {
     let rows = db.torrents().unwrap();
     assert_eq!((rows[0].uploaded, rows[1].uploaded), (0, 0));
     assert!(rows.iter().all(|row| row.seeding_time.is_zero()));
+}
+
+fn overrides() -> TorrentOverrides {
+    TorrentOverrides {
+        speed: Speed {
+            download_limit: NonZeroU32::new(100),
+            upload_limit: NonZeroU32::new(u32::MAX),
+        },
+        ratio: Goal::Value("1.5".parse().unwrap()),
+        minutes: Goal::Disabled,
+        dht: DhtMode::Disabled,
+    }
+}
+
+#[test]
+fn overrides_survive_reopening() {
+    let (_root, paths) = portable();
+    let db = Database::open(&paths).unwrap();
+    db.insert_torrent(id(1), 100, StartMode::Paused).unwrap();
+    db.insert_torrent(id(2), 200, StartMode::Paused).unwrap();
+    let only_minutes = TorrentOverrides {
+        minutes: Goal::Value(NonZeroU32::new(30).unwrap()),
+        dht: DhtMode::Enabled,
+        ..TorrentOverrides::default()
+    };
+    db.set_overrides(id(1), &overrides()).unwrap();
+    db.set_overrides(id(2), &only_minutes).unwrap();
+    drop(db);
+
+    let db = Database::open(&paths).unwrap();
+
+    assert_eq!(
+        db.torrent_overrides().unwrap(),
+        HashMap::from([(id(1), overrides()), (id(2), only_minutes)])
+    );
+}
+
+#[test]
+fn saving_overrides_replaces_them_and_defaults_clear_them() {
+    let (_root, paths) = portable();
+    let db = Database::open(&paths).unwrap();
+    db.insert_torrent(id(1), 100, StartMode::Paused).unwrap();
+    db.set_overrides(id(1), &overrides()).unwrap();
+    let ratio_only = TorrentOverrides {
+        ratio: Goal::Disabled,
+        ..TorrentOverrides::default()
+    };
+
+    db.set_overrides(id(1), &ratio_only).unwrap();
+    assert_eq!(
+        db.torrent_overrides().unwrap(),
+        HashMap::from([(id(1), ratio_only)])
+    );
+
+    db.set_overrides(id(1), &TorrentOverrides::default())
+        .unwrap();
+    assert_eq!(db.torrent_overrides().unwrap(), HashMap::new());
+}
+
+#[test]
+fn overrides_of_an_unknown_torrent_are_ignored() {
+    let (_root, paths) = portable();
+    let db = Database::open(&paths).unwrap();
+
+    db.set_overrides(id(1), &overrides()).unwrap();
+
+    assert_eq!(db.torrent_overrides().unwrap(), HashMap::new());
+}
+
+#[test]
+fn deleting_a_torrent_cascades_to_its_overrides() {
+    let (_root, paths) = portable();
+    let db = Database::open(&paths).unwrap();
+    db.insert_torrent(id(1), 100, StartMode::Paused).unwrap();
+    db.set_overrides(id(1), &overrides()).unwrap();
+
+    assert!(db.delete_torrent(id(1)).unwrap());
+
+    let connection = Connection::open(Database::file_path(&paths)).unwrap();
+    let rows: i64 = connection
+        .query_row("SELECT count(*) FROM torrent_override", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 0);
+}
+
+#[test]
+fn a_goal_value_without_its_kind_is_rejected() {
+    let (_root, paths) = portable();
+    let db = Database::open(&paths).unwrap();
+    db.insert_torrent(id(1), 100, StartMode::Paused).unwrap();
+    drop(db);
+    let connection = Connection::open(Database::file_path(&paths)).unwrap();
+
+    for (goal, ratio) in [("NULL", "150"), ("'none'", "150"), ("'value'", "NULL")] {
+        let inserted = connection.execute(
+            &format!(
+                "INSERT INTO torrent_override (torrent_id, ratio_goal, ratio) \
+                 SELECT id, {goal}, {ratio} FROM torrent"
+            ),
+            [],
+        );
+        assert!(inserted.is_err(), "{goal}, {ratio}");
+    }
+}
+
+#[test]
+fn migrating_from_version_five_keeps_torrents_without_overrides() {
+    let (_root, paths) = portable();
+    let db = Database::open(&paths).unwrap();
+    db.insert_torrent(id(1), 100, StartMode::Running).unwrap();
+    drop(db);
+    let connection = Connection::open(Database::file_path(&paths)).unwrap();
+    connection
+        .execute_batch(
+            "DROP TABLE download_first_file; DROP TABLE torrent_override; PRAGMA user_version = 5;",
+        )
+        .unwrap();
+    drop(connection);
+
+    let db = Database::open(&paths).unwrap();
+
+    assert_eq!(db.torrents().unwrap()[0].id, id(1));
+    assert_eq!(db.torrent_overrides().unwrap(), HashMap::new());
+    db.set_overrides(id(1), &overrides()).unwrap();
+    assert_eq!(
+        db.torrent_overrides().unwrap(),
+        HashMap::from([(id(1), overrides())])
+    );
+}
+
+#[test]
+fn download_first_files_survive_reopening_and_are_replaced() {
+    let (_root, paths) = portable();
+    let mut db = Database::open(&paths).unwrap();
+    db.insert_torrent(id(1), 100, StartMode::Paused).unwrap();
+    db.insert_torrent(id(2), 200, StartMode::Paused).unwrap();
+    db.set_download_first(id(1), &BTreeSet::from([0, 2]))
+        .unwrap();
+    db.set_download_first(id(2), &BTreeSet::from([1])).unwrap();
+    db.set_download_first(id(1), &BTreeSet::from([3])).unwrap();
+    db.set_download_first(id(3), &BTreeSet::from([0])).unwrap();
+    drop(db);
+
+    let mut db = Database::open(&paths).unwrap();
+
+    assert_eq!(
+        db.download_first_files().unwrap(),
+        HashMap::from([(id(1), BTreeSet::from([3])), (id(2), BTreeSet::from([1]))])
+    );
+    db.set_download_first(id(1), &BTreeSet::new()).unwrap();
+    assert!(db.delete_torrent(id(2)).unwrap());
+    assert_eq!(db.download_first_files().unwrap(), HashMap::new());
+}
+
+#[test]
+fn migrating_from_version_six_keeps_overrides() {
+    let (_root, paths) = portable();
+    let db = Database::open(&paths).unwrap();
+    db.insert_torrent(id(1), 100, StartMode::Running).unwrap();
+    db.set_overrides(id(1), &overrides()).unwrap();
+    drop(db);
+    let connection = Connection::open(Database::file_path(&paths)).unwrap();
+    connection
+        .execute_batch("DROP TABLE download_first_file; PRAGMA user_version = 6;")
+        .unwrap();
+    drop(connection);
+
+    let mut db = Database::open(&paths).unwrap();
+
+    assert_eq!(
+        db.torrent_overrides().unwrap(),
+        HashMap::from([(id(1), overrides())])
+    );
+    assert_eq!(db.download_first_files().unwrap(), HashMap::new());
+    db.set_download_first(id(1), &BTreeSet::from([0])).unwrap();
+    assert_eq!(
+        db.download_first_files().unwrap(),
+        HashMap::from([(id(1), BTreeSet::from([0]))])
+    );
 }

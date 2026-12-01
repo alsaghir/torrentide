@@ -152,6 +152,12 @@ pub enum CellValue {
 }
 
 impl CellValue {
+    /// The progress of `done` out of `size` bytes, where nothing is done of an unknown size.
+    #[must_use]
+    pub fn progress(done: u64, size: u64) -> Self {
+        Self::Progress(if size == 0 { 0.0 } else { quotient(done, size) })
+    }
+
     /// Compares cell values, using declaration order for different variants.
     #[must_use]
     pub fn compare(&self, other: &Self) -> Ordering {
@@ -306,7 +312,7 @@ pub fn builtin() -> Vec<Column> {
             default_visible: true,
             value: |torrent| {
                 let TorrentStatus { size, done, .. } = torrent.status;
-                CellValue::Progress(if size == 0 { 0.0 } else { quotient(done, size) })
+                CellValue::progress(done, size)
             },
         },
         Column {

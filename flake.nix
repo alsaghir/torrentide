@@ -90,58 +90,96 @@
           };
           cargoArtifacts = craneLib.buildDepsOnly commonArgs;
 
-          package = craneLib.buildPackage (
+          # The installable app; `args` selects the crates and features it is built from.
+          mkPackage =
+            args:
+            craneLib.buildPackage (
+              args
+              // {
+                inherit cargoArtifacts;
+                # Tests run as the `nextest` check.
+                doCheck = false;
+                nativeBuildInputs = args.nativeBuildInputs ++ [ pkgs.copyDesktopItems ];
+                desktopItems = [
+                  (pkgs.makeDesktopItem {
+                    inherit name;
+                    desktopName = "Torrentide";
+                    genericName = "BitTorrent Client";
+                    comment = description;
+                    exec = "${name} %U";
+                    icon = name;
+                    categories = [
+                      "Network"
+                      "FileTransfer"
+                      "P2P"
+                    ];
+                    mimeTypes = [
+                      "application/x-bittorrent"
+                      "x-scheme-handler/magnet"
+                    ];
+                    keywords = [
+                      "torrent"
+                      "magnet"
+                    ];
+                    startupWMClass = name;
+                  })
+                ];
+                postInstall = ''
+                  install -Dm644 assets/${name}.svg $out/share/icons/hicolor/scalable/apps/${name}.svg
+                '';
+                # winit and glutin dlopen their libraries; an rpath finds them without a wrapper
+                # whose LD_LIBRARY_PATH would leak into child processes.
+                postFixup = ''
+                  patchelf --add-rpath ${lib.makeLibraryPath guiRuntimeLibs} $out/bin/${name}
+                '';
+                meta = {
+                  inherit description;
+                  homepage = workspace.repository;
+                  license = lib.getLicenseFromSpdxId workspace.license;
+                  mainProgram = name;
+                  platforms = systems;
+                };
+              }
+            );
+
+          # The desktop app and its command-line client; test tools stay out of the release.
+          package = mkPackage (
+            commonArgs // { cargoExtraArgs = "--locked --package ${name} --package ${name}-cli"; }
+          );
+
+          # The app with Slint's system-testing bridge, plus the end-to-end driver that uses it.
+          systestPackage = mkPackage (
             commonArgs
             // {
-              inherit cargoArtifacts;
-              # Tests run as the `nextest` check.
-              doCheck = false;
-              nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.copyDesktopItems ];
-              desktopItems = [
-                (pkgs.makeDesktopItem {
-                  inherit name;
-                  desktopName = "Torrentide";
-                  genericName = "BitTorrent Client";
-                  comment = description;
-                  exec = "${name} %U";
-                  icon = name;
-                  categories = [
-                    "Network"
-                    "FileTransfer"
-                    "P2P"
-                  ];
-                  mimeTypes = [
-                    "application/x-bittorrent"
-                    "x-scheme-handler/magnet"
-                  ];
-                  keywords = [
-                    "torrent"
-                    "magnet"
-                  ];
-                  startupWMClass = name;
-                })
-              ];
-              postInstall = ''
-                install -Dm644 assets/${name}.svg $out/share/icons/hicolor/scalable/apps/${name}.svg
-              '';
-              # winit and glutin dlopen their libraries; an rpath finds them without a wrapper
-              # whose LD_LIBRARY_PATH would leak into child processes.
-              postFixup = ''
-                patchelf --add-rpath ${lib.makeLibraryPath guiRuntimeLibs} $out/bin/${name}
-              '';
-              meta = {
-                inherit description;
-                homepage = workspace.repository;
-                license = lib.getLicenseFromSpdxId workspace.license;
-                mainProgram = name;
-                platforms = systems;
-              };
+              pname = "${name}-systest";
+              cargoExtraArgs = "--locked --package ${name} --package ${name}-systest --features ${name}/system-testing";
             }
           );
 
           checks = {
             # Builds the installable app, so its desktop entry, icon and rpath are checked too.
             inherit package;
+
+            # The installed app in a logged-in X11 session (Xorg, IceWM, auto-login as root),
+            # driven end to end over Slint's system-testing bridge.
+            system-e2e = pkgs.testers.runNixOSTest {
+              name = "${name}-system-e2e";
+              nodes.machine = {
+                imports = [ "${nixpkgs}/nixos/tests/common/x11.nix" ];
+                environment.systemPackages = [
+                  systestPackage
+                  pkgs.xdg-utils
+                ];
+                virtualisation.memorySize = 2048;
+              };
+              testScript = ''
+                machine.wait_for_x()
+                machine.succeed(
+                    "env DISPLAY=:0 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/0/bus"
+                    " ${name}-systest --desktop >&2"
+                )
+              '';
+            };
             fmt = craneLib.cargoFmt { inherit (commonArgs) src pname version; };
             clippy = craneLib.cargoClippy (
               commonArgs

@@ -3,6 +3,7 @@
 pub mod columns;
 
 mod actions;
+mod details;
 mod preferences;
 mod selection;
 mod ui;

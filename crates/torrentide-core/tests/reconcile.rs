@@ -1,8 +1,11 @@
 //! Startup reconcile between an engine's torrents and the database rows.
 
+use std::collections::{BTreeSet, HashSet};
+
 use torrentide_core::{
-    AddOptions, AddSource, Database, Engine, EngineError, Paths, Reconciled, RemoveMode, Settings,
-    Speed, StartMode, TorrentId, TorrentRecord, TorrentState, TorrentStatus, reconcile,
+    AddOptions, AddSource, Database, Engine, EngineError, Paths, Peer, Reconciled, RemoveMode,
+    Settings, Speed, StartMode, TorrentFile, TorrentId, TorrentRecord, TorrentState, TorrentStatus,
+    Tracker, Url, reconcile,
 };
 
 /// Panics when called: [`reconcile`] must not change the engine.
@@ -47,6 +50,62 @@ impl Engine for FixedEngine {
     }
 
     fn remove(&self, _: TorrentId, _: RemoveMode) -> impl Future<Output = Result<(), EngineError>> {
+        unused()
+    }
+
+    fn set_torrent_limits(&self, _: TorrentId, _: &Speed) -> Result<(), EngineError> {
+        unreachable!("reconcile only reads the snapshot")
+    }
+
+    fn set_torrent_dht(
+        &self,
+        _: TorrentId,
+        _: bool,
+    ) -> impl Future<Output = Result<(), EngineError>> {
+        unused()
+    }
+
+    fn is_private(&self, _: TorrentId) -> Result<bool, EngineError> {
+        unreachable!("reconcile only reads the snapshot")
+    }
+
+    fn files(&self, _: TorrentId) -> Result<Vec<TorrentFile>, EngineError> {
+        unreachable!("reconcile only reads the snapshot")
+    }
+
+    fn set_wanted_files(
+        &self,
+        _: TorrentId,
+        _: &HashSet<usize>,
+    ) -> impl Future<Output = Result<(), EngineError>> {
+        unused()
+    }
+
+    fn set_download_first(&self, _: TorrentId, _: &BTreeSet<usize>) -> Result<(), EngineError> {
+        unreachable!("reconcile only reads the snapshot")
+    }
+
+    fn peers(&self, _: TorrentId) -> Result<Vec<Peer>, EngineError> {
+        unreachable!("reconcile only reads the snapshot")
+    }
+
+    fn add_peers(
+        &self,
+        _: TorrentId,
+        _: &[torrentide_core::PeerAddr],
+    ) -> Result<usize, EngineError> {
+        unreachable!("reconcile only reads the snapshot")
+    }
+
+    fn trackers(&self, _: TorrentId) -> Result<Vec<Tracker>, EngineError> {
+        unreachable!("reconcile only reads the snapshot")
+    }
+
+    fn set_trackers(
+        &self,
+        _: TorrentId,
+        _: &[Url],
+    ) -> impl Future<Output = Result<(), EngineError>> {
         unused()
     }
 

@@ -8,6 +8,7 @@ use slint::{PhysicalPosition, PlatformError, SharedString, VecModel};
 use torrentide_core::{ColorScheme, WidgetStyle, WindowGeometry};
 
 use crate::columns::{Align, CellKind, Sort};
+use crate::details::OptionsDraft;
 use crate::preferences::{Dialog, InputError, RemoveConfirmation};
 use crate::{Failure, Preferences, Window};
 
@@ -81,6 +82,46 @@ pub(super) struct Row {
     pub selected: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct FileRow {
+    pub index: i32,
+    pub path: SharedString,
+    pub size: SharedString,
+    pub progress: SharedString,
+    pub wanted: bool,
+    pub download_first: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct PeerRow {
+    pub address: SharedString,
+    pub client: SharedString,
+    pub transport: SharedString,
+    pub downloaded: SharedString,
+    pub uploaded: SharedString,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TrackerStatus {
+    NotContacted,
+    Updating,
+    Working,
+    Rejected,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct TrackerRow {
+    pub url: SharedString,
+    pub status: TrackerStatus,
+    /// The warning of a working tracker, or why it is not working.
+    pub message: SharedString,
+    pub seeders: SharedString,
+    pub leechers: SharedString,
+    pub peers: SharedString,
+    pub next_announce: SharedString,
+}
+
 pub(super) trait Ui {
     #[cfg(test)]
     fn window(&self) -> &slint::Window;
@@ -113,6 +154,18 @@ pub(super) trait Ui {
     fn show_preferences_error(&self, error: InputError, detail: String);
     fn set_preferences_browsing(&self, browsing: bool);
     fn set_preferences_folder(&self, folder: &str);
+    fn set_details_visible(&self, visible: bool);
+    fn set_details(
+        &self,
+        files: &[FileRow],
+        peers: &[PeerRow],
+        trackers: &[TrackerRow],
+        private: bool,
+    );
+    fn show_trackers_input(&self, text: &str);
+    fn torrent_options(&self) -> OptionsDraft;
+    fn show_torrent_options(&self, draft: OptionsDraft);
+    fn set_torrent_options_error(&self, error: Option<InputError>);
 
     #[cfg(any(test, feature = "testing"))]
     fn request_close(&self);

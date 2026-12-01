@@ -1,7 +1,7 @@
 //! The actor that owns the engine and the [`Client`] used to reach it.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -12,9 +12,10 @@ use tokio::{
 };
 
 use crate::{
-    AddOptions, AddSource, Database, DatabaseError, Engine, EngineError, Queue, QueueMove,
-    RemoveMode, Seeding, Settings, ShareRatio, StartMode, TorrentId, TorrentProgress,
-    TorrentRecord, TorrentState, TorrentStatus, error_chain,
+    AddOptions, AddSource, Database, DatabaseError, Engine, EngineError, Peer, PeerAddr, QueueMove,
+    RemoveMode, Settings, ShareRatio, StartMode, TorrentFile, TorrentId, TorrentOverrides,
+    TorrentProgress, TorrentRecord, TorrentState, TorrentStatus, Tracker, Url, error_chain,
+    overrides::Effective,
     queue::{self, Decision, Intent, Kind},
     reconcile, seeding,
 };
@@ -82,6 +83,37 @@ enum Request {
         settings: Box<Settings>,
         reply: Reply<()>,
     },
+    Details {
+        id: TorrentId,
+        reply: Reply<TorrentDetails>,
+    },
+    SetOverrides {
+        id: TorrentId,
+        overrides: TorrentOverrides,
+        reply: Reply<()>,
+    },
+    SetFileWanted {
+        id: TorrentId,
+        index: usize,
+        wanted: bool,
+        reply: Reply<()>,
+    },
+    SetFileDownloadFirst {
+        id: TorrentId,
+        index: usize,
+        first: bool,
+        reply: Reply<()>,
+    },
+    SetTrackers {
+        id: TorrentId,
+        trackers: Vec<Url>,
+        reply: Reply<()>,
+    },
+    AddPeers {
+        id: TorrentId,
+        peers: Vec<PeerAddr>,
+        reply: Reply<usize>,
+    },
 }
 
 #[derive(Debug)]
@@ -103,6 +135,21 @@ pub struct Torrent {
     pub seeding_time: Duration,
     /// Zero-based priority in the queue, lowest first.
     pub queue_position: u32,
+}
+
+/// What the client knows about one torrent beyond its [`Torrent`] row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TorrentDetails {
+    /// The torrent's own settings.
+    pub overrides: TorrentOverrides,
+    /// Whether the torrent is private, so it never uses the DHT.
+    pub private: bool,
+    /// The torrent's files in metadata order; empty until its metadata is known.
+    pub files: Vec<TorrentFile>,
+    /// The peers it is connected to.
+    pub peers: Vec<Peer>,
+    /// Its own trackers sorted by URL; empty until its metadata is known.
+    pub trackers: Vec<Tracker>,
 }
 
 #[derive(Default)]
@@ -245,14 +292,24 @@ impl<E: Engine> ClientHandle<E> {
         reconcile::restore_magnets(&engine, &mut database).await?;
         reconcile(&engine, &database, unix_now())?;
         let totals = Totals::load(&database)?;
+        let overrides = database.torrent_overrides()?;
+        let download_first = database.download_first_files()?;
+        // Magnets still waiting for metadata are new: the download-first extensions apply.
+        let new_torrents = database
+            .pending_magnets()?
+            .into_iter()
+            .map(|magnet| magnet.id)
+            .collect();
         let (finished, completions) = broadcast::channel(FINISHED_CAPACITY);
         let mut actor = Actor {
             engine,
             database,
             totals,
-            add_options: AddOptions::from(&settings.downloads),
-            queue: settings.queue.clone(),
-            seeding: settings.seeding.clone(),
+            settings: settings.clone(),
+            overrides,
+            applied: HashMap::new(),
+            download_first,
+            new_torrents,
             retries: HashSet::new(),
             finished,
         };
@@ -457,6 +514,111 @@ impl Client {
             .await
     }
 
+    /// The torrent's own settings, files and peers.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Engine`] with the engine's error, unchanged.
+    /// [`ClientError::Stopped`] if the actor has stopped without answering.
+    pub async fn details(&self, id: TorrentId) -> Result<TorrentDetails, ClientError> {
+        self.request(|reply| Request::Details { id, reply }).await
+    }
+
+    /// Saves a torrent's own settings and applies them; they last until the torrent is
+    /// removed. A torrent whose metadata is still pending gets them once it arrives.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Engine`] if the engine does not have the torrent or cannot apply them.
+    /// [`ClientError::Database`] if they cannot be saved; the engine is not changed.
+    /// [`ClientError::Stopped`] if the actor has stopped without answering.
+    pub async fn set_overrides(
+        &self,
+        id: TorrentId,
+        overrides: TorrentOverrides,
+    ) -> Result<(), ClientError> {
+        self.request(|reply| Request::SetOverrides {
+            id,
+            overrides,
+            reply,
+        })
+        .await
+    }
+
+    /// Starts or stops downloading one file of a torrent, keeping the other files' choice.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Engine`] with the engine's error, unchanged.
+    /// [`ClientError::Stopped`] if the actor has stopped without answering.
+    pub async fn set_file_wanted(
+        &self,
+        id: TorrentId,
+        index: usize,
+        wanted: bool,
+    ) -> Result<(), ClientError> {
+        self.request(|reply| Request::SetFileWanted {
+            id,
+            index,
+            wanted,
+            reply,
+        })
+        .await
+    }
+
+    /// Puts one file of a torrent before or among its other files in download order, keeping
+    /// the other files' choice; the choice lasts until the torrent is removed.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Engine`] with the engine's error, unchanged.
+    /// [`ClientError::Database`] if the choice cannot be saved; the engine has it until it
+    /// restarts.
+    /// [`ClientError::Stopped`] if the actor has stopped without answering.
+    pub async fn set_file_download_first(
+        &self,
+        id: TorrentId,
+        index: usize,
+        first: bool,
+    ) -> Result<(), ClientError> {
+        self.request(|reply| Request::SetFileDownloadFirst {
+            id,
+            index,
+            first,
+            reply,
+        })
+        .await
+    }
+
+    /// Replaces a torrent's own trackers; the engine keeps them across restarts.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Engine`] with the engine's error, unchanged.
+    /// [`ClientError::Stopped`] if the actor has stopped without answering.
+    pub async fn set_trackers(&self, id: TorrentId, trackers: Vec<Url>) -> Result<(), ClientError> {
+        self.request(|reply| Request::SetTrackers {
+            id,
+            trackers,
+            reply,
+        })
+        .await
+    }
+
+    /// Queues manual endpoints for a live torrent and returns how many were new.
+    ///
+    /// # Errors
+    ///
+    /// Returns the engine's error or [`ClientError::Stopped`] if the actor has stopped.
+    pub async fn add_peers(
+        &self,
+        id: TorrentId,
+        peers: Vec<PeerAddr>,
+    ) -> Result<usize, ClientError> {
+        self.request(|reply| Request::AddPeers { id, peers, reply })
+            .await
+    }
+
     async fn request<T>(
         &self,
         request: impl FnOnce(Reply<T>) -> Request,
@@ -471,12 +633,17 @@ impl Client {
 }
 
 struct Actor<E> {
-    add_options: AddOptions,
     engine: E,
     database: Database,
     totals: Totals,
-    queue: Queue,
-    seeding: Seeding,
+    settings: Settings,
+    overrides: HashMap<TorrentId, TorrentOverrides>,
+    /// What the engine last accepted for each torrent, so unchanged values are not resent.
+    applied: HashMap<TorrentId, Effective>,
+    download_first: HashMap<TorrentId, BTreeSet<usize>>,
+    /// Torrents added in this run whose download-first files come from the extension setting
+    /// once their metadata is known.
+    new_torrents: HashSet<TorrentId>,
     retries: HashSet<TorrentId>,
     finished: broadcast::Sender<Finished>,
 }
@@ -520,12 +687,18 @@ impl<E: Engine> Actor<E> {
             } => {
                 let options = match options {
                     AddSelection::Explicit(options) => options,
-                    AddSelection::Defaults(start_mode) => AddOptions {
-                        save_path: self.add_options.save_path.clone(),
-                        start_mode: start_mode.unwrap_or(self.add_options.start_mode),
-                    },
+                    AddSelection::Defaults(start_mode) => {
+                        let defaults = AddOptions::from(&self.settings.downloads);
+                        AddOptions {
+                            start_mode: start_mode.unwrap_or(defaults.start_mode),
+                            ..defaults
+                        }
+                    }
                 };
                 let result = add(&self.engine, &mut self.database, source, options).await;
+                if let Ok(id) = result {
+                    self.new_torrents.insert(id);
+                }
                 let refreshed = self.refresh(snapshot).await;
                 respond(reply, result, refreshed);
                 return;
@@ -541,39 +714,95 @@ impl<E: Engine> Actor<E> {
                     .move_in_queue(&ids, movement)
                     .map_err(Into::into),
             ),
-            Request::Remove { id, mode, reply } => {
-                self.retries.remove(&id);
-                (
-                    reply,
-                    remove(&self.engine, &mut self.database, &mut self.totals, id, mode).await,
-                )
-            }
+            Request::Remove { id, mode, reply } => (reply, self.remove(id, mode).await),
             Request::Apply { settings, reply } => {
-                self.add_options = AddOptions::from(&settings.downloads);
-                self.queue = settings.queue.clone();
-                self.seeding = settings.seeding.clone();
+                self.settings = *settings;
+                // A restarted session forgets per-torrent limits, and global changes can
+                // change every torrent's effective settings.
+                self.applied.clear();
                 (
                     reply,
                     apply(
                         &mut self.engine,
                         &mut self.database,
                         &mut self.totals,
-                        &settings,
+                        &self.settings,
                     )
                     .await,
                 )
+            }
+            Request::Details { id, reply } => {
+                // Reading details changes nothing to publish; the caller may have stopped waiting.
+                let _ = reply.send(self.details(id).map_err(Into::into));
+                return;
+            }
+            Request::SetOverrides {
+                id,
+                overrides,
+                reply,
+            } => (reply, self.set_overrides(id, overrides).await),
+            Request::SetFileWanted {
+                id,
+                index,
+                wanted,
+                reply,
+            } => (
+                reply,
+                set_file_wanted(&self.engine, id, index, wanted)
+                    .await
+                    .map_err(Into::into),
+            ),
+            Request::SetFileDownloadFirst {
+                id,
+                index,
+                first,
+                reply,
+            } => (reply, self.set_file_download_first(id, index, first)),
+            Request::SetTrackers {
+                id,
+                trackers,
+                reply,
+            } => (
+                reply,
+                self.engine
+                    .set_trackers(id, &trackers)
+                    .await
+                    .map_err(Into::into),
+            ),
+            Request::AddPeers { id, peers, reply } => {
+                let result = self.engine.add_peers(id, &peers).map_err(Into::into);
+                respond(reply, result, self.refresh(snapshot).await);
+                return;
             }
         };
         respond(reply, result, self.refresh(snapshot).await);
     }
 
-    async fn set_intent(&mut self, id: TorrentId, intent: Intent) -> Result<(), ClientError> {
-        let Some(status) = self
-            .engine
+    fn status(&self, id: TorrentId) -> Option<TorrentStatus> {
+        self.engine
             .snapshot()
             .into_iter()
             .find(|status| status.id == id)
-        else {
+    }
+
+    /// Gives a torrent the engine has a row; returns whether it had none.
+    fn ensure_row(&self, status: &TorrentStatus) -> Result<bool, DatabaseError> {
+        self.database.insert_torrent(
+            status.id,
+            unix_now(),
+            reconcile::start_mode(&self.engine, status),
+        )
+    }
+
+    fn effective(&self, id: TorrentId) -> Effective {
+        self.overrides.get(&id).map_or_else(
+            || TorrentOverrides::default().effective(&self.settings),
+            |overrides| overrides.effective(&self.settings),
+        )
+    }
+
+    async fn set_intent(&mut self, id: TorrentId, intent: Intent) -> Result<(), ClientError> {
+        let Some(status) = self.status(id) else {
             // Let the engine distinguish a missing torrent from an unavailable session.
             return if intent == Intent::Stopped {
                 self.engine.pause(id).await.map_err(Into::into)
@@ -581,11 +810,7 @@ impl<E: Engine> Actor<E> {
                 self.engine.resume(id).await.map_err(Into::into)
             };
         };
-        self.database.insert_torrent(
-            id,
-            unix_now(),
-            reconcile::start_mode(&self.engine, &status),
-        )?;
+        self.ensure_row(&status)?;
         self.database.set_intent(id, intent)?;
         if intent != Intent::Stopped && matches!(status.state, TorrentState::Failed(_)) {
             self.retries.insert(id);
@@ -593,6 +818,144 @@ impl<E: Engine> Actor<E> {
             self.retries.remove(&id);
         }
         Ok(())
+    }
+
+    async fn remove(&mut self, id: TorrentId, mode: RemoveMode) -> Result<(), ClientError> {
+        self.retries.remove(&id);
+        self.engine.remove(id, mode).await?;
+        self.totals.0.remove(&id);
+        self.overrides.remove(&id);
+        self.applied.remove(&id);
+        self.download_first.remove(&id);
+        self.new_torrents.remove(&id);
+        // A missing row is fine: the row is gone either way, and its overrides with it.
+        self.database.delete_torrent(id)?;
+        Ok(())
+    }
+
+    fn details(&self, id: TorrentId) -> Result<TorrentDetails, EngineError> {
+        Ok(TorrentDetails {
+            overrides: self.overrides.get(&id).cloned().unwrap_or_default(),
+            private: self.engine.is_private(id)?,
+            files: self.engine.files(id)?,
+            peers: self.engine.peers(id)?,
+            trackers: self.engine.trackers(id)?,
+        })
+    }
+
+    async fn set_overrides(
+        &mut self,
+        id: TorrentId,
+        overrides: TorrentOverrides,
+    ) -> Result<(), ClientError> {
+        let status = self.status(id).ok_or(EngineError::UnknownTorrent(id))?;
+        self.ensure_row(&status)?;
+        self.database.set_overrides(id, &overrides)?;
+        if overrides == TorrentOverrides::default() {
+            self.overrides.remove(&id);
+        } else {
+            self.overrides.insert(id, overrides);
+        }
+        match self.apply_overrides(id).await {
+            // Refreshes apply them once the metadata arrives.
+            Ok(()) | Err(ClientError::Engine(EngineError::MetadataPending(_))) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn set_file_download_first(
+        &mut self,
+        id: TorrentId,
+        index: usize,
+        first: bool,
+    ) -> Result<(), ClientError> {
+        let status = self.status(id).ok_or(EngineError::UnknownTorrent(id))?;
+        self.ensure_row(&status)?;
+        let mut files: BTreeSet<_> = self
+            .engine
+            .files(id)?
+            .into_iter()
+            .filter(|file| file.download_first)
+            .map(|file| file.index)
+            .collect();
+        if first {
+            files.insert(index);
+        } else {
+            files.remove(&index);
+        }
+        self.choose_download_first(id, files)
+    }
+
+    fn choose_download_first(
+        &mut self,
+        id: TorrentId,
+        files: BTreeSet<usize>,
+    ) -> Result<(), ClientError> {
+        self.engine.set_download_first(id, &files)?;
+        self.database.set_download_first(id, &files)?;
+        self.new_torrents.remove(&id);
+        if files.is_empty() {
+            self.download_first.remove(&id);
+        } else {
+            self.download_first.insert(id, files);
+        }
+        Ok(())
+    }
+
+    /// Sends a torrent's download-first files to the engine; a new torrent's files are those
+    /// with an extension from the setting.
+    fn apply_download_first(&mut self, id: TorrentId) -> Result<(), ClientError> {
+        if self.new_torrents.contains(&id) {
+            let extensions = &self.settings.downloads.download_first;
+            let files = self
+                .engine
+                .files(id)?
+                .into_iter()
+                .filter(|file| {
+                    extensions
+                        .iter()
+                        .any(|extension| extension.matches(&file.path))
+                })
+                .map(|file| file.index)
+                .collect();
+            return self.choose_download_first(id, files);
+        }
+        if let Some(files) = self.download_first.get(&id) {
+            self.engine.set_download_first(id, files)?;
+        }
+        Ok(())
+    }
+
+    /// Sends a torrent's effective limits and DHT choice to the engine unless it has them, and
+    /// its download-first files the first time.
+    async fn apply_overrides(&mut self, id: TorrentId) -> Result<(), ClientError> {
+        let effective = self.effective(id);
+        let applied = self.applied.get(&id);
+        let first_time = applied.is_none();
+        if applied.is_none_or(|applied| applied.speed != effective.speed) {
+            self.engine.set_torrent_limits(id, &effective.speed)?;
+        }
+        if applied.is_none_or(|applied| applied.dht != effective.dht) {
+            self.engine.set_torrent_dht(id, effective.dht).await?;
+        }
+        if first_time {
+            self.apply_download_first(id)?;
+        }
+        self.applied.insert(id, effective);
+        Ok(())
+    }
+
+    /// Applies overrides to torrents that are new, restarted or whose metadata just arrived;
+    /// failures are retried on the next refresh.
+    async fn enforce_overrides(&mut self, current: &HashMap<TorrentId, TorrentStatus>) {
+        for &id in current.keys() {
+            match self.apply_overrides(id).await {
+                Ok(()) | Err(ClientError::Engine(EngineError::MetadataPending(_))) => {}
+                Err(error) => {
+                    tracing::warn!(torrent = %id, error = %error_chain(&error), "cannot apply torrent settings");
+                }
+            }
+        }
     }
 
     fn observe(
@@ -605,11 +968,7 @@ impl<E: Engine> Actor<E> {
         let now = Instant::now();
         for status in self.engine.snapshot() {
             if !known.contains(&status.id) {
-                inserted |= self.database.insert_torrent(
-                    status.id,
-                    unix_now(),
-                    reconcile::start_mode(&self.engine, &status),
-                )?;
+                inserted |= self.ensure_row(&status)?;
             }
             self.totals.observe(&status, now);
             current.insert(status.id, status);
@@ -632,6 +991,7 @@ impl<E: Engine> Actor<E> {
             let Some(status) = current.get(&row.id).filter(|status| is_seeding(status)) else {
                 continue;
             };
+            let goals = self.effective(row.id).seeding;
             let counter = self
                 .totals
                 .0
@@ -639,7 +999,7 @@ impl<E: Engine> Actor<E> {
                 .expect("current statuses are sampled");
             let progress = counter.progress();
             if seeding::goal_reached(
-                &self.seeding,
+                &goals,
                 ShareRatio::new(progress.uploaded, status.size),
                 progress.seeding_time,
             ) {
@@ -682,6 +1042,7 @@ impl<E: Engine> Actor<E> {
     async fn refresh(&mut self, snapshot: &watch::Sender<Vec<Torrent>>) -> Result<(), ClientError> {
         let mut rows = self.database.torrents()?;
         let current = self.observe(&mut rows)?;
+        self.enforce_overrides(&current).await;
         self.record_completions(&rows, &current)?;
         self.enforce_goals(&mut rows, &current)?;
         let inputs: Vec<_> = rows
@@ -698,7 +1059,7 @@ impl<E: Engine> Actor<E> {
             .collect();
         let decisions = queue::schedule(
             inputs.iter().map(|(row, kind, _)| (row.intent(), *kind)),
-            &self.queue,
+            &self.settings.queue,
         );
         let mut error = None;
         // Release slots before starting their replacements, regardless of queue order.
@@ -787,6 +1148,26 @@ async fn apply(
     Ok(result?)
 }
 
+async fn set_file_wanted(
+    engine: &impl Engine,
+    id: TorrentId,
+    index: usize,
+    wanted: bool,
+) -> Result<(), EngineError> {
+    let mut selection: HashSet<_> = engine
+        .files(id)?
+        .into_iter()
+        .filter(|file| file.wanted)
+        .map(|file| file.index)
+        .collect();
+    if wanted {
+        selection.insert(index);
+    } else {
+        selection.remove(&index);
+    }
+    engine.set_wanted_files(id, &selection).await
+}
+
 async fn add<E: Engine>(
     engine: &E,
     database: &mut Database,
@@ -833,20 +1214,6 @@ async fn add<E: Engine>(
             Err(error.into())
         }
     }
-}
-
-async fn remove<E: Engine>(
-    engine: &E,
-    database: &mut Database,
-    totals: &mut Totals,
-    id: TorrentId,
-    mode: RemoveMode,
-) -> Result<(), ClientError> {
-    engine.remove(id, mode).await?;
-    totals.0.remove(&id);
-    // A missing row is fine: the row is gone either way.
-    database.delete_torrent(id)?;
-    Ok(())
 }
 
 /// Publishes before replying, so a caller sees its effect when the reply arrives. Failed calls

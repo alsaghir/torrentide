@@ -12,11 +12,13 @@ use clap::{Parser, Subcommand};
 use tokio::sync::watch;
 use torrentide_core::instance::{
     Acquired, Argument, Instance, InstanceError, OwnerGuard, Remote, Request, Response, Row,
+    TrackerRow,
 };
 use torrentide_core::logging::{self, LogError, LogGuard};
 use torrentide_core::{
-    ClientError, ClientHandle, Database, DatabaseError, EngineError, HomeNotFound, Paths, Settings,
-    SettingsFile, SettingsFileError, StartMode, Torrent, TorrentId, error_chain,
+    ClientError, ClientHandle, Database, DatabaseError, EngineError, HomeNotFound, Paths, PeerAddr,
+    Settings, SettingsFile, SettingsFileError, StartMode, Torrent, TorrentId, Url, error_chain,
+    parse_tracker,
 };
 use torrentide_engine_rqbit::RqbitEngine;
 
@@ -55,6 +57,26 @@ enum Command {
     Resume {
         #[arg(required = true, value_name = "ID")]
         ids: Vec<TorrentId>,
+    },
+    /// Lists a torrent's own trackers in the running instance, tab-separated: URL, state,
+    /// seeders, leechers, peers (blank until a tracker reports them).
+    Trackers {
+        #[arg(value_name = "ID")]
+        id: TorrentId,
+    },
+    /// Replaces a torrent's own trackers in the running instance; no URL removes them all.
+    SetTrackers {
+        #[arg(value_name = "ID")]
+        id: TorrentId,
+        #[arg(value_name = "URL", value_parser = parse_tracker)]
+        urls: Vec<Url>,
+    },
+    /// Adds peers to a running torrent by IPv4:port or [IPv6]:port.
+    AddPeer {
+        #[arg(value_name = "ID")]
+        id: TorrentId,
+        #[arg(required = true, value_name = "ADDR")]
+        peers: Vec<PeerAddr>,
     },
     /// Runs the client in the foreground until interrupted or terminated, printing every torrent
     /// (info hash and state, tab-separated) whenever one changes; an empty line ends each list.
@@ -125,7 +147,11 @@ async fn run(
     };
     match command {
         Command::List => list(paths),
-        Command::Pause { .. } | Command::Resume { .. } => Err(CliError::NeedsRunning),
+        Command::Pause { .. }
+        | Command::Resume { .. }
+        | Command::Trackers { .. }
+        | Command::SetTrackers { .. }
+        | Command::AddPeer { .. } => Err(CliError::NeedsRunning),
         Command::Add { torrents, paused } => {
             let settings = load_settings(paths, log)?;
             let result = add(paths, &settings, torrents, paused).await;
@@ -160,11 +186,18 @@ async fn remote_command(remote: &Remote, command: Command) -> Result<(), CliErro
         }
         Command::Pause { ids } => Request::Pause { ids },
         Command::Resume { ids } => Request::Resume { ids },
+        Command::Trackers { id } => Request::Trackers { id },
+        Command::SetTrackers { id, urls } => Request::SetTrackers {
+            id,
+            urls: urls.into_iter().map(String::from).collect(),
+        },
+        Command::AddPeer { id, peers } => Request::AddPeers { id, peers },
     };
     match remote.request(request).await? {
         Response::Ok => Ok(()),
         Response::Added { ids } => print_ids(&ids),
         Response::Torrents(rows) => list_live(&rows).map_err(CliError::Output),
+        Response::Trackers(trackers) => list_trackers(&trackers).map_err(CliError::Output),
         _ => Err(InstanceError::Unexpected.into()),
     }
 }
@@ -191,6 +224,25 @@ fn list_live(rows: &[Row]) -> io::Result<()> {
             one_line(&row.state),
             progress,
             one_line(row.name.as_deref().unwrap_or_default()),
+        )?;
+    }
+    Ok(())
+}
+
+fn list_trackers(trackers: &[TrackerRow]) -> io::Result<()> {
+    fn blank_or(count: Option<impl ToString>) -> String {
+        count.map_or_else(String::new, |count| count.to_string())
+    }
+    let mut out = io::stdout().lock();
+    for tracker in trackers {
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}",
+            tracker.url,
+            one_line(&tracker.state),
+            blank_or(tracker.seeders),
+            blank_or(tracker.leechers),
+            blank_or(tracker.peers),
         )?;
     }
     Ok(())

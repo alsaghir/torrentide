@@ -1,7 +1,9 @@
 //! Torrentide's own database: facts the engine does not keep, keyed by info hash.
 
 use std::{
+    collections::{BTreeSet, HashMap},
     fs, io,
+    num::NonZeroU32,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -9,7 +11,7 @@ use std::{
 use rusqlite::Connection;
 
 use crate::{
-    Magnet, Paths, QueueMove, StartMode, TorrentId,
+    DhtMode, Goal, Magnet, Paths, QueueMove, Ratio, Speed, StartMode, TorrentId, TorrentOverrides,
     queue::{self, Intent},
 };
 
@@ -43,6 +45,30 @@ const MIGRATIONS: &[&str] = &[
          CHECK (seeding_time_ms >= 0);
      ALTER TABLE torrent ADD COLUMN goal_reached INTEGER NOT NULL DEFAULT 0
          CHECK (goal_reached IN (0, 1));",
+    "
+    -- NULL follows the global setting. A goal is 'none' to drop it for this torrent or
+    -- 'value' to use the paired column instead of the global goal.
+    CREATE TABLE torrent_override (
+      torrent_id     INTEGER PRIMARY KEY REFERENCES torrent (id) ON DELETE CASCADE,
+      download_limit INTEGER CHECK (download_limit BETWEEN 1 AND 4294967295),
+      upload_limit   INTEGER CHECK (upload_limit BETWEEN 1 AND 4294967295),
+      ratio_goal     TEXT CHECK (ratio_goal IN ('none', 'value')),
+      ratio          INTEGER CHECK (ratio BETWEEN 1 AND 4294967295),
+      minutes_goal   TEXT CHECK (minutes_goal IN ('none', 'value')),
+      minutes        INTEGER CHECK (minutes BETWEEN 1 AND 4294967295),
+      dht            INTEGER CHECK (dht IN (0, 1)),
+      CHECK ((ratio_goal IS 'value') = (ratio IS NOT NULL)),
+      CHECK ((minutes_goal IS 'value') = (minutes IS NOT NULL))
+    ) STRICT;
+",
+    "
+    -- Files each torrent downloads before its others; the engine does not keep them.
+    CREATE TABLE download_first_file (
+      torrent_id INTEGER NOT NULL REFERENCES torrent (id) ON DELETE CASCADE,
+      file_index INTEGER NOT NULL CHECK (file_index >= 0),
+      PRIMARY KEY (torrent_id, file_index)
+    ) STRICT;
+",
 ];
 
 /// Lifetime transfer and seeding totals for a torrent.
@@ -458,6 +484,190 @@ impl Database {
             })
             .map_err(self.sqlite())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(self.sqlite())
+    }
+
+    /// Every torrent's saved overrides; torrents without overrides are absent.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError::Sqlite`] if the database cannot be read.
+    pub fn torrent_overrides(&self) -> Result<HashMap<TorrentId, TorrentOverrides>, DatabaseError> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT info_hash, download_limit, upload_limit, ratio_goal, ratio,
+                        minutes_goal, minutes, dht
+                 FROM torrent_override JOIN torrent ON torrent.id = torrent_override.torrent_id",
+            )
+            .map_err(self.sqlite())?;
+        let rows = statement
+            .query_map([], |row| {
+                let info_hash: [u8; 20] = row.get(0)?;
+                let overrides = TorrentOverrides {
+                    speed: Speed {
+                        download_limit: row.get(1)?,
+                        upload_limit: row.get(2)?,
+                    },
+                    ratio: goal(row, 3)?.map(Ratio::from_hundredths),
+                    minutes: goal(row, 5)?,
+                    dht: match row.get(7)? {
+                        None => DhtMode::Global,
+                        Some(true) => DhtMode::Enabled,
+                        Some(false) => DhtMode::Disabled,
+                    },
+                };
+                Ok((TorrentId::from_info_hash(info_hash), overrides))
+            })
+            .map_err(self.sqlite())?;
+        rows.collect::<Result<_, _>>().map_err(self.sqlite())
+    }
+
+    /// Saves a stored torrent's overrides, replacing earlier ones; the default overrides
+    /// delete them. Overrides of a torrent without a row are ignored.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError::Sqlite`] if the database cannot be written.
+    pub fn set_overrides(
+        &self,
+        id: TorrentId,
+        overrides: &TorrentOverrides,
+    ) -> Result<(), DatabaseError> {
+        if *overrides == TorrentOverrides::default() {
+            self.connection
+                .execute(
+                    "DELETE FROM torrent_override \
+                     WHERE torrent_id = (SELECT id FROM torrent WHERE info_hash = ?1)",
+                    [id.info_hash()],
+                )
+                .map_err(self.sqlite())?;
+            return Ok(());
+        }
+        let (ratio_goal, ratio) = goal_columns(overrides.ratio.map(Ratio::hundredths));
+        let (minutes_goal, minutes) = goal_columns(overrides.minutes.map(NonZeroU32::get));
+        let dht = match overrides.dht {
+            DhtMode::Global => None,
+            DhtMode::Enabled => Some(true),
+            DhtMode::Disabled => Some(false),
+        };
+        self.connection
+            .execute(
+                "INSERT INTO torrent_override (torrent_id, download_limit, upload_limit,
+                     ratio_goal, ratio, minutes_goal, minutes, dht)
+                 SELECT id, ?2, ?3, ?4, ?5, ?6, ?7, ?8 FROM torrent WHERE info_hash = ?1
+                 ON CONFLICT (torrent_id) DO UPDATE SET
+                     download_limit = excluded.download_limit,
+                     upload_limit = excluded.upload_limit,
+                     ratio_goal = excluded.ratio_goal, ratio = excluded.ratio,
+                     minutes_goal = excluded.minutes_goal, minutes = excluded.minutes,
+                     dht = excluded.dht",
+                rusqlite::params![
+                    id.info_hash(),
+                    overrides.speed.download_limit,
+                    overrides.speed.upload_limit,
+                    ratio_goal,
+                    ratio,
+                    minutes_goal,
+                    minutes,
+                    dht
+                ],
+            )
+            .map_err(self.sqlite())?;
+        Ok(())
+    }
+
+    /// Every torrent's download-first files; torrents without any are absent.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError::Sqlite`] if the database cannot be read.
+    pub fn download_first_files(
+        &self,
+    ) -> Result<HashMap<TorrentId, BTreeSet<usize>>, DatabaseError> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT info_hash, file_index
+                 FROM download_first_file JOIN torrent ON torrent.id = download_first_file.torrent_id",
+            )
+            .map_err(self.sqlite())?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    TorrentId::from_info_hash(row.get(0)?),
+                    row.get::<_, usize>(1)?,
+                ))
+            })
+            .map_err(self.sqlite())?;
+        let mut files: HashMap<_, BTreeSet<_>> = HashMap::new();
+        for row in rows {
+            let (id, index) = row.map_err(self.sqlite())?;
+            files.entry(id).or_default().insert(index);
+        }
+        Ok(files)
+    }
+
+    /// Replaces a stored torrent's download-first files in one transaction. Files of a
+    /// torrent without a row are ignored.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError::Sqlite`] if the database cannot be written.
+    pub fn set_download_first(
+        &mut self,
+        id: TorrentId,
+        files: &BTreeSet<usize>,
+    ) -> Result<(), DatabaseError> {
+        let transaction =
+            self.connection
+                .transaction()
+                .map_err(|source| DatabaseError::Sqlite {
+                    path: self.path.clone(),
+                    source,
+                })?;
+        let update = || -> rusqlite::Result<()> {
+            transaction.execute(
+                "DELETE FROM download_first_file \
+                 WHERE torrent_id = (SELECT id FROM torrent WHERE info_hash = ?1)",
+                [id.info_hash()],
+            )?;
+            let mut insert = transaction.prepare(
+                "INSERT INTO download_first_file (torrent_id, file_index) \
+                 SELECT id, ?2 FROM torrent WHERE info_hash = ?1",
+            )?;
+            for index in files {
+                insert.execute(rusqlite::params![id.info_hash(), index])?;
+            }
+            Ok(())
+        };
+        update()
+            .and_then(|()| transaction.commit())
+            .map_err(self.sqlite())
+    }
+}
+
+const GOAL_NONE: &str = "none";
+const GOAL_VALUE: &str = "value";
+
+fn goal(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Goal<NonZeroU32>> {
+    let kind: Option<String> = row.get(column)?;
+    match (kind.as_deref(), row.get(column + 1)?) {
+        (None, None) => Ok(Goal::Global),
+        (Some(GOAL_NONE), None) => Ok(Goal::Disabled),
+        (Some(GOAL_VALUE), Some(value)) => Ok(Goal::Value(value)),
+        _ => Err(rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            "goal kind does not match its value".into(),
+        )),
+    }
+}
+
+fn goal_columns(goal: Goal<u32>) -> (Option<&'static str>, Option<u32>) {
+    match goal {
+        Goal::Global => (None, None),
+        Goal::Disabled => (Some(GOAL_NONE), None),
+        Goal::Value(value) => (Some(GOAL_VALUE), Some(value)),
     }
 }
 
