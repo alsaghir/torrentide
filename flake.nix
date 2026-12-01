@@ -45,9 +45,11 @@
             root = ./.;
             fileset = lib.fileset.unions [
               (craneLib.fileset.commonCargoSources ./.)
-              # slint-build reads UI sources and images outside crane's default Cargo fileset.
+              # Build scripts read UI sources, images and protobuf schemas outside crane's
+              # default Cargo fileset.
               (lib.fileset.fileFilter (
-                file: file.hasExt "slint" || file.hasExt "svg" || file.name == "slint-project.json"
+                file:
+                file.hasExt "slint" || file.hasExt "svg" || file.hasExt "proto" || file.name == "slint-project.json"
               ) ./.)
             ];
           };
