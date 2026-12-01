@@ -238,6 +238,7 @@ pub struct Window {
     columns: Vec<Column>,
     sort: ValueCell<Sort>,
     sort_changed: RefCell<Option<Box<SortChanged>>>,
+    add: RefCell<Option<Rc<AddCallback>>>,
     action: RefCell<Option<Rc<ActionCallback>>>,
     rows: Rc<VecModel<TorrentRow>>,
     shown: RefCell<Vec<ShownRow>>,
@@ -246,6 +247,7 @@ pub struct Window {
 }
 
 type SortChanged = dyn Fn(TableSort);
+type AddCallback = dyn Fn();
 type ActionCallback = dyn Fn(Action, Vec<TorrentId>);
 
 /// The torrent a row last displayed, so an unchanged torrent skips formatting entirely.
@@ -295,6 +297,12 @@ impl Window {
                     window.row_menu_requested(index);
                 }
             });
+            let add_window = RcWeak::clone(window);
+            component.on_add_clicked(move || {
+                if let Some(window) = add_window.upgrade() {
+                    window.add_clicked();
+                }
+            });
             let action_window = RcWeak::clone(window);
             component.on_action_clicked(move |action| {
                 if let Some(window) = action_window.upgrade() {
@@ -313,6 +321,7 @@ impl Window {
                 columns,
                 sort: ValueCell::new(layout.sort),
                 sort_changed: RefCell::default(),
+                add: RefCell::default(),
                 action: RefCell::default(),
                 rows,
                 shown: RefCell::default(),
@@ -327,6 +336,19 @@ impl Window {
     /// Replaces the callback for user-initiated sort changes without reporting the current sort.
     pub fn on_sort_changed(&self, callback: impl Fn(TableSort) + 'static) {
         self.sort_changed.replace(Some(Box::new(callback)));
+    }
+
+    /// Replaces the callback for the toolbar's Add button, which does not require a selection.
+    pub fn on_add(&self, callback: impl Fn() + 'static) {
+        self.add.replace(Some(Rc::new(callback)));
+    }
+
+    fn add_clicked(&self) {
+        // The callback can re-enter the window, including replacing itself.
+        let callback = self.add.borrow().clone();
+        if let Some(callback) = callback {
+            callback();
+        }
     }
 
     /// Replaces the callback for toolbar actions on eligible selected torrents in display order.
@@ -1279,6 +1301,18 @@ mod tests {
             driver.selected_rows().await.expect("read selected rows")
         });
         assert_eq!(selected, ["Alpha", "Bravo"]);
+    }
+
+    #[test]
+    fn driver_clicks_add_with_no_torrents() {
+        init_testing();
+        let window = Window::new(columns::builtin(), None).expect("create test window");
+        let calls = Rc::new(ValueCell::new(0));
+        let recorded = Rc::clone(&calls);
+        window.on_add(move || recorded.set(recorded.get() + 1));
+        let driver = window.driver();
+        drive_window(&window, async move { driver.click("Add…").await }).expect("click Add…");
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]

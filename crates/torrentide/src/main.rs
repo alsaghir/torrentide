@@ -2,7 +2,7 @@
 
 use std::{env, process::ExitCode};
 
-use torrentide::{App, StartError};
+use torrentide::{App, PickedFiles, StartError};
 use torrentide_core::logging::{self, LogError, LogGuard};
 use torrentide_core::{HomeNotFound, Paths, error_chain};
 use torrentide_gui::RunError;
@@ -37,13 +37,28 @@ fn startup() -> Result<(Paths, LogGuard), DesktopError> {
 }
 
 fn run(paths: &Paths) -> Result<ExitCode, DesktopError> {
-    let app = App::start(paths)?;
+    let app = App::start(paths, pick_torrent_files)?;
     let exit = match app.run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => report_error(&error.into()),
     };
     app.shutdown();
     Ok(exit)
+}
+
+fn pick_torrent_files() -> PickedFiles {
+    Box::pin(async {
+        rfd::AsyncFileDialog::new()
+            .add_filter("Torrent files", &["torrent"])
+            .pick_files()
+            .await
+            .map_or_default(|files| {
+                files
+                    .into_iter()
+                    .map(|file| file.path().to_owned())
+                    .collect()
+            })
+    })
 }
 
 fn report_error(error: &DesktopError) -> ExitCode {

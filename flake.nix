@@ -73,6 +73,7 @@
             pkgs.libxcursor
             pkgs.libxi
             pkgs.libxrandr
+            pkgs.dbus.lib # rfd dlopens libdbus-1.so.3 to reach the file-chooser portal.
           ];
 
           commonArgs = {

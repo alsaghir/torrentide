@@ -12,10 +12,11 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+rfd.workspace = true
 torrentide-core.workspace = true
 torrentide-gui.workspace = true
 torrentide-engine-rqbit.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["fs", "rt-multi-thread"] }
 tracing.workspace = true
 thiserror.workspace = true
 

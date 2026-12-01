@@ -3,13 +3,14 @@
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::num::NonZeroU16;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
 use tokio::time;
-use torrentide::App;
+use torrentide::{App, PickedFiles};
 use torrentide_core::{
     AddOptions, AddSource, Client, Paths, RemoveMode, Settings, SettingsFile, SortDirection,
     TableSort, Torrent, TorrentId, TorrentState,
@@ -46,7 +47,7 @@ fn free_port() -> NonZeroU16 {
     NonZeroU16::new(port).expect("the OS never assigns port 0")
 }
 
-fn small_torrent(name: &str, length: u16) -> AddSource {
+fn small_torrent(name: &str, length: u16) -> Vec<u8> {
     let mut torrent = format!(
         "d4:infod6:lengthi{length}e4:name{}:{name}12:piece lengthi16384e6:pieces20:",
         name.len()
@@ -54,7 +55,17 @@ fn small_torrent(name: &str, length: u16) -> AddSource {
     .into_bytes();
     torrent.extend([0; 20]);
     torrent.extend(b"ee");
-    AddSource::TorrentFile(torrent)
+    torrent
+}
+
+fn write_torrent(root: &Path, name: &str, length: u16) -> PathBuf {
+    let path = root.join(format!("{name}.torrent"));
+    fs::write(&path, small_torrent(name, length)).expect("write torrent file");
+    path
+}
+
+fn picks(files: Vec<PathBuf>) -> impl Fn() -> PickedFiles {
+    move || Box::pin(std::future::ready(files.clone()))
 }
 
 fn add_paused(
@@ -66,7 +77,7 @@ fn add_paused(
 ) -> TorrentId {
     runtime
         .block_on(client.add(
-            small_torrent(name, length),
+            AddSource::TorrentFile(small_torrent(name, length)),
             AddOptions {
                 save_path: root.path().join("downloads"),
                 start_paused: true,
@@ -177,7 +188,7 @@ fn stored_torrent_is_shown_and_restored_after_closing() {
     init_testing();
     let (root, paths) = portable_root(free_port(), None);
     let runtime = Runtime::new().expect("test runtime");
-    let app = App::start(&paths).expect("start desktop app");
+    let app = App::start(&paths, picks(Vec::new())).expect("start desktop app");
     let id = add_paused(app.client(), &runtime, &root, "a", 1);
     let rows = run_until(app, &runtime, SNAPSHOT_DEADLINE, move |torrents| {
         torrents.iter().any(|torrent| torrent.status.id == id)
@@ -185,7 +196,7 @@ fn stored_torrent_is_shown_and_restored_after_closing() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0][column(ColumnId::NAME)], "a");
 
-    let app = App::start(&paths).expect("restart desktop app");
+    let app = App::start(&paths, picks(Vec::new())).expect("restart desktop app");
     let rows = run_until(app, &runtime, SNAPSHOT_DEADLINE, |_| true);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0][column(ColumnId::NAME)], "a");
@@ -202,13 +213,13 @@ fn stored_torrents_follow_saved_size_sort_at_startup() {
         }),
     );
     let runtime = Runtime::new().expect("test runtime");
-    let app = App::start(&paths).expect("start desktop app");
+    let app = App::start(&paths, picks(Vec::new())).expect("start desktop app");
     for (name, length) in [("a", 1), ("b", 2)] {
         add_paused(app.client(), &runtime, &root, name, length);
     }
     app.shutdown();
 
-    let app = App::start(&paths).expect("restart desktop app");
+    let app = App::start(&paths, picks(Vec::new())).expect("restart desktop app");
     let rows = run_until(app, &runtime, SNAPSHOT_DEADLINE, |torrents| {
         torrents.len() == 2
     });
@@ -216,11 +227,79 @@ fn stored_torrents_follow_saved_size_sort_at_startup() {
 }
 
 #[test]
+fn toolbar_adds_the_picked_torrent_files() {
+    init_testing();
+    let (root, paths) = portable_root(free_port(), None);
+    let runtime = Runtime::new().expect("test runtime");
+    let picked = vec![
+        write_torrent(root.path(), "a", 1),
+        write_torrent(root.path(), "b", 2),
+    ];
+    let payload = root.path().join("downloads/a");
+    let app = App::start(&paths, picks(picked)).expect("start desktop app");
+
+    run_scenario(
+        app,
+        &runtime,
+        SNAPSHOT_DEADLINE,
+        |mut snapshots, driver| async move {
+            driver.click("Add…").await.expect("click Add…");
+            snapshots
+                .wait_for(|torrents| {
+                    torrents.len() == 2
+                        && ["a", "b"].iter().all(|&name| {
+                            torrents.iter().any(|torrent| {
+                                torrent.status.name.as_deref() == Some(name)
+                                    && torrent.status.state == TorrentState::Running
+                            })
+                        })
+                })
+                .await
+                .expect("both torrents started");
+            assert!(payload.is_file(), "payload was not created at {payload:?}");
+            let rows = shown_rows(&driver, 2).await;
+            let mut shown = names(&rows);
+            shown.sort_unstable();
+            assert_eq!(shown, ["a", "b"]);
+        },
+    );
+}
+
+#[test]
+fn toolbar_add_skips_unreadable_files() {
+    init_testing();
+    let (root, paths) = portable_root(free_port(), None);
+    let runtime = Runtime::new().expect("test runtime");
+    let picked = vec![
+        root.path().join("missing.torrent"),
+        write_torrent(root.path(), "a", 1),
+    ];
+    let app = App::start(&paths, picks(picked)).expect("start desktop app");
+
+    let rows = run_scenario(
+        app,
+        &runtime,
+        SNAPSHOT_DEADLINE,
+        |mut snapshots, driver| async move {
+            driver.click("Add…").await.expect("click Add…");
+            snapshots
+                .wait_for(|torrents| {
+                    matches!(torrents.as_slice(), [torrent] if torrent.status.name.as_deref() == Some("a"))
+                })
+                .await
+                .expect("valid torrent was added");
+            shown_rows(&driver, 1).await;
+        },
+    );
+    assert_eq!(names(&rows), ["a"]);
+}
+
+#[test]
 fn toolbar_resumes_and_pauses_the_selected_torrent() {
     init_testing();
     let (root, paths) = portable_root(free_port(), None);
     let runtime = Runtime::new().expect("test runtime");
-    let app = App::start(&paths).expect("start desktop app");
+    let app = App::start(&paths, picks(Vec::new())).expect("start desktop app");
     add_paused(app.client(), &runtime, &root, "a", 1);
 
     run_scenario(
@@ -251,7 +330,7 @@ fn row_menu_resumes_and_pauses_the_torrent() {
     init_testing();
     let (root, paths) = portable_root(free_port(), None);
     let runtime = Runtime::new().expect("test runtime");
-    let app = App::start(&paths).expect("start desktop app");
+    let app = App::start(&paths, picks(Vec::new())).expect("start desktop app");
     add_paused(app.client(), &runtime, &root, "a", 1);
 
     run_scenario(
@@ -295,7 +374,7 @@ fn remove_from_toolbar(mode: RemoveMode) {
     init_testing();
     let (root, paths) = portable_root(free_port(), None);
     let runtime = Runtime::new().expect("test runtime");
-    let app = App::start(&paths).expect("start desktop app");
+    let app = App::start(&paths, picks(Vec::new())).expect("start desktop app");
     add_paused(app.client(), &runtime, &root, "a", 1);
     let payload = root.path().join("downloads").join("a");
     let before_removal = payload.clone();
@@ -338,7 +417,7 @@ fn remove_from_toolbar(mode: RemoveMode) {
         "payload after {choice}"
     );
 
-    let app = App::start(&paths).expect("restart desktop app");
+    let app = App::start(&paths, picks(Vec::new())).expect("restart desktop app");
     let rows = run_until(app, &runtime, SNAPSHOT_DEADLINE, |_| true);
     assert!(
         rows.is_empty(),
@@ -351,7 +430,7 @@ fn clicked_sort_is_saved_and_restored_after_restart() {
     init_testing();
     let (root, paths) = portable_root(free_port(), None);
     let runtime = Runtime::new().expect("test runtime");
-    let app = App::start(&paths).expect("start desktop app");
+    let app = App::start(&paths, picks(Vec::new())).expect("start desktop app");
     for (name, length) in [("a", 2), ("b", 1)] {
         add_paused(app.client(), &runtime, &root, name, length);
     }
@@ -372,7 +451,7 @@ fn clicked_sort_is_saved_and_restored_after_restart() {
         },
     );
 
-    let app = App::start(&paths).expect("restart desktop app");
+    let app = App::start(&paths, picks(Vec::new())).expect("restart desktop app");
     let rows = run_until(app, &runtime, SNAPSHOT_DEADLINE, |torrents| {
         torrents.len() == 2
     });
@@ -384,7 +463,7 @@ fn selected_torrent_stays_selected_after_sorting() {
     init_testing();
     let (root, paths) = portable_root(free_port(), None);
     let runtime = Runtime::new().expect("test runtime");
-    let app = App::start(&paths).expect("start desktop app");
+    let app = App::start(&paths, picks(Vec::new())).expect("start desktop app");
     for (name, length) in [("a", 2), ("b", 1)] {
         add_paused(app.client(), &runtime, &root, name, length);
     }
@@ -417,7 +496,7 @@ fn download_from_a_peer_reaches_seeding() {
     let runtime = Runtime::new().expect("seeder runtime");
     let seed_dir = tempfile::tempdir().expect("seeder dir");
     let (content, torrent) = runtime.block_on(payload_torrent(seed_dir.path()));
-    let app = App::start(&paths).expect("start desktop app");
+    let app = App::start(&paths, picks(Vec::new())).expect("start desktop app");
     let id = runtime
         .block_on(app.client().add(
             AddSource::TorrentFile(torrent.as_bytes().expect("torrent serialises").to_vec()),
