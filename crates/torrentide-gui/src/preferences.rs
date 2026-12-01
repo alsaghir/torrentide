@@ -1,8 +1,14 @@
 //! Preferences exchanged with the desktop window and validated at its input boundary.
 
-use std::{num::NonZeroU16, path::PathBuf, pin::Pin};
+use std::{
+    num::{NonZeroU16, NonZeroU32},
+    path::PathBuf,
+    pin::Pin,
+};
 
-use torrentide_core::{BitTorrent, ColorScheme, LogLevel, Settings, WidgetStyle};
+use torrentide_core::{
+    Behaviour, BitTorrent, ColorScheme, LogLevel, Queue, Seeding, Settings, Speed, WidgetStyle,
+};
 
 const SCHEMES: [ColorScheme; 3] = [ColorScheme::System, ColorScheme::Light, ColorScheme::Dark];
 const STYLES: [WidgetStyle; 4] = [
@@ -34,6 +40,18 @@ pub struct Preferences {
     pub style: WidgetStyle,
     /// Diagnostic logging threshold.
     pub log_level: LogLevel,
+    /// Add new torrents without starting them.
+    pub start_paused: bool,
+    /// Map the listen port using `UPnP` at engine startup.
+    pub port_forwarding: bool,
+    /// Transfer rate limits.
+    pub speed: Speed,
+    /// Torrent concurrency limits.
+    pub queue: Queue,
+    /// Goals for completed torrents.
+    pub seeding: Seeding,
+    /// Desktop interaction preferences.
+    pub behaviour: Behaviour,
 }
 
 impl From<&Settings> for Preferences {
@@ -45,10 +63,20 @@ impl From<&Settings> for Preferences {
             color_scheme: settings.appearance.color_scheme,
             style: settings.appearance.style,
             log_level: settings.log.level,
+            start_paused: settings.downloads.start_paused,
+            port_forwarding: settings.connection.port_forwarding,
+            speed: settings.speed.clone(),
+            queue: settings.queue.clone(),
+            seeding: settings.seeding.clone(),
+            behaviour: settings.behaviour.clone(),
         }
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent dialog checkboxes"
+)]
 #[derive(Default)]
 pub(super) struct Draft {
     pub folder: String,
@@ -58,6 +86,22 @@ pub(super) struct Draft {
     pub scheme: i32,
     pub style: i32,
     pub log_level: i32,
+    pub start_paused: bool,
+    pub port_forwarding: bool,
+    pub download_limit: String,
+    pub upload_limit: String,
+    pub queue_enabled: bool,
+    pub max_downloads: String,
+    pub max_seeds: String,
+    pub max_active: String,
+    pub ratio_enabled: bool,
+    pub ratio: String,
+    pub minutes_enabled: bool,
+    pub minutes: String,
+    pub notify_on_finish: bool,
+    pub confirm_remove: bool,
+    pub close_to_tray: bool,
+    pub start_minimized: bool,
 }
 
 #[derive(Default)]
@@ -73,12 +117,33 @@ pub(super) enum InputError {
     Save,
     FolderEncoding,
     Browse,
+    DownloadLimit,
+    UploadLimit,
+    QueueMaximum,
+    Ratio,
+    Minutes,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) enum RemoveConfirmation {
+    #[default]
+    Prompt,
+    KeepFiles,
+}
+
+impl From<&Behaviour> for RemoveConfirmation {
+    fn from(behaviour: &Behaviour) -> Self {
+        if behaviour.confirm_remove {
+            Self::Prompt
+        } else {
+            Self::KeepFiles
+        }
+    }
 }
 
 pub(super) type FolderPicker = dyn Fn() -> Pin<Box<dyn Future<Output = Option<PathBuf>>>>;
 
 pub(super) struct Panel {
-    pub running: Preferences,
     pub current: Box<dyn Fn() -> Preferences>,
     pub save: Box<dyn Fn(Preferences) -> Result<(), String>>,
     pub browse: Box<FolderPicker>,
@@ -94,6 +159,22 @@ impl From<&Preferences> for Draft {
             scheme: scheme_index(preferences.color_scheme),
             style: choice_index(&STYLES, &preferences.style),
             log_level: choice_index(&LEVELS, &preferences.log_level),
+            start_paused: preferences.start_paused,
+            port_forwarding: preferences.port_forwarding,
+            download_limit: optional_text(preferences.speed.download_limit),
+            upload_limit: optional_text(preferences.speed.upload_limit),
+            queue_enabled: preferences.queue.enabled,
+            max_downloads: preferences.queue.max_downloads.to_string(),
+            max_seeds: preferences.queue.max_seeds.to_string(),
+            max_active: preferences.queue.max_active.to_string(),
+            ratio_enabled: preferences.seeding.ratio.is_some(),
+            ratio: optional_text(preferences.seeding.ratio),
+            minutes_enabled: preferences.seeding.minutes.is_some(),
+            minutes: optional_text(preferences.seeding.minutes),
+            notify_on_finish: preferences.behaviour.notify_on_finish,
+            confirm_remove: preferences.behaviour.confirm_remove,
+            close_to_tray: preferences.behaviour.close_to_tray,
+            start_minimized: preferences.behaviour.start_minimized,
         }
     }
 }
@@ -121,10 +202,22 @@ fn choice<T: Copy>(choices: &[T], index: i32) -> T {
         .expect("the combo box index matches a preference choice")
 }
 
-impl TryFrom<Draft> for Preferences {
-    type Error = InputError;
+fn optional_text(value: Option<impl ToString>) -> String {
+    value.map_or_else(String::new, |value| value.to_string())
+}
 
-    fn try_from(draft: Draft) -> Result<Self, Self::Error> {
+fn speed_limit(text: &str, error: InputError) -> Result<Option<NonZeroU32>, InputError> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let limit = text.parse().map_err(|_parse_error| error)?;
+    Ok(NonZeroU32::new(limit))
+}
+
+impl Draft {
+    pub fn validate(self, current_queue: &Queue) -> Result<Preferences, InputError> {
+        let draft = self;
         if draft.folder.trim().is_empty() {
             return Err(InputError::Folder);
         }
@@ -133,7 +226,12 @@ impl TryFrom<Draft> for Preferences {
             .trim()
             .parse()
             .map_err(|_parse_error| InputError::Port)?;
-        Ok(Self {
+        let maximum = |text: &str, current| match text.trim().parse() {
+            Ok(value) => Ok(value),
+            Err(_) if !draft.queue_enabled => Ok(current),
+            Err(_) => Err(InputError::QueueMaximum),
+        };
+        Ok(Preferences {
             folder: PathBuf::from(draft.folder),
             port,
             bittorrent: BitTorrent {
@@ -143,6 +241,46 @@ impl TryFrom<Draft> for Preferences {
             color_scheme: scheme(draft.scheme),
             style: choice(&STYLES, draft.style),
             log_level: choice(&LEVELS, draft.log_level),
+            start_paused: draft.start_paused,
+            port_forwarding: draft.port_forwarding,
+            speed: Speed {
+                download_limit: speed_limit(&draft.download_limit, InputError::DownloadLimit)?,
+                upload_limit: speed_limit(&draft.upload_limit, InputError::UploadLimit)?,
+            },
+            queue: Queue {
+                enabled: draft.queue_enabled,
+                max_downloads: maximum(&draft.max_downloads, current_queue.max_downloads)?,
+                max_seeds: maximum(&draft.max_seeds, current_queue.max_seeds)?,
+                max_active: maximum(&draft.max_active, current_queue.max_active)?,
+            },
+            seeding: Seeding {
+                ratio: draft
+                    .ratio_enabled
+                    .then(|| {
+                        draft
+                            .ratio
+                            .trim()
+                            .parse()
+                            .map_err(|_parse_error| InputError::Ratio)
+                    })
+                    .transpose()?,
+                minutes: draft
+                    .minutes_enabled
+                    .then(|| {
+                        draft
+                            .minutes
+                            .trim()
+                            .parse()
+                            .map_err(|_parse_error| InputError::Minutes)
+                    })
+                    .transpose()?,
+            },
+            behaviour: Behaviour {
+                notify_on_finish: draft.notify_on_finish,
+                confirm_remove: draft.confirm_remove,
+                close_to_tray: draft.close_to_tray,
+                start_minimized: draft.start_minimized,
+            },
         })
     }
 }

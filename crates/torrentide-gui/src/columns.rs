@@ -1,14 +1,18 @@
 //! Column definitions, cell values, and the first-run torrent table layout.
 
-use std::{borrow::Cow, cmp::Ordering, fmt};
+use std::{borrow::Cow, cmp::Ordering, fmt, time::Duration};
 
-use torrentide_core::{SortDirection, Table, TableSort, Torrent, TorrentState, TorrentStatus};
+use torrentide_core::{
+    ShareRatio, SortDirection, Table, TableSort, Torrent, TorrentState, TorrentStatus,
+};
 
 /// A stable key for identifying a column in saved layouts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ColumnId(&'static str);
 
 impl ColumnId {
+    /// The torrent queue position column.
+    pub const QUEUE_POSITION: Self = Self::new("queue_position");
     /// The torrent name column.
     pub const NAME: Self = Self::new("name");
     /// The torrent size column.
@@ -21,6 +25,8 @@ impl ColumnId {
     pub const UPLOAD_RATE: Self = Self::new("upload_rate");
     /// The lifetime upload ratio column.
     pub const RATIO: Self = Self::new("ratio");
+    /// The accumulated seeding time column.
+    pub const SEEDING_TIME: Self = Self::new("seeding_time");
     /// The torrent activity column.
     pub const STATE: Self = Self::new("state");
 
@@ -85,6 +91,8 @@ pub enum Activity {
     Downloading,
     /// Sharing a complete torrent.
     Seeding,
+    /// Started and waiting for a queue slot.
+    Queued,
     /// Stopped by a pause.
     Paused,
     /// Stopped by an error.
@@ -101,6 +109,7 @@ impl Activity {
             Self::Checking => "Checking",
             Self::Downloading => "Downloading",
             Self::Seeding => "Seeding",
+            Self::Queued => "Queued",
             Self::Paused => "Paused",
             Self::Failed => "Failed",
         }
@@ -113,6 +122,7 @@ impl From<&TorrentStatus> for Activity {
             TorrentState::FetchingMetadata => Self::FetchingMetadata,
             TorrentState::Checking => Self::Checking,
             TorrentState::Paused => Self::Paused,
+            TorrentState::Queued => Self::Queued,
             TorrentState::Failed(_) => Self::Failed,
             TorrentState::Running if status.size > 0 && status.done >= status.size => Self::Seeding,
             TorrentState::Running => Self::Downloading,
@@ -125,12 +135,16 @@ impl From<&TorrentStatus> for Activity {
 pub enum CellValue {
     /// Text shown as stored and sorted case-insensitively.
     Text(String),
+    /// A one-based queue position.
+    Position(u64),
     /// A byte count.
     Bytes(u64),
     /// A rate in bytes per second; zero is displayed as blank.
     Rate(u64),
     /// An upload ratio, absent when the size is unknown or zero.
-    Ratio(Option<f64>),
+    Ratio(Option<ShareRatio>),
+    /// Time spent running as a seed.
+    Duration(Duration),
     /// A completed fraction, clamped to 0–1 for display.
     Progress(f64),
     /// The torrent's current activity.
@@ -147,10 +161,12 @@ impl CellValue {
                 .flat_map(char::to_lowercase)
                 .cmp(b.chars().flat_map(char::to_lowercase))
                 .then_with(|| a.cmp(b)),
-            (Self::Bytes(a), Self::Bytes(b)) | (Self::Rate(a), Self::Rate(b)) => a.cmp(b),
-            (Self::Ratio(Some(a)), Self::Ratio(Some(b)))
-            | (Self::Progress(a), Self::Progress(b)) => a.total_cmp(b),
-            (Self::Ratio(a), Self::Ratio(b)) => a.is_some().cmp(&b.is_some()),
+            (Self::Bytes(a), Self::Bytes(b))
+            | (Self::Rate(a), Self::Rate(b))
+            | (Self::Position(a), Self::Position(b)) => a.cmp(b),
+            (Self::Progress(a), Self::Progress(b)) => a.total_cmp(b),
+            (Self::Ratio(a), Self::Ratio(b)) => a.cmp(b),
+            (Self::Duration(a), Self::Duration(b)) => a.cmp(b),
             (Self::State(a), Self::State(b)) => a.cmp(b),
             _ => self.rank().cmp(&other.rank()),
         }
@@ -164,6 +180,8 @@ impl CellValue {
             Self::Ratio(_) => 3,
             Self::Progress(_) => 4,
             Self::State(_) => 5,
+            Self::Position(_) => 6,
+            Self::Duration(_) => 7,
         }
     }
 }
@@ -172,11 +190,13 @@ impl fmt::Display for CellValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Text(text) => f.write_str(text),
+            Self::Position(position) => write!(f, "{position}"),
             Self::Bytes(bytes) => write_bytes(f, *bytes),
             Self::Rate(0) => Ok(()),
             Self::Rate(bytes) => Rate(*bytes).fmt(f),
-            Self::Ratio(Some(ratio)) => write!(f, "{ratio:.2}"),
+            Self::Ratio(Some(ratio)) => write!(f, "{:.2}", ratio.as_f64()),
             Self::Ratio(None) => f.write_str("—"),
+            Self::Duration(elapsed) => write_duration(f, *elapsed),
             Self::Progress(fraction) => {
                 let fraction = fraction.clamp(0.0, 1.0);
                 let mut permille = (fraction * 1000.0).trunc();
@@ -188,6 +208,22 @@ impl fmt::Display for CellValue {
             }
             Self::State(activity) => f.write_str(activity.label()),
         }
+    }
+}
+
+fn write_duration(f: &mut fmt::Formatter<'_>, elapsed: Duration) -> fmt::Result {
+    let seconds = elapsed.as_secs();
+    let (minutes, seconds) = (seconds / 60, seconds % 60);
+    let (hours, minutes) = (minutes / 60, minutes % 60);
+    let (days, hours) = (hours / 24, hours % 24);
+    if days > 0 {
+        write!(f, "{days}d {hours}h")
+    } else if hours > 0 {
+        write!(f, "{hours}h {minutes}m")
+    } else if minutes > 0 {
+        write!(f, "{minutes}m {seconds}s")
+    } else {
+        write!(f, "{seconds}s")
     }
 }
 
@@ -234,6 +270,15 @@ pub(crate) fn torrent_label(torrent: &Torrent) -> Cow<'_, str> {
 #[must_use]
 pub fn builtin() -> Vec<Column> {
     vec![
+        Column {
+            id: ColumnId::QUEUE_POSITION,
+            align: Align::End,
+            kind: CellKind::Text,
+            default_width: 48,
+            min_width: 32,
+            default_visible: true,
+            value: |torrent| CellValue::Position(u64::from(torrent.queue_position) + 1),
+        },
         Column {
             id: ColumnId::NAME,
             align: Align::Start,
@@ -288,11 +333,17 @@ pub fn builtin() -> Vec<Column> {
             kind: CellKind::Text,
             default_width: 70,
             min_width: 40,
-            default_visible: true,
-            value: |torrent| {
-                let size = torrent.status.size;
-                CellValue::Ratio((size != 0).then(|| quotient(torrent.uploaded, size)))
-            },
+            default_visible: false,
+            value: |torrent| CellValue::Ratio(torrent.ratio),
+        },
+        Column {
+            id: ColumnId::SEEDING_TIME,
+            align: Align::End,
+            kind: CellKind::Text,
+            default_width: 105,
+            min_width: 65,
+            default_visible: false,
+            value: |torrent| CellValue::Duration(torrent.seeding_time),
         },
         Column {
             id: ColumnId::STATE,

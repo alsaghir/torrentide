@@ -110,7 +110,7 @@ pub fn prefill_links(text: &str) -> String {
     prefill
 }
 
-fn has_magnet_prefix(text: &str) -> bool {
+pub(crate) fn has_magnet_prefix(text: &str) -> bool {
     text.get(..MAGNET_PREFIX.len())
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(MAGNET_PREFIX))
 }
@@ -213,7 +213,7 @@ fn decode_hash(hash: &str) -> Option<[u8; 20]> {
     }
 }
 
-fn decode_hex(hash: &str) -> Option<[u8; 20]> {
+pub(crate) fn decode_hex(hash: &str) -> Option<[u8; 20]> {
     fn nibble(byte: u8) -> Option<u8> {
         match byte.to_ascii_lowercase() {
             b'0'..=b'9' => Some(byte - b'0'),

@@ -32,8 +32,11 @@ pub enum LoadedSettings {
     Created(Settings),
     /// The file did not hold valid settings; it was moved to `invalid` and the defaults were written.
     Recovered {
+        /// Defaults saved to replace the invalid settings.
         settings: Settings,
+        /// Backup path where the original file was preserved.
         invalid: PathBuf,
+        /// Why the original file could not be decoded as settings.
         reason: SettingsError,
     },
 }
@@ -41,18 +44,25 @@ pub enum LoadedSettings {
 /// The settings file cannot be read or written.
 #[derive(Debug, thiserror::Error)]
 pub enum SettingsFileError {
+    /// An existing settings file could not be read.
     #[error("cannot read {}", .path.display())]
     Read {
+        /// File the client tried to read.
         path: PathBuf,
+        /// Filesystem error from reading the file.
         #[source]
         source: io::Error,
     },
+    /// Saving the settings or moving aside an invalid file failed.
     #[error("cannot write {}", .path.display())]
     Write {
+        /// Intended destination of the save or backup.
         path: PathBuf,
+        /// Filesystem error from the failed save or move.
         #[source]
         source: io::Error,
     },
+    /// The settings could not be represented as TOML for saving.
     #[error("settings cannot be saved")]
     Encode(#[source] SettingsError),
 }
@@ -73,6 +83,7 @@ impl Settings {
 }
 
 impl LoadedSettings {
+    /// Returns the loaded or initialized settings without their recovery metadata.
     #[must_use]
     pub fn into_settings(self) -> Settings {
         match self {
@@ -84,6 +95,7 @@ impl LoadedSettings {
 }
 
 impl SettingsFile {
+    /// Locates `settings.toml` in the config directory without touching the filesystem.
     #[must_use]
     pub fn new(paths: &Paths) -> Self {
         let dir = paths.config_dir().to_owned();
@@ -91,6 +103,7 @@ impl SettingsFile {
         Self { dir, path }
     }
 
+    /// Returns where settings will be read or saved, even if the file does not exist yet.
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path

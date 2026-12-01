@@ -8,14 +8,119 @@ use std::{
 };
 
 use tokio::time::{self, Instant};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
+};
+use torrentide_core::instance::{
+    Acquired, AddItem, Instance, OwnerGuard, Remote, Request, Response,
+};
 use torrentide_core::{
     AddOptions, AddSource, ClientError, ClientHandle, Database, Engine, EngineError, Magnet, Paths,
-    PendingMagnet, RemoveMode, Torrent, TorrentId, TorrentState, TorrentStatus,
+    PendingMagnet, Queue, QueueMove, RemoveMode, Settings, ShareRatio, Speed, StartMode, Torrent,
+    TorrentId, TorrentState, TorrentStatus,
 };
 
 const TICK: Duration = Duration::from_secs(1);
 /// A save path [`SharedEngine`] cannot add to.
 const UNWRITABLE: &str = "unwritable";
+
+async fn instance_client() -> (
+    tempfile::TempDir,
+    Paths,
+    OwnerGuard,
+    Remote,
+    ClientHandle<SharedEngine>,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths::portable(root.path());
+    let Acquired::Owner(owner) = Instance::acquire(&paths).unwrap() else {
+        panic!("new data set already owned");
+    };
+    let Acquired::Running(remote) = Instance::acquire(&paths).unwrap() else {
+        panic!("second acquire did not observe owner");
+    };
+    let handle = ClientHandle::spawn(
+        SharedEngine::new(Vec::new()),
+        Database::open(&paths).unwrap(),
+        TICK,
+        &Settings::first_run(&paths),
+    )
+    .await
+    .unwrap();
+    (root, paths, owner, remote, handle)
+}
+
+#[tokio::test]
+async fn instance_round_trips_all_requests() {
+    let (_root, paths, mut owner, remote, handle) = instance_client().await;
+    owner.serve(handle.client().clone(), || false).unwrap();
+    let mut settings = Settings::first_run(&paths);
+    settings.downloads.start_paused = true;
+    handle.client().apply(settings).await.unwrap();
+    let add = remote
+        .request(Request::Add {
+            torrents: vec![AddItem::File { bytes: vec![7] }],
+            start_mode: None,
+        })
+        .await
+        .unwrap();
+    let Response::Added { ids } = add else {
+        panic!("expected Added, got {add:?}")
+    };
+    assert_eq!(ids, [id(7)]);
+    let result = remote.request(Request::List).await.unwrap();
+    let Response::Torrents(rows) = result else {
+        panic!("expected Torrents, got {result:?}")
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, id(7));
+    assert_eq!(rows[0].state, "paused");
+    assert!(matches!(
+        remote
+            .request(Request::Resume { ids: ids.clone() })
+            .await
+            .unwrap(),
+        Response::Ok
+    ));
+    let result = remote.request(Request::List).await.unwrap();
+    assert!(matches!(result, Response::Torrents(rows) if rows[0].state == "running"));
+    assert!(matches!(
+        remote.request(Request::Pause { ids }).await.unwrap(),
+        Response::Ok
+    ));
+    let result = remote.request(Request::List).await.unwrap();
+    assert!(matches!(result, Response::Torrents(rows) if rows[0].state == "paused"));
+    assert!(matches!(
+        remote.request(Request::Show).await.unwrap(),
+        Response::NoWindow
+    ));
+    owner.stop().await;
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn instance_rejects_wrong_version_without_blocking_other_connections() {
+    let (_root, paths, mut owner, remote, handle) = instance_client().await;
+    owner.serve(handle.client().clone(), || true).unwrap();
+    time::timeout(Duration::from_secs(2), async {
+        let mut stalled = UnixStream::connect(paths.state_dir().join("instance.sock")).await.unwrap();
+        stalled.write_all(b"{\"version\":").await.unwrap();
+        assert!(matches!(remote.request(Request::Show).await.unwrap(), Response::Ok));
+        stalled.write_all(b"999,\"request\":\"Unknown\"}\n").await.unwrap();
+        let mut response = String::new();
+        BufReader::new(stalled).read_line(&mut response).await.unwrap();
+        let result: Response = serde_json::from_str(&response).unwrap();
+        assert!(matches!(result, Response::Error { message } if message.contains("protocol version 999")));
+        assert!(matches!(remote.request(Request::List).await.unwrap(), Response::Torrents(rows) if rows.is_empty()));
+    }).await.expect("independent connections remain responsive");
+    owner.stop().await;
+    let error = UnixStream::connect(paths.state_dir().join("instance.sock"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+    handle.shutdown().await;
+}
 
 type Torrents = Arc<Mutex<Vec<TorrentStatus>>>;
 
@@ -23,14 +128,36 @@ type Torrents = Arc<Mutex<Vec<TorrentStatus>>>;
 ///
 // A torrent file is one byte `b`; its id is `b` repeated. Adding to [`UNWRITABLE`] fails.
 #[derive(Clone)]
-struct SharedEngine(Torrents, Arc<Mutex<Option<PathBuf>>>);
+struct SharedEngine(Torrents, Arc<Mutex<Option<PathBuf>>>, Restart);
+
+#[derive(Clone, Copy)]
+enum Restart {
+    Ready,
+    Rollback,
+    Fail,
+    Stopped,
+}
 
 impl SharedEngine {
     fn new(torrents: Vec<TorrentStatus>) -> Self {
-        Self(Arc::new(Mutex::new(torrents)), Arc::default())
+        Self(
+            Arc::new(Mutex::new(torrents)),
+            Arc::default(),
+            Restart::Ready,
+        )
+    }
+
+    fn running(&self) -> Result<(), EngineError> {
+        if matches!(self.2, Restart::Stopped) {
+            return Err(EngineError::Stopped);
+        }
+        Ok(())
     }
 
     fn set_state(&self, id: TorrentId, state: TorrentState) -> Ready<Result<(), EngineError>> {
+        if let Err(error) = self.running() {
+            return ready(Err(error));
+        }
         let mut torrents = self.0.lock().unwrap();
         ready(match torrents.iter_mut().find(|torrent| torrent.id == id) {
             Some(torrent) => {
@@ -56,7 +183,39 @@ impl SharedEngine {
 }
 
 impl Engine for SharedEngine {
+    fn set_rate_limits(&self, _: &Speed) -> Result<(), EngineError> {
+        self.running()
+    }
+
+    fn needs_restart(&self, _: &Settings) -> bool {
+        true
+    }
+
+    fn reconfigure(&mut self, _: &Settings) -> impl Future<Output = Result<(), EngineError>> {
+        if let Err(error) = self.running() {
+            return ready(Err(error));
+        }
+        let mut torrents = self.0.lock().unwrap();
+        if matches!(self.2, Restart::Fail) {
+            torrents.clear();
+            self.2 = Restart::Stopped;
+            return ready(Err(EngineError::RestartFailed {
+                source: "new session failed".into(),
+                rollback: "old session failed".into(),
+            }));
+        }
+        torrents.retain(|torrent| torrent.id != magnet().id());
+        for torrent in torrents.iter_mut() {
+            torrent.session_uploaded = 0;
+        }
+        if matches!(self.2, Restart::Rollback) {
+            return ready(Err(EngineError::Backend("new session failed".into())));
+        }
+        ready(Ok(()))
+    }
+
     fn torrent_id(&self, source: &AddSource) -> Result<TorrentId, EngineError> {
+        self.running()?;
         Ok(match source {
             AddSource::TorrentFile(bytes) => id(bytes[0]),
             AddSource::Magnet(magnet) => magnet.id(),
@@ -78,7 +237,7 @@ impl Engine for SharedEngine {
         } else if options.save_path == Path::new(UNWRITABLE) {
             Err(EngineError::Backend("the save path is unwritable".into()))
         } else {
-            let state = if options.start_paused {
+            let state = if options.start_mode == StartMode::Paused {
                 TorrentState::Paused
             } else {
                 TorrentState::Running
@@ -102,6 +261,9 @@ impl Engine for SharedEngine {
         id: TorrentId,
         _: RemoveMode,
     ) -> impl Future<Output = Result<(), EngineError>> {
+        if let Err(error) = self.running() {
+            return ready(Err(error));
+        }
         let mut torrents = self.0.lock().unwrap();
         let before = torrents.len();
         torrents.retain(|torrent| torrent.id != id);
@@ -130,11 +292,12 @@ fn status_for(id: TorrentId, state: TorrentState) -> TorrentStatus {
         id,
         state,
         name: None,
-        size: 0,
+        size: 100,
         done: 0,
         download_rate: 0,
         upload_rate: 0,
         session_uploaded: 0,
+        session_downloaded: 0,
     }
 }
 
@@ -142,6 +305,9 @@ fn torrent(byte: u8, state: TorrentState) -> Torrent {
     Torrent {
         status: status(byte, state),
         uploaded: 0,
+        ratio: ShareRatio::new(0, 100),
+        seeding_time: Duration::ZERO,
+        queue_position: u32::from(byte - 1),
     }
 }
 
@@ -158,7 +324,7 @@ fn magnet() -> Magnet {
 fn options(save_path: &str) -> AddOptions {
     AddOptions {
         save_path: PathBuf::from(save_path),
-        start_paused: true,
+        start_mode: StartMode::Paused,
     }
 }
 
@@ -199,10 +365,10 @@ async fn spawn_with_rows(torrents: Vec<TorrentStatus>, rows: &[TorrentId]) -> Fi
     let paths = Paths::portable(root.path());
     let database = Database::open(&paths).unwrap();
     for &row in rows {
-        database.insert_torrent(row, 0).unwrap();
+        database.insert_torrent(row, 0, StartMode::Paused).unwrap();
     }
     let engine = SharedEngine::new(torrents);
-    let handle = ClientHandle::spawn(engine.clone(), database, TICK)
+    let handle = ClientHandle::spawn(engine.clone(), database, TICK, &Settings::first_run(&paths))
         .await
         .unwrap();
     Fixture {
@@ -335,7 +501,7 @@ async fn magnet_add_rejects_non_utf8_paths_before_calling_the_engine() {
             AddSource::Magnet(magnet()),
             AddOptions {
                 save_path: OsString::from_vec(vec![0xff]).into(),
-                start_paused: true,
+                start_mode: StartMode::Paused,
             },
         )
         .await
@@ -389,11 +555,11 @@ async fn spawn_restores_magnets_before_reconcile_can_replace_their_rows() {
     let mut database = Database::open(&paths).unwrap();
     let magnet = magnet();
     database
-        .insert_magnet_torrent(&magnet, 123, "custom/é", true)
+        .insert_magnet_torrent(&magnet, 123, "custom/é", StartMode::Paused)
         .unwrap();
     let engine = SharedEngine::new(Vec::new());
 
-    let handle = ClientHandle::spawn(engine.clone(), database, TICK)
+    let handle = ClientHandle::spawn(engine.clone(), database, TICK, &Settings::first_run(&paths))
         .await
         .unwrap();
 
@@ -417,15 +583,17 @@ async fn spawn_forgets_pending_requests_for_torrents_the_engine_already_has() {
     let mut database = Database::open(&paths).unwrap();
     let magnet = magnet();
     database
-        .insert_magnet_torrent(&magnet, 123, "downloads", true)
+        .insert_magnet_torrent(&magnet, 123, "downloads", StartMode::Paused)
         .unwrap();
     let engine = SharedEngine::new(vec![status(1, TorrentState::Running)]);
 
-    let handle = ClientHandle::spawn(engine, database, TICK).await.unwrap();
+    let handle = ClientHandle::spawn(engine, database, TICK, &Settings::first_run(&paths))
+        .await
+        .unwrap();
 
     assert_eq!(
         *handle.client().snapshot().borrow(),
-        [torrent(1, TorrentState::Running)]
+        [torrent(1, TorrentState::Paused)]
     );
     let database = Database::open(&paths).unwrap();
     assert_eq!(database.torrents().unwrap()[0].added_at, 123);
@@ -621,10 +789,386 @@ async fn lifetime_uploads_survive_shutdown_and_reopening() {
     let engine = fixture.handle.shutdown().await;
     engine.set_session_uploaded(id(1), 0);
     let database = Database::open(&fixture.paths).unwrap();
-    let handle = ClientHandle::spawn(engine, database, TICK).await.unwrap();
+    let handle = ClientHandle::spawn(engine, database, TICK, &Settings::first_run(&fixture.paths))
+        .await
+        .unwrap();
 
     let snapshot = handle.client().snapshot();
     let torrents = snapshot.borrow();
     assert_eq!(torrents[0].status.session_uploaded, 0);
     assert_eq!(torrents[0].uploaded, uploaded);
+}
+
+#[tokio::test]
+async fn reconfigure_restores_pending_magnets() {
+    for restart in [Restart::Ready, Restart::Rollback] {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::portable(root.path());
+        let mut database = Database::open(&paths).unwrap();
+        database
+            .insert_magnet_torrent(&magnet(), 123, "custom", StartMode::Paused)
+            .unwrap();
+        let mut engine = SharedEngine::new(Vec::new());
+        engine.2 = restart;
+        let handle =
+            ClientHandle::spawn(engine.clone(), database, TICK, &Settings::first_run(&paths))
+                .await
+                .unwrap();
+        *engine.1.lock().unwrap() = None;
+        let client = handle.client();
+        let result = client.apply(Settings::first_run(&paths)).await;
+        assert_eq!(result.is_err(), matches!(restart, Restart::Rollback));
+        assert_eq!(
+            *client.snapshot().borrow(),
+            [torrent(1, TorrentState::Paused)]
+        );
+        assert_eq!(
+            engine.1.lock().unwrap().as_deref(),
+            Some(Path::new("custom"))
+        );
+        assert_eq!(
+            Database::open(&paths)
+                .unwrap()
+                .pending_magnets()
+                .unwrap()
+                .len(),
+            1
+        );
+        handle.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconfigure_keeps_lifetime_uploads_including_bytes_since_the_last_poll() {
+    let fixture = spawn(vec![status(2, TorrentState::Running)]).await;
+    let client = fixture.handle.client();
+    fixture.engine.set_session_uploaded(id(2), 100);
+    client
+        .apply(Settings::first_run(&fixture.paths))
+        .await
+        .unwrap();
+    let snapshot = client.snapshot();
+    assert_eq!(snapshot.borrow()[0].status.session_uploaded, 0);
+    assert_eq!(snapshot.borrow()[0].uploaded, 100);
+    fixture.engine.set_session_uploaded(id(2), 25);
+    client.resume(id(2)).await.unwrap();
+    assert_eq!(snapshot.borrow()[0].uploaded, 125);
+}
+
+#[tokio::test]
+async fn reconfigure_failed_rollback_leaves_the_actor_answering_requests() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths::portable(root.path());
+    let database = Database::open(&paths).unwrap();
+    let mut engine = SharedEngine::new(vec![status(2, TorrentState::Running)]);
+    engine.2 = Restart::Fail;
+    let handle = ClientHandle::spawn(engine, database, TICK, &Settings::first_run(&paths))
+        .await
+        .unwrap();
+    let client = handle.client();
+    assert!(matches!(
+        client.apply(Settings::first_run(&paths)).await,
+        Err(ClientError::Engine(EngineError::RestartFailed { .. }))
+    ));
+    assert!(client.snapshot().borrow().is_empty());
+    assert!(matches!(
+        client.pause(id(2)).await,
+        Err(ClientError::Engine(EngineError::Stopped))
+    ));
+    assert!(matches!(
+        client.add(torrent_file(3), options("downloads")).await,
+        Err(ClientError::Engine(EngineError::Stopped))
+    ));
+    handle.shutdown().await;
+}
+
+fn one_download() -> Queue {
+    Queue {
+        max_downloads: std::num::NonZeroU16::MIN,
+        ..Queue::default()
+    }
+}
+
+fn states(handle: &ClientHandle<SharedEngine>) -> Vec<TorrentState> {
+    handle
+        .client()
+        .snapshot()
+        .borrow()
+        .iter()
+        .map(|torrent| torrent.status.state.clone())
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn queue_resume_waits_and_pause_frees_the_slot() {
+    use TorrentState::{Paused, Queued, Running};
+
+    let fixture = spawn(vec![status(2, Running), status(3, Paused)]).await;
+    let client = fixture.handle.client();
+    let mut settings = Settings::first_run(&fixture.paths);
+    settings.queue = one_download();
+    client.apply(settings.clone()).await.unwrap();
+    client.resume(id(3)).await.unwrap();
+    assert_eq!(states(&fixture.handle), [Running, Queued]);
+    settings.queue.enabled = false;
+    client.apply(settings).await.unwrap();
+    assert_eq!(states(&fixture.handle), [Running, Running]);
+    let mut settings = Settings::first_run(&fixture.paths);
+    settings.queue = one_download();
+    client.apply(settings).await.unwrap();
+    assert_eq!(states(&fixture.handle), [Running, Queued]);
+    client.pause(id(2)).await.unwrap();
+    assert_eq!(states(&fixture.handle), [Paused, Running]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn queue_move_switches_running_torrents_and_force_start_bypasses_the_cap() {
+    use TorrentState::{Queued, Running};
+
+    let fixture = spawn(vec![status(2, Running), status(3, Running)]).await;
+    let client = fixture.handle.client();
+    let mut settings = Settings::first_run(&fixture.paths);
+    settings.queue = one_download();
+    client.apply(settings).await.unwrap();
+    client
+        .move_in_queue(&[id(3)], QueueMove::Top)
+        .await
+        .unwrap();
+    assert_eq!(fixture.rows(), [id(3), id(2)]);
+    assert_eq!(states(&fixture.handle), [Running, Queued]);
+    client.force_start(id(2)).await.unwrap();
+    assert_eq!(states(&fixture.handle), [Running, Running]);
+    client.resume(id(2)).await.unwrap();
+    assert_eq!(states(&fixture.handle), [Running, Queued]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn queue_intent_survives_restart_and_upgrade_keeps_legacy_pauses() {
+    use TorrentState::{Paused, Queued, Running};
+
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths::portable(root.path());
+    drop(Database::open(&paths).unwrap());
+    let connection = rusqlite::Connection::open(Database::file_path(&paths)).unwrap();
+    connection
+        .execute(
+            "INSERT INTO torrent (info_hash, queue_position, added_at) VALUES (?1, 0, 0)",
+            [id(1).info_hash()],
+        )
+        .unwrap();
+    drop(connection);
+    let engine = SharedEngine::new(vec![
+        status(1, Paused),
+        status(2, Running),
+        status(3, Running),
+        status(4, Running),
+    ]);
+    let database = Database::open(&paths).unwrap();
+    let mut settings = Settings::first_run(&paths);
+    settings.queue = one_download();
+    let handle = ClientHandle::spawn(engine, database, TICK, &settings)
+        .await
+        .unwrap();
+    assert_eq!(states(&handle), [Paused, Running, Queued, Queued]);
+    handle.client().force_start(id(4)).await.unwrap();
+    let engine = handle.shutdown().await;
+    let database = Database::open(&paths).unwrap();
+    let handle = ClientHandle::spawn(engine, database, TICK, &settings)
+        .await
+        .unwrap();
+    assert_eq!(states(&handle), [Paused, Running, Queued, Running]);
+    handle.client().pause(id(2)).await.unwrap();
+    assert_eq!(states(&handle), [Paused, Paused, Running, Running]);
+}
+
+fn seed_status(byte: u8, state: TorrentState) -> TorrentStatus {
+    let mut status = status(byte, state);
+    status.done = status.size;
+    status
+}
+
+#[tokio::test(start_paused = true)]
+async fn finished_fires_once_for_a_peer_download_not_for_existing_data() {
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    let existing = seed_status(1, TorrentState::Running);
+    let fixture = spawn(vec![
+        existing.clone(),
+        status(2, TorrentState::FetchingMetadata),
+        status(3, TorrentState::Checking),
+    ])
+    .await;
+    let mut finished = fixture.handle.client().finished();
+    assert_eq!(finished.try_recv(), Err(TryRecvError::Empty));
+
+    let mut checking = seed_status(2, TorrentState::Checking);
+    checking.name = Some("payload".into());
+    *fixture.engine.0.lock().unwrap() = vec![
+        existing,
+        checking.clone(),
+        seed_status(3, TorrentState::Running),
+    ];
+    after_tick(&fixture.handle, TICK).await;
+    assert_eq!(finished.try_recv(), Err(TryRecvError::Empty));
+
+    let mut done = checking.clone();
+    done.state = TorrentState::Running;
+    done.session_downloaded = done.size;
+    fixture.engine.0.lock().unwrap()[1] = done.clone();
+    after_tick(&fixture.handle, TICK).await;
+    let event = finished.try_recv().expect("download completed");
+    assert_eq!(event.id, id(2));
+    assert_eq!(event.name, "payload");
+
+    fixture.engine.0.lock().unwrap()[1] = checking;
+    after_tick(&fixture.handle, TICK).await;
+    fixture.engine.0.lock().unwrap()[1] = done;
+    after_tick(&fixture.handle, TICK).await;
+    assert_eq!(finished.try_recv(), Err(TryRecvError::Empty));
+    let rows = Database::open(&fixture.paths).unwrap().torrents().unwrap();
+    assert!(rows.iter().all(|row| row.completed_at.is_some()));
+}
+
+async fn after_tick(handle: &ClientHandle<SharedEngine>, elapsed: Duration) {
+    time::advance(elapsed).await;
+    // A request makes a synchronous refresh observable even if a timer is also ready.
+    handle
+        .client()
+        .move_in_queue(&[], QueueMove::Top)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn seeding_ratio_goal_pauses_and_releases_the_next_queue_slot() {
+    use TorrentState::{Paused, Queued, Running};
+
+    let fixture = spawn(vec![seed_status(2, Running), seed_status(3, Paused)]).await;
+    let mut settings = Settings::first_run(&fixture.paths);
+    settings.queue.max_seeds = std::num::NonZeroU16::MIN;
+    settings.seeding.ratio = Some("0.50".parse().unwrap());
+    let client = fixture.handle.client();
+    client.apply(settings).await.unwrap();
+    client.resume(id(3)).await.unwrap();
+    assert_eq!(states(&fixture.handle), [Running, Queued]);
+    fixture.engine.set_session_uploaded(id(2), 49);
+    after_tick(&fixture.handle, TICK).await;
+    assert_eq!(states(&fixture.handle), [Running, Queued]);
+    fixture.engine.set_session_uploaded(id(2), 50);
+    let mut published = client.snapshot();
+    time::timeout(
+        TICK * 2,
+        published.wait_for(|torrents| torrents[0].status.state == Paused),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(states(&fixture.handle), [Paused, Running]);
+    assert_eq!(fixture.published()[0].ratio, ShareRatio::new(1, 2));
+    let rows = Database::open(&fixture.paths).unwrap().torrents().unwrap();
+    assert!(rows[0].goal_reached);
+    assert_eq!(rows[0].stopped, Some(true));
+    assert_eq!(rows[0].uploaded, 50);
+}
+
+#[tokio::test(start_paused = true)]
+async fn seeding_time_goal_excludes_paused_queued_and_downloading_time() {
+    use TorrentState::{Paused, Queued, Running};
+
+    let fixture = spawn(vec![status(2, Running), seed_status(3, Paused)]).await;
+    let mut settings = Settings::first_run(&fixture.paths);
+    settings.queue.max_active = std::num::NonZeroU16::MIN;
+    settings.seeding.minutes = Some(std::num::NonZeroU32::MIN);
+    let client = fixture.handle.client();
+    client.apply(settings).await.unwrap();
+    after_tick(&fixture.handle, Duration::from_secs(90)).await;
+    assert_eq!(fixture.published()[0].seeding_time, Duration::ZERO);
+    assert_eq!(fixture.published()[1].seeding_time, Duration::ZERO);
+    client.resume(id(3)).await.unwrap();
+    after_tick(&fixture.handle, Duration::from_secs(90)).await;
+    assert_eq!(states(&fixture.handle), [Running, Queued]);
+    assert_eq!(fixture.published()[1].seeding_time, Duration::ZERO);
+    client.pause(id(2)).await.unwrap();
+    after_tick(&fixture.handle, Duration::from_secs(35)).await;
+    client.pause(id(3)).await.unwrap();
+    after_tick(&fixture.handle, Duration::from_secs(90)).await;
+    assert_eq!(fixture.published()[1].seeding_time, Duration::from_secs(35));
+    client.resume(id(3)).await.unwrap();
+    after_tick(&fixture.handle, Duration::from_secs(24)).await;
+    assert_eq!(states(&fixture.handle), [Paused, Running]);
+    after_tick(&fixture.handle, TICK).await;
+    assert_eq!(states(&fixture.handle), [Paused, Paused]);
+    assert_eq!(fixture.published()[1].seeding_time, Duration::from_secs(60));
+}
+
+#[tokio::test(start_paused = true)]
+async fn seeding_progress_and_goal_exemption_survive_restarts_and_limit_changes() {
+    let fixture = spawn(vec![seed_status(2, TorrentState::Running)]).await;
+    let mut settings = Settings::first_run(&fixture.paths);
+    settings.seeding.minutes = Some(std::num::NonZeroU32::MIN);
+    after_tick(&fixture.handle, Duration::from_secs(25)).await;
+    fixture
+        .handle
+        .client()
+        .apply(settings.clone())
+        .await
+        .unwrap();
+    assert_eq!(fixture.published()[0].seeding_time, Duration::from_secs(25));
+    let engine = fixture.handle.shutdown().await;
+    let db = Database::open(&fixture.paths).unwrap();
+    assert_eq!(
+        db.torrents().unwrap()[0].seeding_time,
+        Duration::from_secs(25)
+    );
+    time::advance(Duration::from_secs(90)).await;
+    let handle = ClientHandle::spawn(engine, db, TICK, &settings)
+        .await
+        .unwrap();
+    after_tick(&handle, Duration::from_secs(35)).await;
+    assert_eq!(states(&handle), [TorrentState::Paused]);
+    let engine = handle.shutdown().await;
+    let db = Database::open(&fixture.paths).unwrap();
+    assert!(db.torrents().unwrap()[0].goal_reached);
+    let handle = ClientHandle::spawn(engine, db, TICK, &settings)
+        .await
+        .unwrap();
+    handle.client().resume(id(2)).await.unwrap();
+    settings.seeding.ratio = Some("0.01".parse().unwrap());
+    handle.client().apply(settings).await.unwrap();
+    after_tick(&handle, Duration::from_secs(120)).await;
+    assert_eq!(states(&handle), [TorrentState::Running]);
+    assert_eq!(
+        handle.client().snapshot().borrow()[0].seeding_time,
+        Duration::from_secs(180)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn seeding_goals_do_not_pause_forced_seeds_or_unlimited_seeds() {
+    let fixture = spawn(vec![seed_status(2, TorrentState::Running)]).await;
+    let client = fixture.handle.client();
+    fixture.engine.set_session_uploaded(id(2), 500);
+    let db = Database::open(&fixture.paths).unwrap();
+    time::timeout(Duration::from_secs(62), async {
+        let mut checks = time::interval(TICK);
+        loop {
+            checks.tick().await;
+            let rows = db.torrents().unwrap();
+            if rows[0].uploaded == 500 && rows[0].seeding_time >= Duration::from_secs(60) {
+                assert!(!rows[0].goal_reached);
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(states(&fixture.handle), [TorrentState::Running]);
+    client.force_start(id(2)).await.unwrap();
+    let mut settings = Settings::first_run(&fixture.paths);
+    settings.seeding.minutes = Some(std::num::NonZeroU32::MIN);
+    settings.seeding.ratio = Some("1.00".parse().unwrap());
+    client.apply(settings).await.unwrap();
+    after_tick(&fixture.handle, TICK).await;
+    assert_eq!(states(&fixture.handle), [TorrentState::Running]);
+    assert!(!db.torrents().unwrap()[0].goal_reached);
 }

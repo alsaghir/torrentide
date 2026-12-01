@@ -1,11 +1,17 @@
 //! `RqbitEngine` against isolated sessions, with peer connections limited to loopback.
 
-use std::{fs, net::TcpListener, path::Path, time::Duration};
+use std::{
+    fs,
+    net::{Ipv6Addr, TcpListener},
+    num::{NonZeroU16, NonZeroU32},
+    path::Path,
+    time::Duration,
+};
 
 use librqbit::{Session, SessionOptions, SessionPersistenceConfig};
 use torrentide_core::{
     AddOptions, AddSource, ClientHandle, Database, Engine, EngineError, Magnet, Paths, RemoveMode,
-    Settings, TorrentId, TorrentState, TorrentStatus,
+    Settings, Speed, StartMode, TorrentId, TorrentState, TorrentStatus,
 };
 use torrentide_engine_rqbit::RqbitEngine;
 use torrentide_testkit::{PAYLOAD_NAME, isolated_session, listening_seed, payload_torrent};
@@ -35,7 +41,7 @@ fn add_paused(fixture: &Fixture) -> impl Future<Output = Result<TorrentId, Engin
         AddSource::TorrentFile(fixture.torrent_file.clone()),
         AddOptions {
             save_path: fixture.dir.path().to_owned(),
-            start_paused: true,
+            start_mode: StartMode::Paused,
         },
     )
 }
@@ -129,7 +135,7 @@ async fn adds_magnet_before_fetching_metadata_from_peer() {
     let magnet_id = magnet.id();
     let source = AddSource::Magnet(magnet);
     assert_eq!(engine.torrent_id(&source).unwrap(), magnet_id);
-    let added = add_magnet(&engine, leech_dir.path(), source, false)
+    let added = add_magnet(&engine, leech_dir.path(), source, StartMode::Running)
         .await
         .unwrap();
 
@@ -160,7 +166,7 @@ async fn add_magnet(
     engine: &RqbitEngine,
     path: &Path,
     source: AddSource,
-    start_paused: bool,
+    start_mode: StartMode,
 ) -> Result<TorrentId, EngineError> {
     tokio::time::timeout(
         Duration::from_secs(5),
@@ -168,7 +174,7 @@ async fn add_magnet(
             source,
             AddOptions {
                 save_path: path.to_owned(),
-                start_paused,
+                start_mode,
             },
         ),
     )
@@ -184,9 +190,14 @@ async fn magnet_without_peer_source_fails() {
     let magnet = format!("magnet:?xt=urn:btih:{id}&dn=Pending")
         .parse()
         .unwrap();
-    let added = add_magnet(&engine, dir.path(), AddSource::Magnet(magnet), false)
-        .await
-        .unwrap();
+    let added = add_magnet(
+        &engine,
+        dir.path(),
+        AddSource::Magnet(magnet),
+        StartMode::Running,
+    )
+    .await
+    .unwrap();
 
     assert_eq!(added, id);
     let failed = wait_for_status(&engine, id, Duration::from_secs(10), |s| {
@@ -209,9 +220,14 @@ async fn magnet_added_paused_waits_for_resume() {
     let engine = RqbitEngine::new(isolated_session(dir.path(), None).await);
 
     assert_eq!(
-        add_magnet(&engine, dir.path(), AddSource::Magnet(magnet), true)
-            .await
-            .unwrap(),
+        add_magnet(
+            &engine,
+            dir.path(),
+            AddSource::Magnet(magnet),
+            StartMode::Paused
+        )
+        .await
+        .unwrap(),
         id
     );
     let paused = status(&engine, id).unwrap();
@@ -239,9 +255,14 @@ async fn pending_magnet_can_be_paused_and_removed() {
     let (_listener, magnet) = unresponsive_peer();
     let dir = tempfile::tempdir().unwrap();
     let engine = RqbitEngine::new(isolated_session(dir.path(), None).await);
-    let id = add_magnet(&engine, dir.path(), AddSource::Magnet(magnet), false)
-        .await
-        .unwrap();
+    let id = add_magnet(
+        &engine,
+        dir.path(),
+        AddSource::Magnet(magnet),
+        StartMode::Running,
+    )
+    .await
+    .unwrap();
 
     assert_eq!(state(&engine, id), Some(TorrentState::FetchingMetadata));
     engine.pause(id).await.unwrap();
@@ -265,12 +286,12 @@ async fn adding_a_pending_magnet_twice_is_rejected() {
         &engine,
         dir.path(),
         AddSource::Magnet(magnet.clone()),
-        false,
+        StartMode::Running,
     )
     .await
     .unwrap();
     assert!(matches!(
-        add_magnet(&engine, dir.path(), AddSource::Magnet(magnet), false).await,
+        add_magnet(&engine, dir.path(), AddSource::Magnet(magnet), StartMode::Running).await,
         Err(EngineError::AlreadyAdded(duplicate)) if duplicate == id
     ));
     engine.stop().await;
@@ -410,8 +431,107 @@ fn test_setup() -> (tempfile::TempDir, Paths, Settings) {
     settings.downloads.dir = paths.data_dir().join("downloads");
     settings.bittorrent.dht = false;
     settings.bittorrent.lsd = false;
+    settings.connection.port_forwarding = false;
     fs::create_dir_all(&settings.downloads.dir).expect("downloads dir created");
     (root, paths, settings)
+}
+
+fn reserved_port() -> (TcpListener, NonZeroU16) {
+    let listener = TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0)).unwrap();
+    let port = NonZeroU16::new(listener.local_addr().unwrap().port()).unwrap();
+    (listener, port)
+}
+
+async fn add_seed(engine: &RqbitEngine, settings: &Settings) -> TorrentId {
+    let (_, torrent) = payload_torrent(&settings.downloads.dir).await;
+    let id = engine
+        .add(
+            AddSource::TorrentFile(torrent.as_bytes().unwrap().to_vec()),
+            AddOptions {
+                save_path: settings.downloads.dir.clone(),
+                start_mode: StartMode::Paused,
+            },
+        )
+        .await
+        .unwrap();
+    wait_for_state(engine, id, TorrentState::Paused).await;
+    id
+}
+
+#[tokio::test]
+async fn reconfigure_restores_torrents_and_releases_each_previous_port() {
+    let (_root, paths, mut settings) = test_setup();
+    settings.connection.listen_port = reserved_port().1;
+    let mut engine = RqbitEngine::start(&paths, &settings).await.unwrap();
+    let id = add_seed(&engine, &settings).await;
+    let mut released = Vec::new();
+    for mode in [
+        TorrentState::Paused,
+        TorrentState::Running,
+        TorrentState::Paused,
+    ] {
+        match mode {
+            TorrentState::Paused => engine.pause(id).await.unwrap(),
+            TorrentState::Running => engine.resume(id).await.unwrap(),
+            _ => unreachable!("only persisted start modes are tested"),
+        }
+        let previous = settings.connection.listen_port;
+        settings.connection.listen_port = reserved_port().1;
+        engine.reconfigure(&settings).await.unwrap();
+        released.push(
+            TcpListener::bind((Ipv6Addr::UNSPECIFIED, previous.get()))
+                .expect("old listen port released"),
+        );
+        wait_for_state(&engine, id, mode).await;
+        assert_eq!(engine.snapshot().len(), 1);
+    }
+    engine.stop().await;
+    TcpListener::bind((Ipv6Addr::UNSPECIFIED, settings.connection.listen_port.get()))
+        .expect("last listen port released");
+}
+
+#[tokio::test]
+async fn reconfigure_to_an_occupied_port_restores_the_previous_session() {
+    let (_root, paths, mut settings) = test_setup();
+    let original = reserved_port().1;
+    settings.connection.listen_port = original;
+    let mut engine = RqbitEngine::start(&paths, &settings).await.unwrap();
+    let id = add_seed(&engine, &settings).await;
+    let (_occupied, port) = reserved_port();
+    settings.connection.listen_port = port;
+
+    let error = engine.reconfigure(&settings).await.unwrap_err();
+
+    assert!(matches!(error, EngineError::Backend(_)));
+    assert_eq!(
+        TcpListener::bind((Ipv6Addr::UNSPECIFIED, original.get()))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::AddrInUse
+    );
+    wait_for_state(&engine, id, TorrentState::Paused).await;
+    engine.resume(id).await.unwrap();
+    wait_for_state(&engine, id, TorrentState::Running).await;
+    engine.pause(id).await.unwrap();
+    wait_for_state(&engine, id, TorrentState::Paused).await;
+    engine.stop().await;
+}
+
+#[tokio::test]
+async fn reconfigure_accepts_live_rate_limits() {
+    let (_root, paths, mut settings) = test_setup();
+    settings.connection.listen_port = reserved_port().1;
+    let mut engine = RqbitEngine::start(&paths, &settings).await.unwrap();
+    let limits = Speed {
+        download_limit: NonZeroU32::new(700),
+        upload_limit: NonZeroU32::new(300),
+    };
+    engine.set_rate_limits(&limits).unwrap();
+    settings.connection.listen_port = reserved_port().1;
+    engine.reconfigure(&settings).await.unwrap();
+    // The engine's unit test checks the actual values using librqbit's getters.
+    engine.set_rate_limits(&Speed::default()).unwrap();
+    engine.stop().await;
 }
 
 #[tokio::test]
@@ -430,7 +550,7 @@ async fn restart_restores_the_torrents() {
             AddSource::TorrentFile(torrent_file),
             AddOptions {
                 save_path: settings.downloads.dir.clone(),
-                start_paused: true,
+                start_mode: StartMode::Paused,
             },
         )
         .await
@@ -480,7 +600,7 @@ async fn restart_restores_a_paused_pending_magnet() {
 
     let engine = start_engine().await;
     let database = Database::open(&paths).expect("database opens");
-    let handle = ClientHandle::spawn(engine, database, tick)
+    let handle = ClientHandle::spawn(engine, database, tick, &settings)
         .await
         .expect("client starts");
     handle
@@ -489,7 +609,7 @@ async fn restart_restores_a_paused_pending_magnet() {
             AddSource::Magnet(magnet),
             AddOptions {
                 save_path: settings.downloads.dir.clone(),
-                start_paused: true,
+                start_mode: StartMode::Paused,
             },
         )
         .await
@@ -503,7 +623,7 @@ async fn restart_restores_a_paused_pending_magnet() {
         "the engine did not save the pending magnet"
     );
     let database = Database::open(&paths).expect("database reopens");
-    let handle = ClientHandle::spawn(engine, database, tick)
+    let handle = ClientHandle::spawn(engine, database, tick, &settings)
         .await
         .expect("client restarts");
 
@@ -531,7 +651,7 @@ async fn removed_torrent_stays_removed_after_restart() {
             AddSource::TorrentFile(torrent_file),
             AddOptions {
                 save_path: settings.downloads.dir.clone(),
-                start_paused: true,
+                start_mode: StartMode::Paused,
             },
         )
         .await

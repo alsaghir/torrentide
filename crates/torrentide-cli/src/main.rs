@@ -1,8 +1,7 @@
 //! Headless front end: the same core as the GUI, driven from a terminal or a script.
 
-use std::borrow::Cow;
 use std::env;
-use std::fs;
+use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
@@ -11,11 +10,13 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use tokio::sync::watch;
+use torrentide_core::instance::{
+    Acquired, Argument, Instance, InstanceError, OwnerGuard, Remote, Request, Response, Row,
+};
 use torrentide_core::logging::{self, LogError, LogGuard};
 use torrentide_core::{
-    AddOptions, AddSource, ClientError, ClientHandle, Database, DatabaseError, EngineError,
-    HomeNotFound, Paths, Settings, SettingsFile, SettingsFileError, Torrent, TorrentState,
-    error_chain,
+    ClientError, ClientHandle, Database, DatabaseError, EngineError, HomeNotFound, Paths, Settings,
+    SettingsFile, SettingsFileError, StartMode, Torrent, TorrentId, error_chain,
 };
 use torrentide_engine_rqbit::RqbitEngine;
 
@@ -34,15 +35,26 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Lists the torrents in queue order: position, info hash and added time (Unix seconds),
-    /// tab-separated.
+    /// Lists torrents in queue order, tab-separated. Live: position, info hash, state, progress
+    /// (percent or blank), name. Offline: position, info hash, added time (Unix seconds).
     List,
-    /// Adds a `.torrent` file and prints its info hash; it starts with the next `run`.
+    /// Adds torrent files or magnet links and prints their info hashes.
     Add {
-        file: PathBuf,
-        /// Keep the torrent paused until resumed.
+        #[arg(required = true, value_name = "FILE-OR-MAGNET")]
+        torrents: Vec<OsString>,
+        /// Keep the torrents paused until resumed.
         #[arg(long)]
         paused: bool,
+    },
+    /// Pauses torrents by info hash in the running instance.
+    Pause {
+        #[arg(required = true, value_name = "ID")]
+        ids: Vec<TorrentId>,
+    },
+    /// Resumes torrents by info hash in the running instance.
+    Resume {
+        #[arg(required = true, value_name = "ID")]
+        ids: Vec<TorrentId>,
     },
     /// Runs the client in the foreground until interrupted or terminated, printing every torrent
     /// (info hash and state, tab-separated) whenever one changes; an empty line ends each list.
@@ -63,12 +75,12 @@ enum CliError {
     Engine(#[from] EngineError),
     #[error(transparent)]
     Client(#[from] ClientError),
-    #[error("cannot read {}", .path.display())]
-    ReadTorrent {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
+    #[error(transparent)]
+    Instance(#[from] InstanceError),
+    #[error("Torrentide is already running")]
+    AlreadyRunning,
+    #[error("needs a running Torrentide (start the app or `torrentide-cli run`)")]
+    NeedsRunning,
     #[error("cannot write output")]
     Output(#[source] io::Error),
     #[error("cannot install signal handlers")]
@@ -78,14 +90,14 @@ enum CliError {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    let (paths, log) = match startup(cli.portable.as_deref()) {
+    let (paths, instance, log) = match startup(cli.portable.as_deref()) {
         Ok(started) => started,
         Err(error) => {
             eprintln!("torrentide-cli: {}", error_chain(&error));
             return ExitCode::FAILURE;
         }
     };
-    match run(&paths, cli.command, &log).await {
+    match run(&paths, cli.command, instance, &log).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!("{}", error_chain(&error));
@@ -94,22 +106,98 @@ async fn main() -> ExitCode {
     }
 }
 
-fn startup(portable: Option<&Path>) -> Result<(Paths, LogGuard), CliError> {
+fn startup(portable: Option<&Path>) -> Result<(Paths, Acquired, LogGuard), CliError> {
     let paths = portable.map_or_else(Paths::standard, |root| Ok(Paths::portable(root)))?;
+    let instance = Instance::acquire(&paths)?;
     let log = logging::init(&paths, env::var("RUST_LOG").ok().as_deref())?;
-    Ok((paths, log))
+    Ok((paths, instance, log))
 }
 
-async fn run(paths: &Paths, command: Command, log: &LogGuard) -> Result<(), CliError> {
+async fn run(
+    paths: &Paths,
+    command: Command,
+    instance: Acquired,
+    log: &LogGuard,
+) -> Result<(), CliError> {
+    let owner = match instance {
+        Acquired::Owner(owner) => owner,
+        Acquired::Running(remote) => return remote_command(&remote, command).await,
+    };
+    match command {
+        Command::List => list(paths),
+        Command::Pause { .. } | Command::Resume { .. } => Err(CliError::NeedsRunning),
+        Command::Add { torrents, paused } => {
+            let settings = load_settings(paths, log)?;
+            let result = add(paths, &settings, torrents, paused).await;
+            drop(owner);
+            result
+        }
+        Command::Run => run_client(paths, &load_settings(paths, log)?, owner).await,
+    }
+}
+
+fn load_settings(paths: &Paths, log: &LogGuard) -> Result<Settings, CliError> {
     let settings = SettingsFile::load_logged(paths)?;
     if let Err(error) = log.filter().set_level(settings.log.level) {
         tracing::warn!(%error, "could not update the log filter");
     }
-    match command {
-        Command::List => list(paths),
-        Command::Add { file, paused } => add(paths, settings, file, paused).await,
-        Command::Run => run_client(paths, &settings).await,
+    Ok(settings)
+}
+
+async fn remote_command(remote: &Remote, command: Command) -> Result<(), CliError> {
+    let request = match command {
+        Command::Run => return Err(CliError::AlreadyRunning),
+        Command::List => Request::List,
+        Command::Add { torrents, paused } => {
+            let torrents = torrents
+                .into_iter()
+                .map(|arg| Argument::from(arg).into_item())
+                .collect::<Result<_, _>>()?;
+            Request::Add {
+                torrents,
+                start_mode: paused.then_some(StartMode::Paused),
+            }
+        }
+        Command::Pause { ids } => Request::Pause { ids },
+        Command::Resume { ids } => Request::Resume { ids },
+    };
+    match remote.request(request).await? {
+        Response::Ok => Ok(()),
+        Response::Added { ids } => print_ids(&ids),
+        Response::Torrents(rows) => list_live(&rows).map_err(CliError::Output),
+        _ => Err(InstanceError::Unexpected.into()),
     }
+}
+
+fn print_ids(ids: &[TorrentId]) -> Result<(), CliError> {
+    let mut out = io::stdout().lock();
+    for id in ids {
+        writeln!(out, "{id}").map_err(CliError::Output)?;
+    }
+    Ok(())
+}
+
+fn list_live(rows: &[Row]) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    for row in rows {
+        let progress = row
+            .progress
+            .map_or_else(String::new, |p| format!("{:.1}%", 100.0 * p));
+        writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}",
+            row.queue_position,
+            row.id,
+            one_line(&row.state),
+            progress,
+            one_line(row.name.as_deref().unwrap_or_default()),
+        )?;
+    }
+    Ok(())
+}
+
+fn one_line(value: &str) -> String {
+    value.replace(['\t', '\r', '\n'], " ")
 }
 
 fn list(paths: &Paths) -> Result<(), CliError> {
@@ -129,25 +217,28 @@ fn list(paths: &Paths) -> Result<(), CliError> {
 
 async fn add(
     paths: &Paths,
-    settings: Settings,
-    file: PathBuf,
+    settings: &Settings,
+    torrents: Vec<OsString>,
     paused: bool,
 ) -> Result<(), CliError> {
-    let torrent = fs::read(&file).map_err(|source| CliError::ReadTorrent { path: file, source })?;
-    let handle = client(paths, &settings).await?;
-    let added = handle
-        .client()
-        .add(
-            AddSource::TorrentFile(torrent),
-            AddOptions {
-                save_path: settings.downloads.dir,
-                start_paused: paused,
-            },
-        )
-        .await;
+    let sources = torrents
+        .into_iter()
+        .map(|arg| Argument::from(arg).into_item()?.into_source())
+        .collect::<Result<Vec<_>, _>>()?;
+    let handle = client(paths, settings).await?;
+    let result = async {
+        for source in sources {
+            let id = handle
+                .client()
+                .add_default(source, paused.then_some(StartMode::Paused))
+                .await?;
+            print_ids(&[id])?;
+        }
+        Ok(())
+    }
+    .await;
     handle.shutdown().await.stop().await;
-    println!("{}", added?);
-    Ok(())
+    result
 }
 
 /// Starts the client with the configured listening and discovery options.
@@ -155,16 +246,26 @@ async fn client(paths: &Paths, settings: &Settings) -> Result<ClientHandle<Rqbit
     // Before the engine: opening fails without side effects.
     let database = Database::open(paths)?;
     let engine = RqbitEngine::start(paths, settings).await?;
-    Ok(ClientHandle::spawn(engine, database, TICK).await?)
+    Ok(ClientHandle::spawn(engine, database, TICK, settings).await?)
 }
 
-async fn run_client(paths: &Paths, settings: &Settings) -> Result<(), CliError> {
+async fn run_client(
+    paths: &Paths,
+    settings: &Settings,
+    mut owner: OwnerGuard,
+) -> Result<(), CliError> {
     // Installed before anything is printed, so a signal sent after the first output is caught.
     let stop = shutdown_signal().map_err(CliError::Signal)?;
     let handle = client(paths, settings).await?;
-    let printed = print_changes(handle.client().snapshot(), stop).await;
+    let printed = match owner.serve(handle.client().clone(), || false) {
+        Ok(()) => print_changes(handle.client().snapshot(), stop)
+            .await
+            .map_err(CliError::Output),
+        Err(error) => Err(error.into()),
+    };
+    owner.stop().await;
     handle.shutdown().await.stop().await;
-    printed.map_err(CliError::Output)
+    printed
 }
 
 /// Prints the snapshot, then again on every change, until `stop` resolves or the client ends.
@@ -193,19 +294,9 @@ fn print_torrents(torrents: &[Torrent]) -> io::Result<()> {
     let mut out = io::stdout().lock();
     for torrent in torrents {
         let status = &torrent.status;
-        writeln!(out, "{}\t{}", status.id, state(&status.state))?;
+        writeln!(out, "{}\t{}", status.id, status.state.label())?;
     }
     writeln!(out)
-}
-
-fn state(state: &TorrentState) -> Cow<'_, str> {
-    match state {
-        TorrentState::FetchingMetadata => "fetching metadata".into(),
-        TorrentState::Checking => "checking".into(),
-        TorrentState::Paused => "paused".into(),
-        TorrentState::Running => "running".into(),
-        TorrentState::Failed(reason) => format!("failed: {reason}").into(),
-    }
 }
 
 /// Resolves on the first SIGINT, SIGTERM or SIGHUP (terminal closed).

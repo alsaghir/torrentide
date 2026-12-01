@@ -18,14 +18,14 @@ use slint::{EventLoopError, Model, PlatformError, VecModel};
 use tokio::sync::oneshot;
 use tokio::sync::watch;
 use torrentide_core::{
-    self, ColorScheme, ColumnLayout, Magnet, SortDirection, Table, TableSort, Torrent, TorrentId,
-    WidgetStyle,
+    self, Behaviour, ColorScheme, ColumnLayout, Magnet, SortDirection, Table, TableSort, Torrent,
+    TorrentId, WidgetStyle, WindowGeometry,
 };
 
-use crate::columns::{self, CellValue, Column, ColumnId, Rate, Sort, TableLayout};
-use crate::preferences::{Dialog, Draft, InputError, Panel};
+use crate::columns::{self, Activity, CellValue, Column, ColumnId, Rate, Sort, TableLayout};
+use crate::preferences::{Dialog, Draft, InputError, Panel, RemoveConfirmation};
 use crate::selection::{ClickMode, Navigation, Selection};
-use crate::ui::{self, Cell, ColumnChoice, ColumnSpec, Row, Ui};
+use crate::ui::{self, Cell, ColumnChoice, ColumnSpec, Row, TrayAction, TrayUi, Ui};
 use crate::{Action, Preferences};
 
 #[derive(Clone, Copy)]
@@ -67,7 +67,7 @@ pub enum RunError {
 #[error("cannot reach the window's event loop")]
 pub struct CloseError(#[from] EventLoopError);
 
-/// A handle that can request the window to close from any thread.
+/// A handle that can request an orderly quit from any thread.
 #[derive(Clone)]
 pub struct Closer(Target);
 
@@ -78,16 +78,13 @@ impl fmt::Debug for Closer {
 }
 
 impl Closer {
-    /// Requests that the window close, doing nothing if it has been dropped.
+    /// Requests a quit even in tray mode, doing nothing if the window was dropped.
     ///
     /// # Errors
     ///
     /// Returns [`CloseError`] if the event loop cannot accept the request.
     pub fn close(&self) -> Result<(), CloseError> {
-        self.0.queue(|window| {
-            // Slint releases the window's keepalive even on a hide error, and run retries the hide.
-            let _ = window.ui().hide();
-        })?;
+        self.0.queue(Window::quit)?;
         Ok(())
     }
 }
@@ -103,8 +100,14 @@ pub enum Failure {
     Pause,
     /// Resuming a torrent failed.
     Resume,
+    /// Force starting a torrent failed.
+    ForceStart,
+    /// Moving a selection in the queue failed.
+    QueueMove,
     /// Removing a torrent failed.
     Remove,
+    /// Applying saved settings to the running engine failed.
+    EngineSettings,
 }
 
 /// A handle that can report an action failure from any thread.
@@ -135,6 +138,7 @@ impl Notifier {
 #[cfg(any(test, feature = "testing"))]
 pub fn init_testing() {
     i_slint_backend_testing::init_integration_test_with_system_time();
+    ui::HEADLESS.set(true);
 }
 
 /// A request to drive the test window failed.
@@ -169,6 +173,86 @@ impl fmt::Debug for Driver {
 
 #[cfg(any(test, feature = "testing"))]
 impl Driver {
+    /// Reports whether the main window is shown.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DriveError`] if the UI cannot answer.
+    pub async fn window_visible(&self) -> Result<bool, DriveError> {
+        self.on_ui(|ui| ui.is_visible()).await
+    }
+
+    /// Reports whether the tray icon is enabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DriveError`] if the UI cannot answer.
+    pub async fn tray_visible(&self) -> Result<bool, DriveError> {
+        self.on_window(|window| {
+            window
+                .tray
+                .borrow()
+                .as_ref()
+                .is_some_and(|tray| tray.is_visible())
+        })
+        .await
+    }
+
+    /// Sends the same close request as the window manager.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DriveError`] if the request cannot be delivered.
+    pub async fn request_close(&self) -> Result<(), DriveError> {
+        self.on_ui(|ui| ui.request_close()).await
+    }
+
+    /// Activates the tray icon, if installed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DriveError`] if the UI cannot answer.
+    pub async fn toggle_from_tray(&self) -> Result<(), DriveError> {
+        self.dispatch_tray(TrayAction::Toggle).await
+    }
+
+    /// Activates the tray's Quit entry, if installed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DriveError`] if the UI cannot answer.
+    pub async fn quit_from_tray(&self) -> Result<(), DriveError> {
+        self.dispatch_tray(TrayAction::Quit).await
+    }
+
+    async fn dispatch_tray(&self, action: TrayAction) -> Result<(), DriveError> {
+        self.on_window(move |window| {
+            if let Some(tray) = window.tray.borrow().as_ref() {
+                tray.dispatch(action);
+            }
+        })
+        .await
+    }
+
+    /// Reads the active window geometry through the UI.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DriveError::Unavailable`] if the window or its event loop is gone.
+    pub async fn geometry(&self) -> Result<WindowGeometry, DriveError> {
+        self.on_ui(|ui| ui.geometry()).await
+    }
+
+    /// Changes the window geometry without closing the window.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DriveError::Unavailable`] if the window or its event loop is gone.
+    pub async fn set_geometry(&self, geometry: WindowGeometry) -> Result<(), DriveError> {
+        self.on_window(move |window| window.restore_geometry(&geometry))
+            .await
+    }
+
     /// Clicks the button labelled `label`.
     ///
     /// # Errors
@@ -183,8 +267,7 @@ impl Driver {
     ///
     /// # Errors
     ///
-    /// Returns [`DriveError::NotFound`] if no editor matches or [`DriveError::Unavailable`]
-    /// if the window or its event loop is gone.
+    /// Returns [`DriveError`] if the editor cannot be edited.
     pub async fn set_text(&self, label: &str, text: &str) -> Result<(), DriveError> {
         let label = label.to_owned();
         let text = text.to_owned();
@@ -192,6 +275,9 @@ impl Driver {
             let Some(editor) = find_labelled(component, AccessibleRole::TextInput, &label) else {
                 return Err(DriveError::NotFound(label));
             };
+            if editor.accessible_enabled() == Some(false) {
+                return Err(DriveError::Disabled(label));
+            }
             editor.set_accessible_value(slint::SharedString::from(text));
             Ok(())
         })
@@ -214,6 +300,24 @@ impl Driver {
     /// Returns [`DriveError::Unavailable`] if the window or its event loop is gone.
     pub async fn combo_value(&self, label: &str) -> Result<Option<String>, DriveError> {
         self.value(AccessibleRole::Combobox, label).await
+    }
+
+    /// Selects the tab with the given accessible label.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DriveError`] if the tab cannot be activated.
+    pub async fn select_tab(&self, label: &str) -> Result<(), DriveError> {
+        self.activate(AccessibleRole::Tab, label).await
+    }
+
+    /// Toggles the checkbox with the given accessible label.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DriveError`] if the checkbox cannot be activated.
+    pub async fn toggle(&self, label: &str) -> Result<(), DriveError> {
+        self.activate(AccessibleRole::Checkbox, label).await
     }
 
     /// Opens a labelled combo box and clicks the option with the given text.
@@ -337,6 +441,31 @@ impl Driver {
         .await?
     }
 
+    /// Opens a submenu by clicking its title and checks that its first item is visible.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DriveError::NotFound`] if the submenu or its first item is missing.
+    pub async fn open_submenu(&self, title: &str, first_item: &str) -> Result<(), DriveError> {
+        let title = title.to_owned();
+        let first_item = first_item.to_owned();
+        self.on_ui(move |component| {
+            let find_item = |label: &str| {
+                component
+                    .query()
+                    .match_id("MenuItemBase::label")
+                    .match_accessible_label(label)
+                    .find_first()
+            };
+            let element = find_item(&title).ok_or(DriveError::NotFound(title))?;
+            element.mock_single_click(PointerEventButton::Left);
+            find_item(&first_item)
+                .map(|_| ())
+                .ok_or(DriveError::NotFound(first_item))
+        })
+        .await?
+    }
+
     /// Reads the labels of the selected rows in display order.
     ///
     /// # Errors
@@ -419,14 +548,15 @@ impl Driver {
 
     #[cfg(test)]
     async fn escape(&self) -> Result<(), DriveError> {
-        self.on_ui(|component| {
+        self.press_key(Key::Escape).await
+    }
+
+    #[cfg(test)]
+    async fn press_key(&self, key: Key) -> Result<(), DriveError> {
+        self.on_ui(move |component| {
             let window = component.window();
-            window.dispatch_event(WindowEvent::KeyPressed {
-                text: Key::Escape.into(),
-            });
-            window.dispatch_event(WindowEvent::KeyReleased {
-                text: Key::Escape.into(),
-            });
+            window.dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+            window.dispatch_event(WindowEvent::KeyReleased { text: key.into() });
         })
         .await
     }
@@ -467,6 +597,8 @@ fn find_labelled(component: &dyn Ui, role: AccessibleRole, label: &str) -> Optio
 /// Displays torrent snapshots in a single-threaded Slint window.
 pub struct Window {
     binding: RefCell<Rc<dyn Ui>>,
+    tray: RefCell<Option<Rc<dyn TrayUi>>>,
+    behaviour: RefCell<Behaviour>,
     weak: RcWeak<Self>,
     target: Target,
     style: ValueCell<WidgetStyle>,
@@ -478,6 +610,7 @@ pub struct Window {
     columns_changed: RefCell<Option<Rc<ColumnsChanged>>>,
     sort: ValueCell<Sort>,
     sort_changed: RefCell<Option<Box<SortChanged>>>,
+    geometry_closed: RefCell<Option<Box<GeometryClosed>>>,
     add: RefCell<Option<Rc<AddCallback>>>,
     add_magnets: RefCell<Option<Rc<MagnetsCallback>>>,
     action: RefCell<Option<Rc<ActionCallback>>>,
@@ -490,6 +623,7 @@ pub struct Window {
     failure: RefCell<Option<(Failure, String)>>,
     preferences: RefCell<Option<Rc<Panel>>>,
     preferences_generation: ValueCell<u64>,
+    remove_confirmation: ValueCell<RemoveConfirmation>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -523,6 +657,7 @@ fn status_totals(torrents: &[Torrent]) -> StatusTotals {
 }
 
 type SortChanged = dyn Fn(TableSort);
+type GeometryClosed = dyn Fn(WindowGeometry);
 type ColumnsChanged = dyn Fn(Vec<ColumnLayout>);
 type AddCallback = dyn Fn();
 type MagnetsCallback = dyn Fn(Vec<Magnet>);
@@ -569,6 +704,8 @@ impl Window {
         let target = Target(NEXT_TARGET.fetch_add(1, Ordering::Relaxed));
         let window = Rc::new_cyclic(|weak| Self {
             binding: RefCell::new(binding),
+            tray: RefCell::default(),
+            behaviour: RefCell::default(),
             weak: RcWeak::clone(weak),
             target,
             style: ValueCell::new(style),
@@ -580,6 +717,7 @@ impl Window {
             resizing: ValueCell::default(),
             columns_changed: RefCell::default(),
             sort_changed: RefCell::default(),
+            geometry_closed: RefCell::default(),
             add: RefCell::default(),
             add_magnets: RefCell::default(),
             action: RefCell::default(),
@@ -592,6 +730,7 @@ impl Window {
             failure: RefCell::default(),
             preferences: RefCell::default(),
             preferences_generation: ValueCell::default(),
+            remove_confirmation: ValueCell::default(),
         });
         WINDOWS.with_borrow_mut(|windows| windows.insert(target.0, Rc::downgrade(&window)));
         window.hydrate(&*window.ui(), window.scheme.get());
@@ -604,6 +743,7 @@ impl Window {
 
     fn hydrate(&self, ui: &dyn Ui, scheme: ColorScheme) {
         ui.bind(&self.weak, &self.rows);
+        ui.set_tray_available(self.tray_available());
         self.render_columns(ui);
         ui.set_sort(self.sort.get());
         let totals = self.totals.get().unwrap_or_default();
@@ -618,8 +758,9 @@ impl Window {
         );
         self.render_failure(ui);
         ui.apply_scheme(scheme);
+        ui.set_remove_confirmation(self.remove_confirmation.get());
         if let Some(panel) = self.preferences.borrow().as_ref() {
-            ui.set_running_preferences(&panel.running);
+            ui.set_running_preferences(&(panel.current)());
         }
     }
 
@@ -634,9 +775,9 @@ impl Window {
         let old = self.ui();
         let new = ui::create(style)?;
         self.hydrate(&*new, scheme);
-        if old.window().is_visible() {
-            new.window().set_size(old.window().size());
-            new.window().set_position(old.window().position());
+        new.set_geometry(&old.geometry());
+        if old.is_visible() {
+            new.set_position(old.position());
             if let Err(error) = new.show() {
                 // A failed show can still acquire the event-loop keepalive.
                 let _ = new.hide();
@@ -649,6 +790,117 @@ impl Window {
     fn replace(&self, style: WidgetStyle, new: Rc<dyn Ui>) -> Result<(), PlatformError> {
         self.style.set(style);
         self.binding.replace(new).hide()
+    }
+
+    /// Applies a saved logical size and maximized state to the active window.
+    pub fn restore_geometry(&self, geometry: &WindowGeometry) {
+        self.ui().set_geometry(geometry);
+    }
+
+    /// Registers a callback to receive the window's geometry just before it hides or closes.
+    pub fn on_geometry_closed(&self, callback: impl Fn(WindowGeometry) + 'static) {
+        self.geometry_closed.replace(Some(Box::new(callback)));
+    }
+
+    fn capture_geometry(&self) {
+        if let Some(callback) = self.geometry_closed.borrow().as_ref() {
+            callback(self.ui().geometry());
+        }
+    }
+
+    /// Names the application to the window system, so desktops match the window to the desktop
+    /// entry and icon of the same name. Call before the window is first shown.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunError`] if the window system is not initialised.
+    pub fn set_app_id(&self, id: &str) -> Result<(), RunError> {
+        Ok(slint::set_xdg_app_id(id)?)
+    }
+
+    /// Attaches a tray icon at startup, after a tray host has been confirmed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunError`] if the tray component cannot be created.
+    pub fn connect_tray(&self) -> Result<(), RunError> {
+        let target = RcWeak::clone(&self.weak);
+        let tray = ui::create_tray(
+            self.style.get(),
+            Rc::new(move |action| {
+                if let Some(window) = target.upgrade() {
+                    window.tray_action(action);
+                }
+            }),
+        )?;
+        self.tray.replace(Some(Rc::clone(&tray)));
+        tray.set_visible(self.tray_enabled());
+        self.ui().set_tray_available(true);
+        Ok(())
+    }
+
+    fn tray_available(&self) -> bool {
+        self.tray.borrow().is_some()
+    }
+
+    fn tray_enabled(&self) -> bool {
+        let behaviour = self.behaviour.borrow();
+        self.tray_available() && (behaviour.close_to_tray || behaviour.start_minimized)
+    }
+
+    fn apply_behaviour(&self, behaviour: Behaviour) {
+        self.behaviour.replace(behaviour);
+        if let Some(tray) = self.tray.borrow().as_ref() {
+            tray.set_visible(self.tray_enabled());
+        }
+    }
+
+    fn set_window_visible(&self, visible: bool) -> Result<(), PlatformError> {
+        let ui = self.ui();
+        if visible {
+            ui.show()?;
+        } else {
+            self.capture_geometry();
+            ui.hide()?;
+        }
+        if let Some(tray) = self.tray.borrow().as_ref() {
+            tray.set_window_visible(visible);
+        }
+        Ok(())
+    }
+
+    fn tray_action(&self, action: TrayAction) {
+        if !self.tray_enabled() {
+            return;
+        }
+        match action {
+            TrayAction::Toggle => {
+                if let Err(error) = self.set_window_visible(!self.ui().is_visible()) {
+                    eprintln!("torrentide: could not toggle the window from the tray: {error}");
+                }
+            }
+            TrayAction::Quit => self.quit(),
+        }
+    }
+
+    pub(super) fn request_close(&self) {
+        if self.tray_enabled() && self.behaviour.borrow().close_to_tray {
+            if let Err(error) = self.set_window_visible(false) {
+                eprintln!("torrentide: could not hide the window in the tray: {error}");
+            }
+        } else {
+            self.quit();
+        }
+    }
+
+    fn quit(&self) {
+        // A hidden window was already saved on hide, or has never been shown.
+        if self.ui().is_visible() {
+            self.capture_geometry();
+        }
+        if let Err(error) = slint::quit_event_loop() {
+            eprintln!("torrentide: could not quit the window event loop: {error}");
+        }
     }
 
     /// Replaces the widget style while keeping the displayed data and preferences draft.
@@ -806,7 +1058,7 @@ impl Window {
 
     /// Connects the Preferences dialog to current settings, persistence, and a folder picker.
     ///
-    /// `running` sets the initial palette and the baseline for the restart notice.
+    /// `running` sets the initial palette and removal confirmation.
     /// `current` is read on each open, and `save` returns an inline error on failure.
     pub fn configure_preferences<F>(
         &self,
@@ -817,10 +1069,10 @@ impl Window {
     ) where
         F: Future<Output = Option<PathBuf>> + 'static,
     {
-        self.ui().set_running_preferences(running);
+        self.apply_remove_confirmation(RemoveConfirmation::from(&running.behaviour));
         self.apply_scheme(running.color_scheme);
+        self.apply_behaviour(running.behaviour.clone());
         self.preferences.replace(Some(Rc::new(Panel {
-            running: running.clone(),
             current: Box::new(current),
             save: Box::new(save),
             browse: Box::new(move || Box::pin(browse())),
@@ -832,13 +1084,21 @@ impl Window {
         self.ui().apply_scheme(scheme);
     }
 
+    fn apply_remove_confirmation(&self, confirmation: RemoveConfirmation) {
+        self.remove_confirmation.set(confirmation);
+        self.ui().set_remove_confirmation(confirmation);
+    }
+
     pub(super) fn open_preferences(&self) {
         let panel = self.preferences.borrow().clone();
         if let Some(panel) = panel {
             self.preferences_generation
                 .set(self.preferences_generation.get().wrapping_add(1));
-            self.ui().show_preferences(Dialog {
-                draft: Draft::from(&(panel.current)()),
+            let current = (panel.current)();
+            let ui = self.ui();
+            ui.set_running_preferences(&current);
+            ui.show_preferences(Dialog {
+                draft: Draft::from(&current),
                 ..Dialog::default()
             });
         }
@@ -848,7 +1108,7 @@ impl Window {
         let panel = self.preferences.borrow().clone();
         let Some(panel) = panel else { return };
         let old = self.ui();
-        let preferences = match Preferences::try_from(draft) {
+        let preferences = match draft.validate(&(panel.current)().queue) {
             Ok(preferences) => preferences,
             Err(error) => {
                 old.show_preferences_error(error, String::new());
@@ -856,6 +1116,8 @@ impl Window {
             }
         };
         let (style, scheme) = (preferences.style, preferences.color_scheme);
+        let confirmation = RemoveConfirmation::from(&preferences.behaviour);
+        let behaviour = preferences.behaviour.clone();
         // Check the new window can be shown before persisting a style we might not be able to use.
         let replacement = match self.replacement(style, scheme) {
             Ok(replacement) => replacement,
@@ -880,6 +1142,8 @@ impl Window {
         } else {
             self.apply_scheme(scheme);
         }
+        self.apply_remove_confirmation(confirmation);
+        self.apply_behaviour(behaviour);
     }
 
     pub(super) fn browse_preferences(&self) {
@@ -1010,6 +1274,12 @@ impl Window {
         self.sync_rows(&shown, &selection);
     }
 
+    pub(super) fn clear_selection(&self) {
+        let mut selection = self.selection.borrow_mut();
+        selection.clear();
+        self.sync_rows(&self.shown.borrow(), &selection);
+    }
+
     pub(super) fn navigate(&self, movement: Navigation, extend: bool) {
         let shown = self.shown.borrow();
         let mut selection = self.selection.borrow_mut();
@@ -1084,6 +1354,23 @@ impl Window {
         Notifier(self.target)
     }
 
+    /// Returns a callback that queues window activation on the event-loop thread.
+    pub fn activator(&self) -> impl Fn() -> bool + Send + Sync + use<> {
+        let target = self.target;
+        move || {
+            if let Err(error) = target.queue(|window| {
+                if let Err(error) = window.set_window_visible(true) {
+                    eprintln!("torrentide: could not show the window: {error}");
+                    return;
+                }
+                window.ui().activate();
+            }) {
+                eprintln!("torrentide: could not queue window activation: {error}");
+            }
+            true
+        }
+    }
+
     pub(super) fn set_failure(&self, failure: Option<(Failure, String)>) {
         self.failure.replace(failure);
         self.render_failure(&*self.ui());
@@ -1131,11 +1418,16 @@ impl Window {
                     continue;
                 }
                 for (index, column) in self.columns.borrow().iter().enumerate() {
-                    let fraction = format_cell(&(column.value)(torrent), &mut text);
+                    let value = (column.value)(torrent);
+                    let fraction = format_cell(&value, &mut text);
+                    let queued = matches!(value, CellValue::State(Activity::Queued));
                     if row.cells.row_data(index).is_some_and(|cell| {
-                        cell.text.as_str() != text || cell.fraction.to_bits() != fraction.to_bits()
+                        cell.text.as_str() != text
+                            || cell.fraction.to_bits() != fraction.to_bits()
+                            || cell.queued != queued
                     }) {
-                        row.cells.set_row_data(index, make_cell(&text, fraction));
+                        row.cells
+                            .set_row_data(index, make_cell(&text, fraction, queued));
                     }
                 }
                 row.torrent.clone_from(torrent);
@@ -1159,8 +1451,13 @@ impl Window {
             .borrow()
             .iter()
             .map(|column| {
-                let fraction = format_cell(&(column.value)(torrent), text);
-                make_cell(text, fraction)
+                let value = (column.value)(torrent);
+                let fraction = format_cell(&value, text);
+                make_cell(
+                    text,
+                    fraction,
+                    matches!(value, CellValue::State(Activity::Queued)),
+                )
             })
             .collect()
     }
@@ -1228,18 +1525,21 @@ impl Window {
         Ok(())
     }
 
-    /// Shows the window and runs its event loop.
+    /// Runs the event loop, showing the window unless it starts in the tray.
     ///
     /// # Errors
     ///
     /// Returns [`RunError`] if showing the window or running its event loop fails.
     pub fn run(&self) -> Result<(), RunError> {
-        if let Err(error) = self.ui().show() {
+        let start_minimized = self.behaviour.borrow().start_minimized;
+        if !(start_minimized && self.tray_enabled())
+            && let Err(error) = self.set_window_visible(true)
+        {
             // A failed show can still acquire the event-loop keepalive.
             let _ = self.ui().hide();
             return Err(error.into());
         }
-        let result = slint::run_event_loop();
+        let result = slint::run_event_loop_until_quit();
         let hide = self.ui().hide();
         result?;
         hide?;
@@ -1287,10 +1587,11 @@ fn format_cell(value: &CellValue, text: &mut String) -> f32 {
     }
 }
 
-fn make_cell(text: &str, fraction: f32) -> Cell {
+fn make_cell(text: &str, fraction: f32, queued: bool) -> Cell {
     Cell {
         text: text.into(),
         fraction,
+        queued,
     }
 }
 
@@ -1299,7 +1600,7 @@ mod tests {
     use std::sync::mpsc;
 
     use slint::SharedString;
-    use torrentide_core::{RemoveMode, TorrentState, TorrentStatus};
+    use torrentide_core::{RemoveMode, ShareRatio, TorrentState, TorrentStatus};
 
     use super::*;
     use crate::columns::ColumnLayout;
@@ -1374,8 +1675,12 @@ mod tests {
                 download_rate: 4096,
                 upload_rate: 256,
                 session_uploaded: 1024,
+                session_downloaded: 0,
             },
             uploaded: 2560,
+            ratio: ShareRatio::new(2560, 2048),
+            seeding_time: std::time::Duration::from_secs(90),
+            queue_position: 0,
         }
     }
 
@@ -1416,7 +1721,7 @@ mod tests {
         window
             .cell_texts()
             .into_iter()
-            .map(|mut row| row.remove(0))
+            .map(|mut row| row.remove(1))
             .collect()
     }
 
@@ -1488,23 +1793,137 @@ mod tests {
             .mock_single_click(PointerEventButton::Left);
     }
 
-    fn press(window: &Window, modifiers: &[Key], key: impl Into<SharedString>) {
+    fn with_modifiers(window: &Window, modifiers: &[Key], action: impl FnOnce(&slint::Window)) {
         let ui = window.ui();
-        let key = key.into();
         for &modifier in modifiers {
             ui.window().dispatch_event(WindowEvent::KeyPressed {
                 text: modifier.into(),
             });
         }
-        ui.window()
-            .dispatch_event(WindowEvent::KeyPressed { text: key.clone() });
-        ui.window()
-            .dispatch_event(WindowEvent::KeyReleased { text: key });
+        action(ui.window());
         for &modifier in modifiers.iter().rev() {
             ui.window().dispatch_event(WindowEvent::KeyReleased {
                 text: modifier.into(),
             });
         }
+    }
+
+    fn press(window: &Window, modifiers: &[Key], key: impl Into<SharedString>) {
+        let key = key.into();
+        with_modifiers(window, modifiers, |window| {
+            window.dispatch_event(WindowEvent::KeyPressed { text: key.clone() });
+            window.dispatch_event(WindowEvent::KeyReleased { text: key });
+        });
+    }
+
+    fn click_empty_table(window: &Window, modifiers: &[Key], button: PointerEventButton) {
+        let ui = window.ui();
+        let list = ui
+            .query()
+            .match_accessible_role(AccessibleRole::List)
+            .find_first()
+            .expect("torrent list");
+        let final_row =
+            find_labelled(&*ui, AccessibleRole::ListItem, "Charlie").expect("last torrent row");
+        let rows_end = final_row.absolute_position().y + final_row.size().height;
+        let list_end = list.absolute_position().y + list.size().height;
+        assert!(rows_end < list_end, "table has space below its final row");
+        let position = slint::LogicalPosition::new(
+            list.absolute_position().x + list.size().width / 2.0,
+            f32::midpoint(rows_end, list_end),
+        );
+        with_modifiers(window, modifiers, |window| {
+            window.dispatch_event(WindowEvent::PointerPressed { position, button });
+            window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        });
+    }
+
+    fn window_with_selection() -> Rc<Window> {
+        let window = window(columns::builtin());
+        let [charlie, mut alpha, bravo] = varied_sizes();
+        alpha.status.state = TorrentState::Paused;
+        window.show_torrents(&[charlie, alpha, bravo]);
+        show(&window);
+        press(&window, &[Key::Control], "a");
+        assert_eq!(selected_labels(&window), ["Alpha", "Bravo", "Charlie"]);
+        window
+    }
+
+    #[test]
+    fn clicking_empty_table_clears_selection() {
+        let window = window_with_selection();
+        for label in ["Pause", "Resume", "Remove"] {
+            assert_eq!(button(&window, label).accessible_enabled(), Some(true));
+        }
+
+        click_empty_table(&window, &[], PointerEventButton::Left);
+
+        assert_eq!(selected_labels(&window), [] as [String; 0]);
+        for label in ["Pause", "Resume", "Remove"] {
+            assert_eq!(button(&window, label).accessible_enabled(), Some(false));
+        }
+        let count = find_labelled(&*window.ui(), AccessibleRole::Text, "Torrent count")
+            .expect("status bar torrent count");
+        assert_eq!(count.accessible_value().as_deref(), Some("3"));
+    }
+
+    #[test]
+    fn ctrl_clicking_empty_table_keeps_selection() {
+        let window = window_with_selection();
+        click_empty_table(&window, &[Key::Control], PointerEventButton::Left);
+        assert_eq!(selected_labels(&window), ["Alpha", "Bravo", "Charlie"]);
+    }
+
+    #[test]
+    fn right_clicking_empty_table_clears_selection_without_opening_a_menu() {
+        let window = window_with_selection();
+        click_empty_table(&window, &[], PointerEventButton::Right);
+        assert_eq!(selected_labels(&window), [] as [String; 0]);
+        assert!(
+            window
+                .ui()
+                .query()
+                .match_id("MenuItemBase::label")
+                .find_first()
+                .is_none(),
+            "an empty-table click must not open the row menu"
+        );
+    }
+
+    #[test]
+    fn escape_clears_table_selection() {
+        let window = window_with_selection();
+        press(&window, &[], Key::Escape);
+        assert_eq!(selected_labels(&window), [] as [String; 0]);
+    }
+
+    #[test]
+    fn escape_closes_dialogs_and_keeps_table_selection() {
+        let window = window_with_selection();
+        press(&window, &[Key::Control, Key::Shift], "O");
+        let magnet_entry = || find_labelled(&*window.ui(), AccessibleRole::TextInput, MAGNET_ENTRY);
+        assert!(magnet_entry().is_some());
+        press(&window, &[], Key::Escape);
+        assert!(magnet_entry().is_none());
+        assert_eq!(selected_labels(&window), ["Alpha", "Bravo", "Charlie"]);
+
+        window.configure_preferences(
+            &preferences_fixture(),
+            preferences_fixture,
+            |_| panic!("unexpected Save"),
+            || std::future::ready(None),
+        );
+        button(&window, "Preferences…").invoke_accessible_default_action();
+        assert!(window.ui().preferences_dialog().is_some());
+        press(&window, &[], Key::Escape);
+        assert!(window.ui().preferences_dialog().is_none());
+        assert_eq!(selected_labels(&window), ["Alpha", "Bravo", "Charlie"]);
+
+        press(&window, &[], Key::Delete);
+        assert!(find_button(&window, "Keep Files").is_some());
+        press(&window, &[], Key::Escape);
+        assert!(find_button(&window, "Keep Files").is_none());
+        assert_eq!(selected_labels(&window), ["Alpha", "Bravo", "Charlie"]);
     }
 
     #[test]
@@ -1525,7 +1944,7 @@ mod tests {
             assert!(changes.borrow().is_empty());
         });
         assert_eq!(changes.borrow().len(), 1);
-        assert_eq!(changes.borrow()[0][0].width.to_bits(), 347.0_f32.to_bits());
+        assert_eq!(changes.borrow()[0][1].width.to_bits(), 347.0_f32.to_bits());
         let start = header_point(&window, "Name", Some(3.0));
         drag_header(
             &window,
@@ -1536,7 +1955,7 @@ mod tests {
         assert_eq!(changes.borrow().len(), 2);
         assert_eq!(
             header(&window, "Name").size().width.to_bits(),
-            f32::from(columns::builtin()[0].min_width).to_bits()
+            f32::from(columns::builtin()[1].min_width).to_bits()
         );
     }
 
@@ -1548,7 +1967,7 @@ mod tests {
         let original = window.cell_texts();
         click_header_item(&window, "✓  Size");
         assert_eq!(window.cell_texts()[0].len(), original[0].len() - 1);
-        assert_eq!(window.cell_texts()[0][1], original[0][2]);
+        assert_eq!(window.cell_texts()[0][2], original[0][3]);
         click_header_item(&window, "Size");
         assert_eq!(window.cell_texts(), original);
     }
@@ -1566,11 +1985,11 @@ mod tests {
             || {},
         );
         assert_eq!(
-            window.cell_texts()[0][..2],
-            [original[0][1].clone(), original[0][0].clone()]
+            window.cell_texts()[0][1..3],
+            [original[0][2].clone(), original[0][1].clone()]
         );
         assert_eq!(sort_state(&header(&window, "Name")), "Sorted ascending");
-        assert_eq!(window.cell_texts()[1][1], original[1][0]);
+        assert_eq!(window.cell_texts()[1][2], original[1][1]);
     }
 
     #[test]
@@ -1835,7 +2254,7 @@ mod tests {
     fn window_shows_column_headers_in_order() {
         assert_eq!(
             headers(&window(columns::builtin())),
-            ["Name", "Size", "Progress", "Down", "Up", "Ratio", "State"],
+            ["#", "Name", "Size", "Progress", "Down", "Up", "State"],
             "column headers should appear in left-to-right order"
         );
     }
@@ -1843,11 +2262,11 @@ mod tests {
     #[test]
     fn window_hides_columns_and_labels_custom_columns_by_id() {
         let mut columns = columns::builtin();
-        columns[2].default_visible = false;
-        columns[1].id = ColumnId::new("custom-size");
+        columns[3].default_visible = false;
+        columns[2].id = ColumnId::new("custom-size");
         assert_eq!(
             headers(&window(columns)),
-            ["Name", "custom-size", "Down", "Up", "Ratio", "State"]
+            ["#", "Name", "custom-size", "Down", "Up", "State"]
         );
     }
 
@@ -1870,12 +2289,12 @@ mod tests {
                 .map(|spec| spec.id)
                 .collect::<Vec<_>>(),
             [
+                "queue_position",
                 "name",
                 "size",
                 "progress",
                 "download_rate",
                 "upload_rate",
-                "ratio",
                 "state"
             ]
         );
@@ -1883,7 +2302,27 @@ mod tests {
 
     #[test]
     fn window_shows_formatted_cells_in_name_order() {
-        let window = window(columns::builtin());
+        let mut columns = columns::builtin();
+        for column in &mut columns {
+            if matches!(column.id, ColumnId::RATIO | ColumnId::SEEDING_TIME) {
+                column.default_visible = true;
+            }
+        }
+        let window = window(columns);
+        assert_eq!(
+            headers(&window),
+            [
+                "#",
+                "Name",
+                "Size",
+                "Progress",
+                "Down",
+                "Up",
+                "Ratio",
+                "Seeding time",
+                "State"
+            ]
+        );
         let mut complete = torrent("Complete");
         complete.status.done = 4096;
         window.show_torrents(&[torrent("In progress"), complete]);
@@ -1892,20 +2331,22 @@ mod tests {
         assert_eq!(
             texts[1],
             [
+                "1",
                 "In progress",
                 "2.0 KiB",
                 "50.0%",
                 "4.0 KiB/s",
                 "256 B/s",
                 "1.25",
+                "1m 30s",
                 "Downloading"
             ]
         );
-        assert_eq!(texts[0][0], "Complete");
+        assert_eq!(texts[0][1], "Complete");
         assert_eq!(
             displayed_row(&window, 0)
                 .cells
-                .row_data(2)
+                .row_data(3)
                 .expect("progress")
                 .fraction
                 .to_bits(),
@@ -2061,7 +2502,7 @@ mod tests {
     #[test]
     fn row_label_and_default_action_work_without_a_name_column() {
         let mut columns = columns::builtin();
-        columns.remove(0);
+        columns.remove(1);
         let window = window(columns);
         let [mut unnamed, named, _] = varied_sizes();
         unnamed.status.name = None;
@@ -2088,14 +2529,14 @@ mod tests {
     #[test]
     fn window_keeps_snapshot_order_when_sort_column_is_not_registered() {
         let mut columns = columns::builtin();
-        columns.remove(0);
+        columns.remove(1);
         let window = window(columns);
         let mut larger = torrent("beta");
         larger.status.size = 3072;
         window.show_torrents(&[larger, torrent("Alpha")]);
         let texts = window.cell_texts();
-        assert_eq!(texts[0][0], "3.0 KiB");
-        assert_eq!(texts[1][0], "2.0 KiB");
+        assert_eq!(texts[0][1], "3.0 KiB");
+        assert_eq!(texts[1][1], "2.0 KiB");
     }
 
     #[test]
@@ -2104,7 +2545,7 @@ mod tests {
         let window = Window::new(columns::builtin(), None, WidgetStyle::Fluent).unwrap();
         let (publisher, snapshots) = watch::channel(vec![torrent("Initial")]);
         window.follow(snapshots).unwrap();
-        assert_eq!(window.cell_texts()[0][0], "Initial");
+        assert_eq!(window.cell_texts()[0][1], "Initial");
 
         // Poll the task once to register its watch waker before publishing the next snapshot.
         slint::quit_event_loop().unwrap();
@@ -2113,7 +2554,7 @@ mod tests {
         drop(publisher);
         slint::quit_event_loop().unwrap();
         slint::run_event_loop().unwrap();
-        assert_eq!(window.cell_texts()[0][0], "Updated");
+        assert_eq!(window.cell_texts()[0][1], "Updated");
     }
 
     #[test]
@@ -2160,6 +2601,145 @@ mod tests {
         window.run().expect("window ran");
         assert!(!timed_out.get(), "watchdog quit the event loop");
         result.try_recv().expect("scenario completed")
+    }
+
+    fn tray_window(tray_available: bool, close_to_tray: bool, start_minimized: bool) -> Rc<Window> {
+        let window = preferences_window(|_| Ok(()));
+        if tray_available {
+            window.connect_tray().unwrap();
+        }
+        let mut preferences = preferences_fixture();
+        preferences.behaviour.close_to_tray = close_to_tray;
+        preferences.behaviour.start_minimized = start_minimized;
+        window.configure_preferences(
+            &preferences,
+            preferences_fixture,
+            |_| Ok(()),
+            || std::future::ready(None),
+        );
+        window
+    }
+
+    #[test]
+    fn tray_close_hides_without_quitting() {
+        let window = tray_window(true, true, false);
+        let driver = window.driver();
+        drive_window(&window, async move {
+            assert!(driver.tray_visible().await.unwrap());
+            assert!(driver.window_visible().await.unwrap());
+            driver.request_close().await.unwrap();
+            assert!(!driver.window_visible().await.unwrap());
+            assert!(driver.tray_visible().await.unwrap());
+        });
+    }
+
+    fn assert_tray_scenario_quits(window: &Window, scenario: impl Future<Output = ()> + 'static) {
+        let watchdog = slint::Timer::default();
+        let timed_out = Rc::new(ValueCell::new(false));
+        let expired = Rc::clone(&timed_out);
+        watchdog.start(
+            slint::TimerMode::SingleShot,
+            std::time::Duration::from_secs(5),
+            move || {
+                expired.set(true);
+                slint::quit_event_loop().unwrap();
+            },
+        );
+        slint::spawn_local(scenario).unwrap();
+        window.run().unwrap();
+        assert!(!timed_out.get(), "the event loop did not quit");
+    }
+
+    #[test]
+    fn tray_close_without_a_host_quits() {
+        let window = tray_window(false, true, false);
+        let driver = window.driver();
+        assert_tray_scenario_quits(&window, async move {
+            assert!(!driver.tray_visible().await.unwrap());
+            driver.request_close().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn tray_close_with_only_start_minimized_enabled_quits() {
+        let window = tray_window(true, false, true);
+        let driver = window.driver();
+        assert_tray_scenario_quits(&window, async move {
+            driver.toggle_from_tray().await.unwrap();
+            assert!(driver.window_visible().await.unwrap());
+            driver.request_close().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn tray_start_minimized_starts_hidden_with_a_host() {
+        let window = tray_window(true, false, true);
+        let driver = window.driver();
+        drive_window(&window, async move {
+            assert!(driver.tray_visible().await.unwrap());
+            assert!(!driver.window_visible().await.unwrap());
+        });
+    }
+
+    #[test]
+    fn tray_start_minimized_shows_the_window_without_a_host() {
+        let window = tray_window(false, false, true);
+        let driver = window.driver();
+        drive_window(&window, async move {
+            assert!(!driver.tray_visible().await.unwrap());
+            assert!(driver.window_visible().await.unwrap());
+        });
+    }
+
+    #[test]
+    fn tray_activation_toggles_the_window() {
+        let window = tray_window(true, false, true);
+        let driver = window.driver();
+        drive_window(&window, async move {
+            driver.toggle_from_tray().await.unwrap();
+            assert!(driver.window_visible().await.unwrap());
+            driver.toggle_from_tray().await.unwrap();
+            assert!(!driver.window_visible().await.unwrap());
+        });
+    }
+
+    #[test]
+    fn tray_quit_saves_geometry_and_ends_the_loop() {
+        let window = tray_window(true, true, false);
+        let driver = window.driver();
+        let captured = Rc::new(RefCell::new(None));
+        let output = Rc::clone(&captured);
+        window.on_geometry_closed(move |geometry| {
+            output.replace(Some(geometry));
+        });
+        let expected = WindowGeometry {
+            width: std::num::NonZeroU32::new(1160),
+            ..WindowGeometry::default()
+        };
+        let geometry = expected.clone();
+        assert_tray_scenario_quits(&window, async move {
+            driver.set_geometry(geometry).await.unwrap();
+            driver.quit_from_tray().await.unwrap();
+        });
+        assert_eq!(captured.borrow().as_ref().unwrap().width, expected.width);
+    }
+
+    #[test]
+    fn tray_preferences_change_visibility_live() {
+        let window = tray_window(true, false, false);
+        let driver = window.driver();
+        drive_window(&window, async move {
+            assert!(!driver.tray_visible().await.unwrap());
+            driver.click(OPEN_PREFERENCES).await.unwrap();
+            driver.toggle("Close to tray").await.unwrap();
+            driver.click("Save").await.unwrap();
+            assert!(driver.tray_visible().await.unwrap());
+            assert!(driver.window_visible().await.unwrap());
+            // The test's preference reader returns the original unchecked defaults.
+            driver.click(OPEN_PREFERENCES).await.unwrap();
+            driver.click("Save").await.unwrap();
+            assert!(!driver.tray_visible().await.unwrap());
+        });
     }
 
     #[test]
@@ -2249,7 +2829,7 @@ mod tests {
             driver.click("Size").await.unwrap();
             driver.select_row("Bravo").await.unwrap();
             let rows = driver.cell_texts().await.unwrap();
-            assert_eq!(rows[0][0], "Bravo");
+            assert_eq!(rows[0][1], "Bravo");
             let old = active.ui();
             let size = slint::PhysicalSize::new(1024, 720);
             old.window().set_size(size);
@@ -2287,8 +2867,41 @@ mod tests {
             driver.click("Dismiss").await.unwrap();
             assert_eq!(driver.text_value("Action failure").await.unwrap(), None);
             driver.click("Size").await.unwrap();
-            assert_eq!(driver.cell_texts().await.unwrap()[0][0], "Alpha");
+            assert_eq!(driver.cell_texts().await.unwrap()[0][1], "Alpha");
         });
+    }
+
+    #[test]
+    fn geometry_is_restored_and_captured_on_native_close() {
+        use std::num::NonZeroU32;
+
+        let window = window(columns::builtin());
+        let restored = WindowGeometry {
+            width: NonZeroU32::new(1100),
+            height: NonZeroU32::new(710),
+            maximized: true,
+        };
+        window.restore_geometry(&restored);
+        show(&window);
+        assert_eq!(window.ui().geometry(), restored);
+
+        let captured = Rc::new(RefCell::new(None));
+        let closed = Rc::clone(&captured);
+        window.on_geometry_closed(move |geometry| {
+            closed.replace(Some(geometry));
+        });
+        let resized = WindowGeometry {
+            width: NonZeroU32::new(962),
+            height: NonZeroU32::new(633),
+            maximized: false,
+        };
+        window.restore_geometry(&resized);
+        assert!(captured.borrow().is_none());
+        window
+            .ui()
+            .window()
+            .dispatch_event(WindowEvent::CloseRequested);
+        assert_eq!(*captured.borrow(), Some(resized));
     }
 
     #[test]
@@ -2308,13 +2921,17 @@ mod tests {
         let active = Rc::clone(&window);
         drive_window(&window, async move {
             driver.click(OPEN_PREFERENCES).await.unwrap();
+            driver.select_tab("Downloads").await.unwrap();
             driver.set_text("Save folder", "/unsaved").await.unwrap();
+            driver.select_tab("General").await.unwrap();
             driver.choose("Widget style", "COSMIC").await.unwrap();
             active.set_style(WidgetStyle::Cupertino).unwrap();
+            driver.select_tab("Downloads").await.unwrap();
             assert_eq!(
                 driver.editor_text("Save folder").await.unwrap().as_deref(),
                 Some("/unsaved")
             );
+            driver.select_tab("General").await.unwrap();
             assert_eq!(
                 driver.combo_value("Widget style").await.unwrap().as_deref(),
                 Some("COSMIC")
@@ -2390,7 +3007,7 @@ mod tests {
             driver.click("Size").await.expect("click the Size header");
             driver.cell_texts().await.expect("read sorted rows")
         });
-        let names: Vec<_> = rows.iter().map(|row| row[0].as_str()).collect();
+        let names: Vec<_> = rows.iter().map(|row| row[1].as_str()).collect();
         assert_eq!(names, ["Bravo", "Charlie", "Alpha"]);
     }
 
@@ -2467,17 +3084,14 @@ mod tests {
     const OPEN_PREFERENCES: &str = "Preferences…";
 
     fn preferences_fixture() -> Preferences {
-        Preferences {
-            folder: "/saved/downloads".into(),
-            port: 51_413.try_into().unwrap(),
-            bittorrent: torrentide_core::BitTorrent {
-                dht: true,
-                lsd: false,
-            },
-            color_scheme: torrentide_core::ColorScheme::Light,
-            style: WidgetStyle::Fluent,
-            log_level: torrentide_core::LogLevel::Debug,
-        }
+        let mut settings = torrentide_core::Settings::with_defaults(
+            "/saved/downloads".into(),
+            51_413.try_into().unwrap(),
+        );
+        settings.bittorrent.lsd = false;
+        settings.appearance.color_scheme = torrentide_core::ColorScheme::Light;
+        settings.log.level = torrentide_core::LogLevel::Debug;
+        Preferences::from(&settings)
     }
 
     fn preferences_window(
@@ -2534,6 +3148,7 @@ mod tests {
         let driver = window.driver();
         drive_window(&window, async move {
             driver.click(OPEN_PREFERENCES).await.unwrap();
+            driver.select_tab("Connection").await.unwrap();
             for input in ["0", "65536", "no port"] {
                 driver.set_text("Listen port", input).await.unwrap();
                 driver.click("Save").await.unwrap();
@@ -2551,6 +3166,7 @@ mod tests {
                 );
             }
             driver.set_text("Listen port", "1").await.unwrap();
+            driver.select_tab("Downloads").await.unwrap();
             driver.set_text("Save folder", "  ").await.unwrap();
             driver.click("Save").await.unwrap();
             assert_eq!(
@@ -2575,10 +3191,12 @@ mod tests {
         let driver = window.driver();
         drive_window(&window, async move {
             driver.click(OPEN_PREFERENCES).await.unwrap();
+            driver.select_tab("Downloads").await.unwrap();
             driver
                 .set_text("Save folder", "/new/downloads")
                 .await
                 .unwrap();
+            driver.select_tab("Connection").await.unwrap();
             driver.set_text("Listen port", "65535").await.unwrap();
             driver
                 .activate(AccessibleRole::Checkbox, "DHT")
@@ -2588,6 +3206,7 @@ mod tests {
                 .activate(AccessibleRole::Checkbox, "Local Peer Discovery")
                 .await
                 .unwrap();
+            driver.select_tab("General").await.unwrap();
             driver.choose("Colour scheme", "Dark").await.unwrap();
             driver.choose("Log level", "Trace").await.unwrap();
             assert!(driver.on_ui(|ui| ui.preferences_restart()).await.unwrap());
@@ -2613,6 +3232,7 @@ mod tests {
                 color_scheme: torrentide_core::ColorScheme::Dark,
                 style: WidgetStyle::Fluent,
                 log_level: torrentide_core::LogLevel::Trace,
+                ..preferences_fixture()
             }]
         );
     }
@@ -2624,6 +3244,7 @@ mod tests {
         drive_window(&window, async move {
             for escape in [false, true] {
                 driver.click(OPEN_PREFERENCES).await.unwrap();
+                driver.select_tab("Downloads").await.unwrap();
                 assert_eq!(
                     driver.editor_text("Save folder").await.unwrap().as_deref(),
                     Some("/saved/downloads")
@@ -2670,6 +3291,212 @@ mod tests {
                 driver.color_scheme().await.unwrap(),
                 torrentide_core::ColorScheme::Light
             );
+        });
+    }
+
+    #[test]
+    fn preferences_save_first_release_groups() {
+        let submitted = Rc::new(RefCell::new(Vec::new()));
+        let recorded = Rc::clone(&submitted);
+        let window = preferences_window(move |preferences| {
+            recorded.borrow_mut().push(preferences);
+            Ok(())
+        });
+        let driver = window.driver();
+        drive_window(&window, async move {
+            driver.click(OPEN_PREFERENCES).await.unwrap();
+            for label in [
+                "Notify when a download finishes",
+                "Confirm torrent removal",
+                "Close to tray",
+                "Start minimized",
+            ] {
+                driver.toggle(label).await.unwrap();
+            }
+            driver.select_tab("Downloads").await.unwrap();
+            driver.toggle("Start torrents paused").await.unwrap();
+            driver.select_tab("Connection").await.unwrap();
+            driver.toggle("Port forwarding (UPnP)").await.unwrap();
+            assert!(driver.on_ui(|ui| ui.preferences_restart()).await.unwrap());
+            driver.select_tab("Speed").await.unwrap();
+            driver
+                .set_text("Download limit (KiB/s)", "4294967295")
+                .await
+                .unwrap();
+            driver.set_text("Upload limit (KiB/s)", "64").await.unwrap();
+            driver.select_tab("Queue").await.unwrap();
+            for (label, value) in [
+                ("Maximum downloads", "4"),
+                ("Maximum seeds", "7"),
+                ("Maximum active (downloads and seeds)", "65535"),
+            ] {
+                driver.set_text(label, value).await.unwrap();
+            }
+            driver.toggle("Pause at a seeding ratio").await.unwrap();
+            driver.set_text("Seeding ratio", "2.35").await.unwrap();
+            driver.toggle("Pause after a seeding time").await.unwrap();
+            driver
+                .set_text("Seeding time (minutes)", "90")
+                .await
+                .unwrap();
+            driver.click("Save").await.unwrap();
+        });
+        let mut expected = preferences_fixture();
+        expected.behaviour = torrentide_core::Behaviour {
+            notify_on_finish: false,
+            confirm_remove: false,
+            close_to_tray: true,
+            start_minimized: true,
+        };
+        expected.start_paused = true;
+        expected.port_forwarding = false;
+        expected.speed.download_limit = u32::MAX.try_into().ok();
+        expected.speed.upload_limit = 64_u32.try_into().ok();
+        expected.queue.max_downloads = 4.try_into().unwrap();
+        expected.queue.max_seeds = 7.try_into().unwrap();
+        expected.queue.max_active = u16::MAX.try_into().unwrap();
+        expected.seeding.ratio = Some("2.35".parse().unwrap());
+        expected.seeding.minutes = 90_u32.try_into().ok();
+        assert_eq!(*submitted.borrow(), [expected]);
+    }
+
+    #[test]
+    fn preferences_reject_invalid_limits_and_goals() {
+        let window = preferences_window(|_| panic!("invalid preferences must not be saved"));
+        let driver = window.driver();
+        drive_window(&window, async move {
+            driver.click(OPEN_PREFERENCES).await.unwrap();
+            driver.select_tab("Speed").await.unwrap();
+            driver
+                .set_text("Download limit (KiB/s)", "4294967296")
+                .await
+                .unwrap();
+            driver.click("Save").await.unwrap();
+            assert_eq!(
+                driver
+                    .text_value("Preferences error")
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("Enter a download limit from 0 to 4294967295 KiB/s, or leave it empty.")
+            );
+            driver
+                .set_text("Download limit (KiB/s)", "0")
+                .await
+                .unwrap();
+            driver.select_tab("Queue").await.unwrap();
+            driver.toggle("Pause at a seeding ratio").await.unwrap();
+            driver.set_text("Seeding ratio", "1.001").await.unwrap();
+            driver.click("Save").await.unwrap();
+            assert_eq!(
+                driver
+                    .text_value("Preferences error")
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(
+                    "Enter a seeding ratio from 0.01 to 42949672.95, with at most two decimal places."
+                )
+            );
+        });
+    }
+
+    #[test]
+    fn preferences_disable_queue_maxima_and_keep_goals_independent() {
+        let submitted = Rc::new(RefCell::new(Vec::new()));
+        let recorded = Rc::clone(&submitted);
+        let window = preferences_window(move |preferences| {
+            recorded.borrow_mut().push(preferences);
+            Ok(())
+        });
+        let driver = window.driver();
+        drive_window(&window, async move {
+            driver.click(OPEN_PREFERENCES).await.unwrap();
+            driver.select_tab("Speed").await.unwrap();
+            driver
+                .set_text("Download limit (KiB/s)", "0")
+                .await
+                .unwrap();
+            driver.select_tab("Queue").await.unwrap();
+            driver.set_text("Maximum seeds", "0").await.unwrap();
+            driver.click("Save").await.unwrap();
+            assert_eq!(
+                driver
+                    .text_value("Preferences error")
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("Enter queue maxima from 1 to 65535.")
+            );
+            driver.toggle("Enable torrent queue").await.unwrap();
+            for label in [
+                "Maximum downloads",
+                "Maximum seeds",
+                "Maximum active (downloads and seeds)",
+            ] {
+                assert!(matches!(
+                    driver.set_text(label, "9").await,
+                    Err(DriveError::Disabled(_))
+                ));
+            }
+            assert!(matches!(
+                driver.set_text("Seeding ratio", "2").await,
+                Err(DriveError::Disabled(_))
+            ));
+            driver.toggle("Pause at a seeding ratio").await.unwrap();
+            driver.set_text("Seeding ratio", "2").await.unwrap();
+            driver.click("Save").await.unwrap();
+        });
+        let mut expected = preferences_fixture();
+        expected.queue.enabled = false;
+        expected.seeding.ratio = Some("2".parse().unwrap());
+        assert_eq!(*submitted.borrow(), [expected]);
+    }
+
+    #[test]
+    fn remove_confirmation_applies_at_configure_and_after_save() {
+        let window = preferences_window(|_| Ok(()));
+        let mut initial = preferences_fixture();
+        initial.behaviour.confirm_remove = false;
+        let current = initial.clone();
+        window.configure_preferences(
+            &initial,
+            move || current.clone(),
+            |_| Ok(()),
+            || std::future::ready(None),
+        );
+        let alpha = torrent("Alpha");
+        let id = alpha.status.id;
+        window.show_torrents(&[alpha]);
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let recorded = Rc::clone(&calls);
+        window.on_action(move |action, ids| recorded.borrow_mut().push((action, ids)));
+        let driver = window.driver();
+        drive_window(&window, async move {
+            driver.select_row("Alpha").await.unwrap();
+            driver.click("Remove").await.unwrap();
+            driver.open_row_menu("Alpha").await.unwrap();
+            driver.click_menu_item("Remove…").await.unwrap();
+            driver.select_row("Alpha").await.unwrap();
+            driver.press_key(Key::Delete).await.unwrap();
+            let expect = (Action::Remove(RemoveMode::KeepFiles), vec![id]);
+            assert_eq!(
+                *calls.borrow(),
+                [expect.clone(), expect.clone(), expect.clone()]
+            );
+            assert!(matches!(
+                driver.click("Keep Files").await,
+                Err(DriveError::NotFound(_))
+            ));
+
+            driver.click(OPEN_PREFERENCES).await.unwrap();
+            driver.toggle("Confirm torrent removal").await.unwrap();
+            driver.click("Save").await.unwrap();
+            driver.click("Remove").await.unwrap();
+            assert_eq!(calls.borrow().len(), 3);
+            driver.click("Keep Files").await.unwrap();
+            assert_eq!(calls.borrow().last(), Some(&expect));
+            assert_eq!(calls.borrow().len(), 4);
         });
     }
 
@@ -2809,6 +3636,58 @@ mod tests {
     }
 
     #[test]
+    fn queue_driver_moves_the_selection_and_force_starts_queued_rows() {
+        init_testing();
+        let window = Window::new(columns::builtin(), None, WidgetStyle::Fluent).unwrap();
+        let [_, mut alpha, bravo] = varied_sizes();
+        alpha.status.state = TorrentState::Queued;
+        let ids = vec![alpha.status.id, bravo.status.id];
+        window.show_torrents(&[alpha, bravo]);
+        window.ui().invoke_row_clicked(0, false, false);
+        window.ui().invoke_row_clicked(1, false, true);
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let recorded = Rc::clone(&calls);
+        window.on_action(move |action, ids| recorded.borrow_mut().push((action, ids)));
+        let driver = window.driver();
+        let moves = [
+            ("Move to Top", torrentide_core::QueueMove::Top),
+            ("Move Up", torrentide_core::QueueMove::Up),
+            ("Move Down", torrentide_core::QueueMove::Down),
+            ("Move to Bottom", torrentide_core::QueueMove::Bottom),
+        ];
+        drive_window(&window, async move {
+            driver.open_row_menu("Alpha").await.unwrap();
+            driver.click_menu_item("Force Start").await.unwrap();
+            for (title, _) in moves {
+                driver.open_row_menu("Alpha").await.unwrap();
+                driver.open_submenu("Queue", "Move to Top").await.unwrap();
+                driver.click_menu_item(title).await.unwrap();
+            }
+        });
+        let mut expected = vec![(Action::ForceStart, ids.clone())];
+        expected.extend(moves.map(|(_, movement)| (Action::Move(movement), ids.clone())));
+        assert_eq!(*calls.borrow(), expected);
+    }
+
+    #[test]
+    fn queue_driver_sorts_the_first_column_numerically() {
+        init_testing();
+        let window = Window::new(columns::builtin(), None, WidgetStyle::Fluent).unwrap();
+        let [mut charlie, mut alpha, mut bravo] = varied_sizes();
+        alpha.queue_position = 10;
+        bravo.queue_position = 0;
+        charlie.queue_position = 1;
+        window.show_torrents(&[charlie, alpha, bravo]);
+        let driver = window.driver();
+        let rows = drive_window(&window, async move {
+            driver.click("#").await.unwrap();
+            driver.cell_texts().await.unwrap()
+        });
+        let positions: Vec<_> = rows.iter().map(|row| row[0].as_str()).collect();
+        assert_eq!(positions, ["1", "2", "11"]);
+    }
+
+    #[test]
     fn row_menu_pause_targets_eligible_selected_rows_and_closes() {
         init_testing();
         let window =
@@ -2909,7 +3788,7 @@ mod tests {
         torrents[0].status.download_rate = 8192;
         window.show_torrents(&torrents);
 
-        expected[3].text = "8.0 KiB/s".into();
+        expected[4].text = "8.0 KiB/s".into();
         assert!(
             Rc::ptr_eq(&first, &displayed_row(&window, 0).cells),
             "first row model was replaced"

@@ -3,11 +3,15 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use rusqlite::Connection;
 
-use crate::{Magnet, Paths, TorrentId};
+use crate::{
+    Magnet, Paths, QueueMove, StartMode, TorrentId,
+    queue::{self, Intent},
+};
 
 const FILE_NAME: &str = "torrentide.sqlite3";
 
@@ -32,11 +36,34 @@ const MIGRATIONS: &[&str] = &[
       paused     INTEGER NOT NULL
     ) STRICT;
 ",
+    "ALTER TABLE torrent ADD COLUMN stopped INTEGER CHECK (stopped IN (0, 1));
+     ALTER TABLE torrent ADD COLUMN forced INTEGER NOT NULL DEFAULT 0
+         CHECK (forced IN (0, 1) AND (forced = 0 OR stopped IS 0));",
+    "ALTER TABLE torrent ADD COLUMN seeding_time_ms INTEGER NOT NULL DEFAULT 0
+         CHECK (seeding_time_ms >= 0);
+     ALTER TABLE torrent ADD COLUMN goal_reached INTEGER NOT NULL DEFAULT 0
+         CHECK (goal_reached IN (0, 1));",
 ];
+
+/// Lifetime transfer and seeding totals for a torrent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TorrentProgress {
+    /// Bytes uploaded across engine sessions.
+    pub uploaded: u64,
+    /// Time spent running as a seed.
+    pub seeding_time: Duration,
+}
+
+impl TorrentProgress {
+    fn seeding_time_ms(self) -> u64 {
+        u64::try_from(self.seeding_time.as_millis()).unwrap_or(u64::MAX)
+    }
+}
 
 /// Torrentide's data about one torrent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TorrentRecord {
+    /// The v1 info hash used to match this record to an engine torrent.
     pub id: TorrentId,
     /// Lower runs first; positions can have gaps after removals.
     pub queue_position: u32,
@@ -46,6 +73,26 @@ pub struct TorrentRecord {
     pub completed_at: Option<i64>,
     /// Lifetime bytes uploaded as last saved.
     pub uploaded: u64,
+    /// Accumulated seeding time as last saved.
+    pub seeding_time: Duration,
+    /// Whether a seeding goal has already stopped this torrent.
+    pub goal_reached: bool,
+    /// User pause intent; unknown for rows not yet reconciled after upgrade.
+    pub stopped: Option<bool>,
+    /// Whether the torrent bypasses the queue limits.
+    pub forced: bool,
+}
+
+impl TorrentRecord {
+    pub(crate) fn intent(&self) -> Intent {
+        if self.forced {
+            Intent::Forced
+        } else if self.stopped == Some(false) {
+            Intent::Started
+        } else {
+            Intent::Stopped
+        }
+    }
 }
 
 /// The metadata request needed to restore a magnet the engine may not have saved.
@@ -71,25 +118,35 @@ pub struct Database {
 /// The database cannot be opened or brought to the current schema.
 #[derive(Debug, thiserror::Error)]
 pub enum DatabaseError {
+    /// The directory needed to store the database could not be created.
     #[error("cannot create {}", .path.display())]
     CreateDir {
+        /// Directory the client tried to create.
         path: PathBuf,
+        /// Filesystem error from creating the directory.
         #[source]
         source: io::Error,
     },
+    /// SQLite could not open the database or complete an operation on it.
     #[error("database {} cannot be used", .path.display())]
     Sqlite {
+        /// Database file involved in the failed operation.
         path: PathBuf,
+        /// SQLite error from the failed operation.
         #[source]
         source: rusqlite::Error,
     },
+    /// The database schema is newer than this build can use.
     #[error(
         "database {} has schema version {found}, newer than the supported {supported}",
         .path.display()
     )]
     TooNew {
+        /// Database file whose schema is too new to migrate.
         path: PathBuf,
+        /// Schema version recorded in the existing database.
         found: u32,
+        /// Latest schema version this build supports.
         supported: usize,
     },
 }
@@ -143,8 +200,13 @@ impl Database {
     /// # Errors
     ///
     /// [`DatabaseError::Sqlite`] if the database cannot be written.
-    pub fn insert_torrent(&self, id: TorrentId, added_at: i64) -> Result<bool, DatabaseError> {
-        insert_torrent(&self.connection, id, added_at).map_err(self.sqlite())
+    pub fn insert_torrent(
+        &self,
+        id: TorrentId,
+        added_at: i64,
+        mode: StartMode,
+    ) -> Result<bool, DatabaseError> {
+        insert_torrent(&self.connection, id, added_at, mode).map_err(self.sqlite())
     }
 
     /// Appends a magnet's torrent like [`Database::insert_torrent`] and saves its URI,
@@ -159,7 +221,7 @@ impl Database {
         magnet: &Magnet,
         added_at: i64,
         save_path: &str,
-        paused: bool,
+        start_mode: StartMode,
     ) -> Result<bool, DatabaseError> {
         let path = &self.path;
         let sqlite = |source| DatabaseError::Sqlite {
@@ -168,32 +230,105 @@ impl Database {
         };
         // A crash must not leave the torrent row without the URI needed to restore it.
         let transaction = self.connection.transaction().map_err(sqlite)?;
-        let inserted = insert_torrent(&transaction, magnet.id(), added_at).map_err(sqlite)?;
+        let inserted =
+            insert_torrent(&transaction, magnet.id(), added_at, start_mode).map_err(sqlite)?;
         if inserted {
-            insert_pending_magnet(&transaction, magnet, save_path, paused).map_err(sqlite)?;
+            insert_pending_magnet(&transaction, magnet, save_path, start_mode).map_err(sqlite)?;
         }
         transaction.commit().map_err(sqlite)?;
         Ok(inserted)
     }
 
-    /// Saves the magnet's paused state for restart, ignoring torrents without a pending magnet.
-    ///
-    /// # Errors
-    ///
-    /// [`DatabaseError::Sqlite`] if the database cannot be written.
-    pub fn set_pending_magnet_paused(
+    pub(crate) fn initialize_intent(
         &self,
         id: TorrentId,
-        paused: bool,
+        mode: StartMode,
     ) -> Result<(), DatabaseError> {
         self.connection
             .execute(
-                "UPDATE pending_magnet SET paused = ?2 \
-                 WHERE torrent_id = (SELECT id FROM torrent WHERE info_hash = ?1)",
-                rusqlite::params![id.info_hash(), paused],
+                "UPDATE torrent SET stopped = ?2 WHERE info_hash = ?1 AND stopped IS NULL",
+                rusqlite::params![id.info_hash(), mode == StartMode::Paused],
             )
             .map_err(self.sqlite())?;
         Ok(())
+    }
+
+    pub(crate) fn set_intent(&self, id: TorrentId, intent: Intent) -> Result<(), DatabaseError> {
+        self.connection
+            .execute(
+                "UPDATE torrent SET stopped = ?2, forced = ?3 WHERE info_hash = ?1",
+                rusqlite::params![
+                    id.info_hash(),
+                    intent == Intent::Stopped,
+                    intent == Intent::Forced
+                ],
+            )
+            .map_err(self.sqlite())?;
+        Ok(())
+    }
+
+    pub(crate) fn complete(&self, id: TorrentId, completed_at: i64) -> Result<(), DatabaseError> {
+        self.connection
+            .execute(
+                "UPDATE torrent SET completed_at = ?2 WHERE info_hash = ?1 AND completed_at IS NULL",
+                rusqlite::params![id.info_hash(), completed_at],
+            )
+            .map_err(self.sqlite())?;
+        Ok(())
+    }
+
+    pub(crate) fn stop_at_goal(
+        &self,
+        id: TorrentId,
+        progress: TorrentProgress,
+    ) -> Result<(), DatabaseError> {
+        self.connection
+            .execute(
+                "UPDATE torrent SET stopped = 1, forced = 0, goal_reached = 1,
+                    uploaded = ?2, seeding_time_ms = ?3 WHERE info_hash = ?1",
+                rusqlite::params![
+                    id.info_hash(),
+                    progress.uploaded,
+                    progress.seeding_time_ms()
+                ],
+            )
+            .map_err(self.sqlite())?;
+        Ok(())
+    }
+
+    /// Moves known IDs in queue order and writes dense positions in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError::Sqlite`] if the database cannot be read or written.
+    pub fn move_in_queue(
+        &mut self,
+        ids: &[TorrentId],
+        movement: QueueMove,
+    ) -> Result<(), DatabaseError> {
+        let transaction =
+            self.connection
+                .transaction()
+                .map_err(|source| DatabaseError::Sqlite {
+                    path: self.path.clone(),
+                    source,
+                })?;
+        let update = || -> rusqlite::Result<()> {
+            let mut select =
+                transaction.prepare("SELECT info_hash FROM torrent ORDER BY queue_position")?;
+            let mut order: Vec<_> = select
+                .query_map([], |row| row.get(0).map(TorrentId::from_info_hash))?
+                .collect::<Result<_, _>>()?;
+            queue::reorder(&mut order, ids, movement);
+            let mut write = transaction.prepare("UPDATE torrent SET queue_position = ?2 WHERE info_hash = ?1 AND queue_position != ?2")?;
+            for (position, id) in order.into_iter().enumerate() {
+                write.execute(rusqlite::params![id.info_hash(), position])?;
+            }
+            Ok(())
+        };
+        update()
+            .and_then(|()| transaction.commit())
+            .map_err(self.sqlite())
     }
 
     /// Lists the saved magnets in torrent queue order.
@@ -205,7 +340,7 @@ impl Database {
         let mut statement = self
             .connection
             .prepare(
-                "SELECT info_hash, uri, save_path, paused \
+                "SELECT info_hash, uri, save_path, coalesce(stopped, paused) \
                  FROM pending_magnet JOIN torrent ON torrent.id = pending_magnet.torrent_id \
                  ORDER BY queue_position",
             )
@@ -257,15 +392,15 @@ impl Database {
         Ok(changed > 0)
     }
 
-    /// Saves lifetime upload totals in one transaction, ignoring missing rows.
+    /// Saves lifetime transfer and seeding totals in one transaction, ignoring missing rows.
     ///
     /// # Errors
     ///
     /// [`DatabaseError::Sqlite`] if a total exceeds SQLite's signed integer range or the
     /// database cannot be written. No updates are committed on failure.
-    pub fn set_uploaded(
+    pub fn set_progress(
         &mut self,
-        totals: impl IntoIterator<Item = (TorrentId, u64)>,
+        totals: impl IntoIterator<Item = (TorrentId, TorrentProgress)>,
     ) -> Result<(), DatabaseError> {
         let path = &self.path;
         let sqlite = |source| DatabaseError::Sqlite {
@@ -275,11 +410,17 @@ impl Database {
         let transaction = self.connection.transaction().map_err(sqlite)?;
         {
             let mut statement = transaction
-                .prepare("UPDATE torrent SET uploaded = ?1 WHERE info_hash = ?2")
+                .prepare(
+                    "UPDATE torrent SET uploaded = ?2, seeding_time_ms = ?3 WHERE info_hash = ?1",
+                )
                 .map_err(sqlite)?;
-            for (id, uploaded) in totals {
+            for (id, progress) in totals {
                 statement
-                    .execute(rusqlite::params![uploaded, id.info_hash()])
+                    .execute(rusqlite::params![
+                        id.info_hash(),
+                        progress.uploaded,
+                        progress.seeding_time_ms()
+                    ])
                     .map_err(sqlite)?;
             }
         }
@@ -295,7 +436,8 @@ impl Database {
         let mut statement = self
             .connection
             .prepare(
-                "SELECT info_hash, queue_position, added_at, completed_at, uploaded \
+                "SELECT info_hash, queue_position, added_at, completed_at, uploaded, stopped, forced,
+                        seeding_time_ms, goal_reached
                  FROM torrent ORDER BY queue_position",
             )
             .map_err(self.sqlite())?;
@@ -308,6 +450,10 @@ impl Database {
                     added_at: row.get(2)?,
                     completed_at: row.get(3)?,
                     uploaded: row.get(4)?,
+                    stopped: row.get(5)?,
+                    forced: row.get(6)?,
+                    seeding_time: Duration::from_millis(row.get(7)?),
+                    goal_reached: row.get(8)?,
                 })
             })
             .map_err(self.sqlite())?;
@@ -315,13 +461,18 @@ impl Database {
     }
 }
 
-fn insert_torrent(connection: &Connection, id: TorrentId, added_at: i64) -> rusqlite::Result<bool> {
+fn insert_torrent(
+    connection: &Connection,
+    id: TorrentId,
+    added_at: i64,
+    mode: StartMode,
+) -> rusqlite::Result<bool> {
     let changed = connection.execute(
         // `WHERE true` lets SQLite parse `ON CONFLICT` after a `SELECT`.
-        "INSERT INTO torrent (info_hash, queue_position, added_at) \
-         SELECT ?1, coalesce(max(queue_position) + 1, 0), ?2 FROM torrent WHERE true \
+        "INSERT INTO torrent (info_hash, queue_position, added_at, stopped) \
+         SELECT ?1, coalesce(max(queue_position) + 1, 0), ?2, ?3 FROM torrent WHERE true \
          ON CONFLICT (info_hash) DO NOTHING",
-        rusqlite::params![id.info_hash(), added_at],
+        rusqlite::params![id.info_hash(), added_at, mode == StartMode::Paused],
     )?;
     Ok(changed > 0)
 }
@@ -330,13 +481,18 @@ fn insert_pending_magnet(
     connection: &Connection,
     magnet: &Magnet,
     save_path: &str,
-    paused: bool,
+    start_mode: StartMode,
 ) -> rusqlite::Result<bool> {
     let changed = connection.execute(
         "INSERT INTO pending_magnet (torrent_id, uri, save_path, paused) \
          SELECT id, ?2, ?3, ?4 FROM torrent WHERE info_hash = ?1 \
          ON CONFLICT (torrent_id) DO NOTHING",
-        rusqlite::params![magnet.id().info_hash(), magnet.uri(), save_path, paused],
+        rusqlite::params![
+            magnet.id().info_hash(),
+            magnet.uri(),
+            save_path,
+            start_mode == StartMode::Paused
+        ],
     )?;
     Ok(changed > 0)
 }

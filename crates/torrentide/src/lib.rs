@@ -1,15 +1,33 @@
 //! Composes the desktop window, client and engine.
 
-use std::{cell::RefCell, fmt, io, path::PathBuf, pin::Pin, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    fmt, io,
+    path::PathBuf,
+    pin::Pin,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use tokio::runtime::{Builder, Runtime};
+use tokio::task::JoinHandle;
+use torrentide_core::instance::{
+    Acquired, Argument, Instance, InstanceError, OwnerGuard, Remote, Request, Response,
+};
 use torrentide_core::logging::LevelFilter;
 use torrentide_core::{
-    AddOptions, AddSource, Client, ClientHandle, Database, DatabaseError, EngineError, Magnet,
-    Paths, Settings, SettingsFile, SettingsFileError, TorrentId, error_chain,
+    APP_NAME, AddOptions, AddSource, Client, ClientHandle, Database, DatabaseError, EngineError,
+    Magnet, Paths, Settings, SettingsFile, SettingsFileError, TorrentId, error_chain,
 };
 use torrentide_engine_rqbit::RqbitEngine;
 use torrentide_gui::{Action, Failure, Notifier, Preferences, RunError, Window, columns};
+
+mod notification;
+mod tray;
 
 /// How often the client polls for torrent status.
 const TICK: Duration = Duration::from_secs(1);
@@ -47,6 +65,47 @@ pub enum StartError {
     /// The window could not be created or connected to snapshots.
     #[error(transparent)]
     Window(#[from] RunError),
+    /// Single-instance IPC could not be initialized.
+    #[error(transparent)]
+    Instance(#[from] InstanceError),
+    /// Another instance owns this data set.
+    #[error("Torrentide is already running")]
+    AlreadyRunning,
+}
+
+/// Forwards launcher inputs and requests activation without starting a second engine or window.
+///
+/// # Errors
+///
+/// Returns an error when the owner is headless, cannot be contacted, or rejects an input.
+pub async fn forward(remote: &Remote, args: Vec<Argument>) -> Result<(), InstanceError> {
+    let added = async {
+        if args.is_empty() {
+            return Ok(());
+        }
+        let torrents = args
+            .into_iter()
+            .map(Argument::into_item)
+            .collect::<Result<_, _>>()?;
+        match remote
+            .request(Request::Add {
+                torrents,
+                start_mode: None,
+            })
+            .await?
+        {
+            Response::Added { .. } => Ok(()),
+            _ => Err(InstanceError::Unexpected),
+        }
+    }
+    .await;
+    match remote.request(Request::Show).await? {
+        Response::Ok => added,
+        Response::NoWindow => Err(InstanceError::Rejected(
+            "Torrentide is already running in torrentide-cli; stop it first".into(),
+        )),
+        _ => Err(InstanceError::Unexpected),
+    }
 }
 
 /// A desktop window and its running torrent client.
@@ -54,6 +113,9 @@ pub struct App {
     runtime: Runtime,
     handle: ClientHandle<RqbitEngine>,
     window: Rc<Window>,
+    notifications: JoinHandle<()>,
+    settings: Rc<RefCell<Settings>>,
+    owner: OwnerGuard,
 }
 
 impl fmt::Debug for App {
@@ -79,10 +141,51 @@ impl App {
     ///
     /// Panics if called from within an async runtime.
     pub fn start(
-        paths: &Paths,
+        owner: OwnerGuard,
         pickers: Pickers<impl Fn() -> PickedFiles + 'static, impl Fn() -> PickedFolder + 'static>,
         log_filter: Option<LevelFilter>,
     ) -> Result<Self, StartError> {
+        Self::start_inner(
+            owner,
+            pickers,
+            log_filter,
+            notification::show,
+            tray::available,
+        )
+    }
+
+    /// Starts the app with an injected notification sender and tray host availability.
+    ///
+    /// The sender receives the torrent name and runs off the window thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StartError`] if the application cannot start.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called from within an async runtime.
+    pub fn start_with_notifier(
+        paths: &Paths,
+        pickers: Pickers<impl Fn() -> PickedFiles + 'static, impl Fn() -> PickedFolder + 'static>,
+        log_filter: Option<LevelFilter>,
+        notify: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
+        tray_available: bool,
+    ) -> Result<Self, StartError> {
+        let Acquired::Owner(owner) = Instance::acquire(paths)? else {
+            return Err(StartError::AlreadyRunning);
+        };
+        Self::start_inner(owner, pickers, log_filter, notify, |_| tray_available)
+    }
+
+    fn start_inner(
+        mut owner: OwnerGuard,
+        pickers: Pickers<impl Fn() -> PickedFiles + 'static, impl Fn() -> PickedFolder + 'static>,
+        log_filter: Option<LevelFilter>,
+        notify: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
+        probe_tray: impl FnOnce(&Runtime) -> bool,
+    ) -> Result<Self, StartError> {
+        let paths = owner.paths();
         let settings = SettingsFile::load_logged(paths)?;
         apply_log_level(log_filter.as_ref(), settings.log.level);
         // librqbit moves disk I/O off async threads via block_in_place, which needs a multi-thread runtime.
@@ -90,8 +193,13 @@ impl App {
             .enable_all()
             .build()
             .map_err(StartError::Runtime)?;
+        let tray_available = probe_tray(&runtime);
+        if settings.behaviour.start_minimized && !tray_available {
+            tracing::info!("ignoring start minimized: no StatusNotifierItem host");
+        }
         let handle = runtime.block_on(start_client(paths, &settings))?;
-        let window = match start_window(handle.client(), &settings) {
+        let finished = handle.client().finished();
+        let window = match start_window(handle.client(), &settings, tray_available) {
             Ok(window) => window,
             Err(error) => {
                 stop_client(&runtime, handle);
@@ -99,42 +207,84 @@ impl App {
             }
         };
         let settings_file = SettingsFile::new(paths);
-        let running = Preferences::from(&settings);
+        let serving = {
+            let _runtime = runtime.enter();
+            owner.serve(handle.client().clone(), window.activator())
+        };
+        if let Err(error) = serving {
+            stop_client(&runtime, handle);
+            return Err(error.into());
+        }
+        let enabled = Arc::new(AtomicBool::new(settings.behaviour.notify_on_finish));
+        let notifications =
+            runtime.spawn(notification::follow(finished, Arc::clone(&enabled), notify));
         let settings = Rc::new(RefCell::new(settings));
-        let sort_settings = Rc::clone(&settings);
-        let sort_file = settings_file.clone();
-        window.on_sort_changed(move |sort| {
-            let mut settings = sort_settings.borrow_mut();
-            settings.table.sort = Some(sort);
-            if let Err(error) = sort_file.save(&settings) {
-                tracing::warn!(error = %error_chain(&error), "could not save table sort");
-            }
-        });
-        let layout_settings = Rc::clone(&settings);
-        let layout_file = settings_file.clone();
-        window.on_columns_changed(move |columns| {
-            let mut settings = layout_settings.borrow_mut();
-            settings.table.columns = columns;
-            if let Err(error) = layout_file.save(&settings) {
-                tracing::warn!(error = %error_chain(&error), "could not save table columns");
-            }
-        });
-        let read_settings = Rc::clone(&settings);
-        let save_settings = Rc::clone(&settings);
+        bind_window_settings(&window, &settings, &settings_file);
+        Self::configure_preferences(
+            &window,
+            Rc::clone(&settings),
+            settings_file,
+            log_filter,
+            &runtime,
+            handle.client().clone(),
+            move |value| enabled.store(value, Ordering::Relaxed),
+            pickers.folder,
+        );
+        bind_actions(
+            &window,
+            handle.client(),
+            &runtime,
+            Rc::clone(&settings),
+            pickers.files,
+        );
+        Ok(Self {
+            runtime,
+            handle,
+            window,
+            notifications,
+            settings,
+            owner,
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "wires the window to the app's settings and runtime"
+    )]
+    fn configure_preferences(
+        window: &Window,
+        settings: Rc<RefCell<Settings>>,
+        file: SettingsFile,
+        log_filter: Option<LevelFilter>,
+        runtime: &Runtime,
+        client: Client,
+        notify_changed: impl Fn(bool) + 'static,
+        pick_folder: impl Fn() -> PickedFolder + 'static,
+    ) {
+        let running = Preferences::from(&*settings.borrow());
+        let read = Rc::clone(&settings);
         let browse_executor = runtime.handle().clone();
+        let executor = runtime.handle().clone();
+        let notifier = window.notifier();
         window.configure_preferences(
             &running,
-            move || Preferences::from(&*read_settings.borrow()),
+            move || Preferences::from(&*read.borrow()),
             move |preferences| {
-                save_preferences(
-                    &save_settings,
-                    &settings_file,
-                    preferences,
-                    log_filter.as_ref(),
-                )
+                let updated = save_preferences(&settings, &file, preferences, log_filter.as_ref())?;
+                notify_changed(updated.behaviour.notify_on_finish);
+                let applied = client.apply(updated);
+                let notifier = notifier.clone();
+                executor.spawn(async move {
+                    if let Err(error) = applied.await {
+                        let error = error_chain(&error);
+                        tracing::warn!(%error, "could not apply saved engine settings");
+                        notifier.report_failure(Failure::EngineSettings, error);
+                    }
+                });
+                Ok(())
             },
             move || {
-                let picked = browse_executor.spawn((pickers.folder)());
+                let picked = browse_executor.spawn(pick_folder());
                 async move {
                     match picked.await {
                         Ok(path) => path,
@@ -146,42 +296,6 @@ impl App {
                 }
             },
         );
-        let client = handle.client().clone();
-        let executor = runtime.handle().clone();
-        let notifier = window.notifier();
-        window.on_action(move |action, ids| {
-            // The window thread must stay responsive while the client handles requests.
-            executor.spawn(apply(client.clone(), action, ids, notifier.clone()));
-        });
-        let client = handle.client().clone();
-        let executor = runtime.handle().clone();
-        let notifier = window.notifier();
-        let file_settings = Rc::clone(&settings);
-        window.on_add(move || {
-            let picked = (pickers.files)();
-            executor.spawn(add_files(
-                client.clone(),
-                picked,
-                file_settings.borrow().downloads.dir.clone(),
-                notifier.clone(),
-            ));
-        });
-        let client = handle.client().clone();
-        let executor = runtime.handle().clone();
-        let notifier = window.notifier();
-        window.on_add_magnets(move |magnets| {
-            executor.spawn(add_magnets(
-                client.clone(),
-                magnets,
-                settings.borrow().downloads.dir.clone(),
-                notifier.clone(),
-            ));
-        });
-        Ok(Self {
-            runtime,
-            handle,
-            window,
-        })
     }
 
     /// Returns the desktop window.
@@ -196,7 +310,34 @@ impl App {
         self.handle.client()
     }
 
-    /// Shows the window and runs its event loop until it closes.
+    /// Adds launcher arguments through the same handlers as the desktop add actions.
+    pub fn add_startup(&self, args: Vec<Argument>) {
+        if args.is_empty() {
+            return;
+        }
+        let client = self.client().clone();
+        let notifier = self.window.notifier();
+        let options = AddOptions::from(&self.settings.borrow().downloads);
+        self.runtime.spawn(async move {
+            for arg in args {
+                match arg {
+                    Argument::File(path) => {
+                        add_file(&client, path, options.clone(), &notifier).await;
+                    }
+                    Argument::Magnet(uri) => match uri.parse() {
+                        Ok(magnet) => add_magnet(&client, magnet, options.clone(), &notifier).await,
+                        Err(error) => {
+                            let detail = error_chain(&error);
+                            tracing::warn!(%detail, "invalid startup magnet");
+                            notifier.report_failure(Failure::AddMagnet, detail);
+                        }
+                    },
+                }
+            }
+        });
+    }
+
+    /// Runs the window's event loop until the app quits.
     ///
     /// # Errors
     ///
@@ -210,9 +351,90 @@ impl App {
     /// # Panics
     ///
     /// Panics if called from within an async runtime or if the client panicked.
-    pub fn shutdown(self) {
+    pub fn shutdown(mut self) {
+        self.runtime.block_on(self.owner.stop());
         stop_client(&self.runtime, self.handle);
+        if let Err(error) = self.runtime.block_on(self.notifications) {
+            tracing::warn!(%error, "desktop notification task did not finish");
+        }
     }
+}
+
+fn bind_window_settings(
+    window: &Window,
+    settings: &Rc<RefCell<Settings>>,
+    settings_file: &SettingsFile,
+) {
+    let sort_settings = Rc::clone(settings);
+    let sort_file = settings_file.clone();
+    window.on_sort_changed(move |sort| {
+        let mut settings = sort_settings.borrow_mut();
+        settings.table.sort = Some(sort);
+        if let Err(error) = sort_file.save(&settings) {
+            tracing::warn!(error = %error_chain(&error), "could not save table sort");
+        }
+    });
+    let layout_settings = Rc::clone(settings);
+    let layout_file = settings_file.clone();
+    window.on_columns_changed(move |columns| {
+        let mut settings = layout_settings.borrow_mut();
+        settings.table.columns = columns;
+        if let Err(error) = layout_file.save(&settings) {
+            tracing::warn!(error = %error_chain(&error), "could not save table columns");
+        }
+    });
+    window.restore_geometry(&settings.borrow().window);
+    let geometry_settings = Rc::clone(settings);
+    let geometry_file = settings_file.clone();
+    window.on_geometry_closed(move |geometry| {
+        let mut settings = geometry_settings.borrow_mut();
+        if settings.window != geometry {
+            settings.window = geometry;
+            if let Err(error) = geometry_file.save(&settings) {
+                tracing::warn!(error = %error_chain(&error), "could not save window geometry");
+            }
+        }
+    });
+}
+
+fn bind_actions(
+    window: &Window,
+    client: &Client,
+    runtime: &Runtime,
+    settings: Rc<RefCell<Settings>>,
+    pick_files: impl Fn() -> PickedFiles + 'static,
+) {
+    let action_client = client.clone();
+    let executor = runtime.handle().clone();
+    let notifier = window.notifier();
+    window.on_action(move |action, ids| {
+        // The window thread must stay responsive while the client handles requests.
+        executor.spawn(apply(action_client.clone(), action, ids, notifier.clone()));
+    });
+    let file_client = client.clone();
+    let executor = runtime.handle().clone();
+    let notifier = window.notifier();
+    let file_settings = Rc::clone(&settings);
+    window.on_add(move || {
+        let picked = pick_files();
+        executor.spawn(add_files(
+            file_client.clone(),
+            picked,
+            AddOptions::from(&file_settings.borrow().downloads),
+            notifier.clone(),
+        ));
+    });
+    let client = client.clone();
+    let executor = runtime.handle().clone();
+    let notifier = window.notifier();
+    window.on_add_magnets(move |magnets| {
+        executor.spawn(add_magnets(
+            client.clone(),
+            magnets,
+            AddOptions::from(&settings.borrow().downloads),
+            notifier.clone(),
+        ));
+    });
 }
 
 fn save_preferences(
@@ -220,18 +442,24 @@ fn save_preferences(
     file: &SettingsFile,
     preferences: Preferences,
     log_filter: Option<&LevelFilter>,
-) -> Result<(), String> {
+) -> Result<Settings, String> {
     let mut updated = settings.borrow().clone();
     updated.downloads.dir = preferences.folder;
+    updated.downloads.start_paused = preferences.start_paused;
     updated.connection.listen_port = preferences.port;
+    updated.connection.port_forwarding = preferences.port_forwarding;
     updated.bittorrent = preferences.bittorrent;
     updated.appearance.color_scheme = preferences.color_scheme;
     updated.appearance.style = preferences.style;
     updated.log.level = preferences.log_level;
+    updated.speed = preferences.speed;
+    updated.queue = preferences.queue;
+    updated.seeding = preferences.seeding;
+    updated.behaviour = preferences.behaviour;
     file.save(&updated).map_err(|error| error_chain(&error))?;
-    settings.replace(updated);
+    settings.replace(updated.clone());
     apply_log_level(log_filter, preferences.log_level);
-    Ok(())
+    Ok(updated)
 }
 
 fn apply_log_level(filter: Option<&LevelFilter>, level: torrentide_core::LogLevel) {
@@ -242,50 +470,69 @@ fn apply_log_level(filter: Option<&LevelFilter>, level: torrentide_core::LogLeve
     }
 }
 
-async fn add_files(client: Client, picked: PickedFiles, save_path: PathBuf, notifier: Notifier) {
+async fn add_files(client: Client, picked: PickedFiles, options: AddOptions, notifier: Notifier) {
     for path in picked.await {
-        let file = path.display();
-        let bytes = match tokio::fs::read(&path).await {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                let error = error_chain(&error);
-                tracing::warn!(%file, %error, "could not read torrent file");
-                notifier.report_failure(Failure::AddFile, format!("{file}: {error}"));
-                continue;
-            }
-        };
-        let options = AddOptions {
-            save_path: save_path.clone(),
-            start_paused: false,
-        };
-        if let Err(error) = client.add(AddSource::TorrentFile(bytes), options).await {
-            let error = error_chain(&error);
-            tracing::warn!(%file, %error, "could not add torrent");
-            notifier.report_failure(Failure::AddFile, format!("{file}: {error}"));
-        }
+        add_file(&client, path, options.clone(), &notifier).await;
     }
 }
 
-async fn add_magnets(client: Client, magnets: Vec<Magnet>, save_path: PathBuf, notifier: Notifier) {
-    for magnet in magnets {
-        let id = magnet.id();
-        let options = AddOptions {
-            save_path: save_path.clone(),
-            start_paused: false,
-        };
-        if let Err(error) = client.add(AddSource::Magnet(magnet), options).await {
+async fn add_file(client: &Client, path: PathBuf, options: AddOptions, notifier: &Notifier) {
+    let file = path.display();
+    let bytes = match tokio::fs::read(&path).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
             let error = error_chain(&error);
-            tracing::warn!(%id, %error, "could not add torrent");
-            notifier.report_failure(Failure::AddMagnet, format!("{id}: {error}"));
+            tracing::warn!(%file, %error, "could not read torrent file");
+            notifier.report_failure(Failure::AddFile, format!("{file}: {error}"));
+            return;
         }
+    };
+    if let Err(error) = client.add(AddSource::TorrentFile(bytes), options).await {
+        let error = error_chain(&error);
+        tracing::warn!(%file, %error, "could not add torrent");
+        notifier.report_failure(Failure::AddFile, format!("{file}: {error}"));
+    }
+}
+
+async fn add_magnets(
+    client: Client,
+    magnets: Vec<Magnet>,
+    options: AddOptions,
+    notifier: Notifier,
+) {
+    for magnet in magnets {
+        add_magnet(&client, magnet, options.clone(), &notifier).await;
+    }
+}
+
+async fn add_magnet(client: &Client, magnet: Magnet, options: AddOptions, notifier: &Notifier) {
+    let id = magnet.id();
+    if let Err(error) = client.add(AddSource::Magnet(magnet), options).await {
+        let error = error_chain(&error);
+        tracing::warn!(%id, %error, "could not add torrent");
+        notifier.report_failure(Failure::AddMagnet, format!("{id}: {error}"));
     }
 }
 
 async fn apply(client: Client, action: Action, ids: Vec<TorrentId>, notifier: Notifier) {
+    if let Action::Move(movement) = action {
+        if let Err(error) = client.move_in_queue(&ids, movement).await {
+            let error = error_chain(&error);
+            tracing::warn!(%error, "could not move torrents in queue");
+            notifier.report_failure(Failure::QueueMove, error);
+        }
+        return;
+    }
     for id in ids {
         let (result, kind, message) = match action {
             Action::Pause => (client.pause(id).await, Failure::Pause, "could not pause"),
             Action::Resume => (client.resume(id).await, Failure::Resume, "could not resume"),
+            Action::ForceStart => (
+                client.force_start(id).await,
+                Failure::ForceStart,
+                "could not force start",
+            ),
+            Action::Move(_) => unreachable!("queue moves apply to the entire selection"),
             Action::Remove(mode) => (
                 client.remove(id, mode).await,
                 Failure::Remove,
@@ -307,15 +554,23 @@ async fn start_client(
     // A database open failure must not start the engine.
     let database = Database::open(paths)?;
     let engine = RqbitEngine::start(paths, settings).await?;
-    Ok(ClientHandle::spawn(engine, database, TICK).await?)
+    Ok(ClientHandle::spawn(engine, database, TICK, settings).await?)
 }
 
-fn start_window(client: &Client, settings: &Settings) -> Result<Rc<Window>, RunError> {
+fn start_window(
+    client: &Client,
+    settings: &Settings,
+    tray_available: bool,
+) -> Result<Rc<Window>, RunError> {
     let window = Window::new(
         columns::builtin(),
         Some(&settings.table),
         settings.appearance.style,
     )?;
+    window.set_app_id(APP_NAME)?;
+    if tray_available {
+        window.connect_tray()?;
+    }
     window.follow(client.snapshot())?;
     Ok(window)
 }

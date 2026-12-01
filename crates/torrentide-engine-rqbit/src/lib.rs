@@ -4,6 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt,
     net::{Ipv6Addr, SocketAddr},
+    num::NonZeroU32,
     sync::{Arc, Mutex},
 };
 
@@ -12,11 +13,12 @@ use librqbit::{
     ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig, TorrentStats,
     TorrentStatsState,
     dht::{DhtPersistenceConfig, Id20},
+    limits::LimitsConfig,
 };
 use tokio::task::{self, JoinHandle};
 use torrentide_core::{
     AddOptions, AddSource, BoxError, Engine, EngineError, Magnet, Paths, RemoveMode, Settings,
-    TorrentId, TorrentState, TorrentStatus,
+    Speed, StartMode, TorrentId, TorrentState, TorrentStatus,
 };
 use url::Url;
 
@@ -27,7 +29,8 @@ const DHT_FILE_NAME: &str = "dht.json";
 
 /// [`Engine`] backed by a librqbit [`Session`].
 pub struct RqbitEngine {
-    session: Arc<Session>,
+    session: Option<Arc<Session>>,
+    startup: Option<(Paths, Settings)>,
     pending: Arc<Mutex<HashMap<TorrentId, Pending>>>,
 }
 
@@ -62,13 +65,13 @@ impl RqbitEngine {
     ///
     /// [`EngineError::Backend`] if librqbit cannot create or initialize the session.
     pub async fn start(paths: &Paths, settings: &Settings) -> Result<Self, EngineError> {
-        let session = Session::new_with_opts(
-            settings.downloads.dir.clone(),
-            session_options(paths, settings),
-        )
-        .await
-        .map_err(backend)?;
-        Ok(Self::new(session))
+        let session = start_session(paths, settings, rate_limits(&settings.speed))
+            .await
+            .map_err(EngineError::Backend)?;
+        Ok(Self {
+            startup: Some((paths.clone(), settings.clone())),
+            ..Self::new(session)
+        })
     }
 
     /// Stops the session and background tasks.
@@ -76,15 +79,23 @@ impl RqbitEngine {
     /// # Panics
     ///
     /// If a metadata task panicked while holding the pending map or during shutdown.
-    pub async fn stop(&self) {
+    pub async fn stop(mut self) {
+        self.stop_session().await;
+    }
+
+    async fn stop_session(&mut self) {
+        let Some(session) = self.session.take() else {
+            return;
+        };
         let tasks = {
             let mut pending = self.pending.lock().unwrap();
             let mut tasks = Vec::new();
             for entry in pending.values_mut() {
-                match entry.state {
-                    PendingState::Fetching => entry.abort_fetch(),
-                    PendingState::Adding => tasks.extend(entry.task.take()),
-                    PendingState::Paused | PendingState::Failed(_) => {}
+                if let Some(task) = entry.task.take() {
+                    if matches!(entry.state, PendingState::Fetching) {
+                        task.abort();
+                    }
+                    tasks.push(task);
                 }
             }
             tasks
@@ -93,26 +104,36 @@ impl RqbitEngine {
             wait_for_task(task).await;
         }
         self.pending.lock().unwrap().clear();
-        self.session.stop().await;
+        session.stop().await;
     }
 
-    /// Wraps an existing session without any pending magnets.
+    /// Wraps an existing session without any pending magnets or restart configuration.
     #[must_use]
     pub fn new(session: Arc<Session>) -> Self {
         Self {
-            session,
+            session: Some(session),
+            startup: None,
             pending: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    fn torrent(&self, id: TorrentId) -> Result<Arc<ManagedTorrent>, EngineError> {
-        self.session
+    fn session(&self) -> Result<&Arc<Session>, EngineError> {
+        self.session.as_ref().ok_or(EngineError::Stopped)
+    }
+
+    fn torrent(session: &Session, id: TorrentId) -> Result<Arc<ManagedTorrent>, EngineError> {
+        session
             .get(Id20::new(id.info_hash()).into())
             .ok_or(EngineError::UnknownTorrent(id))
     }
 
-    fn spawn_fetch(&self, magnet: &Magnet, output_folder: &str) -> JoinHandle<()> {
-        let session = Arc::clone(&self.session);
+    fn spawn_fetch(
+        &self,
+        session: &Arc<Session>,
+        magnet: &Magnet,
+        output_folder: &str,
+    ) -> JoinHandle<()> {
+        let session = Arc::clone(session);
         let pending = Arc::clone(&self.pending);
         let id = magnet.id();
         let uri = canonical_uri(magnet);
@@ -172,7 +193,7 @@ impl RqbitEngine {
                     Some(AddTorrentOptions {
                         // Resolved magnet metadata has no announce list.
                         trackers,
-                        ..add_options(&output_folder, false, Some(initial_peers))
+                        ..add_options(&output_folder, StartMode::Running, Some(initial_peers))
                     }),
                 )
                 .await;
@@ -199,6 +220,35 @@ impl fmt::Debug for RqbitEngine {
     }
 }
 
+async fn start_session(
+    paths: &Paths,
+    settings: &Settings,
+    ratelimits: LimitsConfig,
+) -> Result<Arc<Session>, BoxError> {
+    let mut options = session_options(paths, settings);
+    options.ratelimits = ratelimits;
+    // A failed constructor can already have spawned tasks holding the session alive.
+    let guard = options
+        .cancellation_token
+        .get_or_insert_default()
+        .clone()
+        .drop_guard();
+    let session = Session::new_with_opts(settings.downloads.dir.clone(), options).await?;
+    guard.disarm();
+    Ok(session)
+}
+
+fn rate_limits(speed: &Speed) -> LimitsConfig {
+    fn bytes_per_second(limit: NonZeroU32) -> NonZeroU32 {
+        // Keep larger values finite when librqbit cannot represent them exactly.
+        limit.saturating_mul(NonZeroU32::new(1024).expect("a kibibyte is nonzero"))
+    }
+    LimitsConfig {
+        download_bps: speed.download_limit.map(bytes_per_second),
+        upload_bps: speed.upload_limit.map(bytes_per_second),
+    }
+}
+
 /// librqbit options for `settings`; every file the session writes lives under `paths`.
 fn session_options(paths: &Paths, settings: &Settings) -> SessionOptions {
     // librqbit's defaults would put both files in rqbit's own folders, outside `paths`.
@@ -216,6 +266,7 @@ fn session_options(paths: &Paths, settings: &Settings) -> SessionOptions {
         }),
         listen: Some(ListenerOptions {
             listen_addr: (Ipv6Addr::UNSPECIFIED, settings.connection.listen_port.get()).into(),
+            enable_upnp_port_forwarding: settings.connection.port_forwarding,
             ..ListenerOptions::default()
         }),
         dht: settings.bittorrent.dht.then_some(dht),
@@ -244,6 +295,7 @@ fn status(torrent: &ManagedTorrent) -> TorrentStatus {
             .as_ref()
             .map_or(0, |live| live.upload_speed.as_bytes()),
         session_uploaded: stats.uploaded_bytes,
+        session_downloaded: torrent.live().map_or(0, |live| live.get_downloaded_bytes()),
         state: torrent_state(stats),
     }
 }
@@ -271,11 +323,11 @@ async fn wait_for_task(task: JoinHandle<()>) {
 
 fn add_options(
     output_folder: &str,
-    paused: bool,
+    start_mode: StartMode,
     initial_peers: Option<Vec<SocketAddr>>,
 ) -> AddTorrentOptions {
     AddTorrentOptions {
-        paused,
+        paused: start_mode == StartMode::Paused,
         output_folder: Some(output_folder.to_owned()),
         // Reuse verified files as librqbit does on restore (session_persistence/mod.rs:61).
         overwrite: true,
@@ -304,7 +356,51 @@ fn canonical_uri(magnet: &Magnet) -> String {
 }
 
 impl Engine for RqbitEngine {
+    fn set_rate_limits(&self, limits: &Speed) -> Result<(), EngineError> {
+        let rates = &self.session()?.ratelimits;
+        let limits = rate_limits(limits);
+        if rates.get_download_bps() != limits.download_bps {
+            rates.set_download_bps(limits.download_bps);
+        }
+        if rates.get_upload_bps() != limits.upload_bps {
+            rates.set_upload_bps(limits.upload_bps);
+        }
+        Ok(())
+    }
+
+    fn needs_restart(&self, settings: &Settings) -> bool {
+        self.startup.as_ref().is_some_and(|(_, running)| {
+            settings.connection != running.connection || settings.bittorrent != running.bittorrent
+        })
+    }
+
+    async fn reconfigure(&mut self, settings: &Settings) -> Result<(), EngineError> {
+        let limits = self.session()?.ratelimits.get_config();
+        if self.startup.is_none() {
+            return Err(backend("a session created externally cannot be restarted"));
+        }
+        self.stop_session().await;
+        let Some((paths, previous)) = &mut self.startup else {
+            return Err(EngineError::Stopped);
+        };
+        match start_session(paths, settings, limits).await {
+            Ok(session) => {
+                self.session = Some(session);
+                *previous = settings.clone();
+                Ok(())
+            }
+            Err(source) => match start_session(paths, previous, limits).await {
+                Ok(session) => {
+                    self.session = Some(session);
+                    Err(EngineError::Backend(source))
+                }
+                Err(rollback) => Err(EngineError::RestartFailed { source, rollback }),
+            },
+        }
+    }
+
     fn torrent_id(&self, source: &AddSource) -> Result<TorrentId, EngineError> {
+        self.session()?;
         match source {
             AddSource::TorrentFile(bytes) => {
                 let torrent = librqbit::torrent_from_bytes(bytes).map_err(backend)?;
@@ -315,6 +411,7 @@ impl Engine for RqbitEngine {
     }
 
     async fn add(&self, source: AddSource, options: AddOptions) -> Result<TorrentId, EngineError> {
+        let session = self.session()?;
         let output_folder = options.save_path.to_str().ok_or_else(|| {
             backend(format!(
                 "librqbit needs a UTF-8 save path: {}",
@@ -326,7 +423,7 @@ impl Engine for RqbitEngine {
             AddSource::Magnet(magnet) => {
                 let id = magnet.id();
                 let mut pending = self.pending.lock().unwrap();
-                if pending.contains_key(&id) || self.torrent(id).is_ok() {
+                if pending.contains_key(&id) || Self::torrent(session, id).is_ok() {
                     return Err(EngineError::AlreadyAdded(id));
                 }
                 let mut entry = Pending {
@@ -336,19 +433,19 @@ impl Engine for RqbitEngine {
                     state: PendingState::Paused,
                     task: None,
                 };
-                if !options.start_paused {
-                    entry.task = Some(self.spawn_fetch(&entry.magnet, &entry.output_folder));
+                if options.start_mode == StartMode::Running {
+                    entry.task =
+                        Some(self.spawn_fetch(session, &entry.magnet, &entry.output_folder));
                     entry.state = PendingState::Fetching;
                 }
                 pending.insert(id, entry);
                 return Ok(id);
             }
         };
-        let response = self
-            .session
+        let response = session
             .add_torrent(
                 AddTorrent::from_bytes(bytes),
-                Some(add_options(output_folder, options.start_paused, None)),
+                Some(add_options(output_folder, options.start_mode, None)),
             )
             .await
             .map_err(backend)?;
@@ -362,6 +459,7 @@ impl Engine for RqbitEngine {
     }
 
     async fn pause(&self, id: TorrentId) -> Result<(), EngineError> {
+        let session = self.session()?;
         let adding = {
             let mut pending = self.pending.lock().unwrap();
             match pending.get_mut(&id) {
@@ -381,22 +479,24 @@ impl Engine for RqbitEngine {
         if let Some(task) = adding {
             wait_for_task(task).await;
         }
-        let torrent = self.torrent(id)?;
+        let torrent = Self::torrent(session, id)?;
         // librqbit rejects pausing twice. `is_paused` is the requested state, so it also
         // covers a check that will pause when it finishes.
         if torrent.is_paused() {
             return Ok(());
         }
-        self.session.pause(&torrent).await.map_err(backend)
+        session.pause(&torrent).await.map_err(backend)
     }
 
     async fn resume(&self, id: TorrentId) -> Result<(), EngineError> {
+        let session = self.session()?;
         {
             let mut pending = self.pending.lock().unwrap();
             if let Some(entry) = pending.get_mut(&id) {
                 match entry.state {
                     PendingState::Paused | PendingState::Failed(_) => {
-                        entry.task = Some(self.spawn_fetch(&entry.magnet, &entry.output_folder));
+                        entry.task =
+                            Some(self.spawn_fetch(session, &entry.magnet, &entry.output_folder));
                         entry.state = PendingState::Fetching;
                     }
                     PendingState::Fetching | PendingState::Adding => {}
@@ -404,15 +504,16 @@ impl Engine for RqbitEngine {
                 return Ok(());
             }
         }
-        let torrent = self.torrent(id)?;
+        let torrent = Self::torrent(session, id)?;
         // librqbit rejects resuming a live torrent.
         if matches!(torrent.stats().state, TorrentStatsState::Live) {
             return Ok(());
         }
-        self.session.unpause(&torrent).await.map_err(backend)
+        session.unpause(&torrent).await.map_err(backend)
     }
 
     async fn remove(&self, id: TorrentId, mode: RemoveMode) -> Result<(), EngineError> {
+        let session = self.session()?;
         let adding = {
             let mut pending = self.pending.lock().unwrap();
             match pending.get_mut(&id) {
@@ -433,16 +534,19 @@ impl Engine for RqbitEngine {
             wait_for_task(task).await;
         }
         // librqbit reports an unknown torrent only as an untyped error, so look it up first.
-        let torrent = self.torrent(id)?;
-        self.session
+        let torrent = Self::torrent(session, id)?;
+        session
             .delete(torrent.id().into(), mode == RemoveMode::DeleteFiles)
             .await
             .map_err(backend)
     }
 
     fn snapshot(&self) -> Vec<TorrentStatus> {
+        let Some(session) = &self.session else {
+            return Vec::new();
+        };
         let pending = self.pending.lock().unwrap();
-        self.session.with_torrents(|torrents| {
+        session.with_torrents(|torrents| {
             let mut unmatched: HashMap<_, _> = pending.iter().collect();
             let mut statuses: Vec<_> = torrents
                 .map(|(_, torrent)| {
@@ -459,6 +563,7 @@ impl Engine for RqbitEngine {
                 download_rate: 0,
                 upload_rate: 0,
                 session_uploaded: 0,
+                session_downloaded: 0,
                 state: match &entry.state {
                     PendingState::Fetching | PendingState::Adding => TorrentState::FetchingMetadata,
                     PendingState::Paused => TorrentState::Paused,
@@ -467,6 +572,12 @@ impl Engine for RqbitEngine {
             }));
             statuses
         })
+    }
+
+    fn checking_paused(&self, id: TorrentId) -> bool {
+        self.session()
+            .and_then(|session| Self::torrent(session, id))
+            .is_ok_and(|torrent| torrent.is_paused())
     }
 }
 
@@ -570,5 +681,52 @@ mod tests {
                 .dht
                 .is_some()
         );
+    }
+
+    #[test]
+    fn upnp_follows_the_setting() {
+        let paths = Paths::portable(Path::new("/portable/torrentide"));
+        let mut settings = settings(&paths, false);
+        for enabled in [false, true] {
+            settings.connection.port_forwarding = enabled;
+            assert_eq!(
+                session_options(&paths, &settings)
+                    .listen
+                    .unwrap()
+                    .enable_upnp_port_forwarding,
+                enabled
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reconfigure_carries_live_limits_instead_of_reloading_saved_values() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::portable(root.path());
+        let listener = std::net::TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0)).unwrap();
+        let mut settings = settings(&paths, false);
+        settings.connection.listen_port = listener.local_addr().unwrap().port().try_into().unwrap();
+        settings.connection.port_forwarding = false;
+        settings.bittorrent.lsd = false;
+        settings.speed.download_limit = NonZeroU32::new(100);
+        drop(listener);
+        let mut engine = RqbitEngine::start(&paths, &settings).await.unwrap();
+        let limits = &engine.session().unwrap().ratelimits;
+        assert_eq!(limits.get_download_bps(), NonZeroU32::new(102_400));
+        assert_eq!(limits.get_upload_bps(), None);
+
+        engine
+            .set_rate_limits(&Speed {
+                download_limit: None,
+                upload_limit: NonZeroU32::new(300),
+            })
+            .unwrap();
+        let before = engine.session().unwrap().ratelimits.get_config();
+        assert_eq!(before.download_bps, None);
+        assert_eq!(before.upload_bps, NonZeroU32::new(307_200));
+
+        engine.reconfigure(&settings).await.unwrap();
+        assert_eq!(engine.session().unwrap().ratelimits.get_config(), before);
+        engine.stop().await;
     }
 }

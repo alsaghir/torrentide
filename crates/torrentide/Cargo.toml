@@ -12,13 +12,17 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+notify-rust.workspace = true
 rfd.workspace = true
 torrentide-core.workspace = true
 torrentide-gui.workspace = true
 torrentide-engine-rqbit.workspace = true
-tokio = { workspace = true, features = ["fs", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["fs", "rt-multi-thread", "time"] }
 tracing.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { workspace = true, features = ["async-io"] }
 
 [lints]
 workspace = true

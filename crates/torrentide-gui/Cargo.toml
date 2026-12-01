@@ -12,7 +12,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-slint.workspace = true
+slint = { workspace = true, features = ["unstable-winit-030"] }
 thiserror.workspace = true
 torrentide-core.workspace = true
 tokio = { workspace = true, features = ["sync"] }

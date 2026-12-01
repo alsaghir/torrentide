@@ -38,6 +38,12 @@ pub(crate) enum Navigation {
 }
 
 impl Selection {
+    pub(crate) fn clear(&mut self) {
+        // Keep the keyboard position so the next arrow moves from the current row.
+        self.selected.clear();
+        self.anchor = None;
+    }
+
     pub(crate) fn click(&mut self, rows: &[TorrentId], index: usize, mode: ClickMode) {
         let Some(&id) = rows.get(index) else {
             return;
@@ -188,6 +194,23 @@ mod tests {
 
         selection.click(&ROWS, 1, ClickMode::Extend);
         assert_eq!(selected(&selection), ROWS[1..=2]);
+    }
+
+    #[test]
+    fn clear_removes_selection_and_anchor() {
+        let mut selection = Selection::default();
+        selection.click(&ROWS, 0, ClickMode::Replace);
+        selection.click(&ROWS, 1, ClickMode::Extend);
+
+        selection.clear();
+        assert_eq!(selected(&selection), []);
+        assert_eq!(
+            selection.navigate(&ROWS, Navigation::Down(1), true),
+            Some(2)
+        );
+        assert_eq!(selected(&selection), [ROWS[2]]);
+        selection.navigate(&ROWS, Navigation::Down(1), true);
+        assert_eq!(selected(&selection), ROWS[2..]);
     }
 
     #[test]

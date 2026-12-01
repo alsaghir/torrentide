@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
 
 use tempfile::TempDir;
-use torrentide_core::{Database, Paths, Settings, SettingsFile, TorrentId, logging};
+use torrentide_core::{Database, Paths, Settings, SettingsFile, StartMode, TorrentId, logging};
 
 fn cli(root: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_torrentide-cli"))
@@ -111,12 +111,20 @@ fn list_prints_rows_in_queue_order() {
     let database = Database::open(&Paths::portable(root.path())).expect("open database");
     assert!(
         database
-            .insert_torrent(TorrentId::from_info_hash([0xbb; 20]), 200)
+            .insert_torrent(
+                TorrentId::from_info_hash([0xbb; 20]),
+                200,
+                StartMode::Paused
+            )
             .unwrap()
     );
     assert!(
         database
-            .insert_torrent(TorrentId::from_info_hash([0xaa; 20]), 100)
+            .insert_torrent(
+                TorrentId::from_info_hash([0xaa; 20]),
+                100,
+                StartMode::Paused
+            )
             .unwrap()
     );
     drop(database);
@@ -218,15 +226,18 @@ mod unix {
     use std::fs;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
     use std::num::NonZeroU16;
-    use std::process::{Child, ExitStatus};
+    use std::path::Path;
+    use std::process::{Child, ExitStatus, Output};
     use std::thread;
     use std::time::{Duration, Instant};
 
     use nix::sys::signal::{Signal, kill};
     use nix::unistd::Pid;
-    use torrentide_testkit::{PAYLOAD_NAME, payload_torrent, seed};
+    use torrentide_testkit::{PAYLOAD_NAME, connect_peer, payload_torrent};
 
-    use super::{add_running, root_with, spawn_run, wait_for_snapshot};
+    use super::{
+        add, add_running, cli, root, root_with, spawn_run, stdout, torrent_file, wait_for_snapshot,
+    };
 
     /// A port nothing listens on right now, on the address the engine binds.
     fn free_port() -> NonZeroU16 {
@@ -251,6 +262,60 @@ mod unix {
         }
     }
 
+    fn list_after_checking(root: &Path) -> Output {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let listed = cli(root, &["list"]);
+            if !String::from_utf8_lossy(&listed.stdout).contains("\tchecking\t")
+                || Instant::now() >= deadline
+            {
+                return listed;
+            }
+        }
+    }
+
+    #[test]
+    fn instance_cli_routes_commands_to_running_owner() {
+        let root = root_with(|settings| settings.connection.listen_port = free_port());
+        let file = torrent_file(root.path());
+        let (mut owner, mut lines) = spawn_run(root.path());
+        assert_eq!(lines.next().expect("initial snapshot").unwrap(), "");
+        let second = cli(root.path(), &["run"]);
+        let added = add(root.path(), &file);
+        let id = String::from_utf8_lossy(&added.stdout);
+        let id = id.trim_end();
+        let paused = list_after_checking(root.path());
+        let resumed = cli(root.path(), &["resume", id]);
+        let running = list_after_checking(root.path());
+        let paused_again = cli(root.path(), &["pause", id]);
+        let listed = cli(root.path(), &["list"]);
+        terminate(&owner);
+        assert!(exit_status_within(&mut owner, Duration::from_secs(5)).success());
+        let snapshots: Vec<_> = lines.collect::<std::io::Result<_>>().unwrap();
+
+        assert!(!second.status.success());
+        assert!(String::from_utf8_lossy(&second.stderr).contains("Torrentide is already running"));
+        assert!(added.status.success(), "{added:?}");
+        assert_eq!(id.len(), 40);
+        assert!(
+            snapshots.contains(&format!("{id}\tpaused")),
+            "{snapshots:?}"
+        );
+        assert_eq!(stdout(paused), format!("0\t{id}\tpaused\t0.0%\ta\n"));
+        assert_eq!(stdout(resumed), "");
+        assert_eq!(stdout(running), format!("0\t{id}\trunning\t0.0%\ta\n"));
+        assert_eq!(stdout(paused_again), "");
+        assert_eq!(stdout(listed), format!("0\t{id}\tpaused\t0.0%\ta\n"));
+    }
+
+    #[test]
+    fn instance_cli_pause_requires_running_owner() {
+        let root = root();
+        let output = cli(root.path(), &["pause", &"ab".repeat(20)]);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("needs a running Torrentide"));
+    }
+
     #[test]
     fn run_downloads_stops_on_sigterm_and_resumes() {
         // Drives the seeder in the background while the test blocks on the CLI process.
@@ -267,7 +332,7 @@ mod unix {
         let (mut run, mut lines) = spawn_run(root.path());
         wait_for_snapshot(&mut lines, &running);
         let peer = SocketAddr::from((Ipv4Addr::LOCALHOST, port.get()));
-        let _seeder = runtime.block_on(seed(seed_dir.path(), &torrent, peer));
+        let _seeder = runtime.block_on(connect_peer(seed_dir.path(), &torrent, peer));
         let downloaded = root.path().join("downloads").join(PAYLOAD_NAME);
         let deadline = Instant::now() + Duration::from_secs(60);
         while fs::read(&downloaded).ok().as_ref() != Some(&content) {

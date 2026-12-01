@@ -1,7 +1,10 @@
-use std::cmp::Ordering;
+//! Integration tests for torrent table values, sorting, and saved column layouts.
+
+use std::{cmp::Ordering, time::Duration};
 
 use torrentide_core::{
-    ColumnLayout, SortDirection, Table, TableSort, Torrent, TorrentId, TorrentState, TorrentStatus,
+    ColumnLayout, ShareRatio, SortDirection, Table, TableSort, Torrent, TorrentId, TorrentState,
+    TorrentStatus,
 };
 use torrentide_gui::columns::{
     self, Activity, Align, CellKind, CellValue, ColumnId, Sort, TableLayout,
@@ -18,8 +21,12 @@ fn torrent() -> Torrent {
             download_rate: 4096,
             upload_rate: 256,
             session_uploaded: 1024,
+            session_downloaded: 0,
         },
         uploaded: 2560,
+        ratio: ShareRatio::new(2560, 2048),
+        seeding_time: Duration::from_secs(90),
+        queue_position: 0,
     }
 }
 
@@ -50,12 +57,14 @@ fn builtin_columns_have_distinct_keys_and_match_header_order() {
     assert_eq!(
         metadata,
         [
+            ("queue_position", End, Text, 32),
             ("name", Start, Text, 80),
             ("size", End, Text, 50),
             ("progress", Start, Progress, 60),
             ("download_rate", End, Text, 50),
             ("upload_rate", End, Text, 50),
             ("ratio", End, Text, 40),
+            ("seeding_time", End, Text, 65),
             ("state", Start, Text, 60),
         ]
     );
@@ -65,12 +74,14 @@ fn builtin_columns_have_distinct_keys_and_match_header_order() {
 fn builtin_values_are_typed_and_ratio_uses_lifetime_uploads() {
     let torrent = torrent();
     let expected = [
+        CellValue::Position(1),
         CellValue::Text("Example".into()),
         CellValue::Bytes(2048),
         CellValue::Progress(0.5),
         CellValue::Rate(4096),
         CellValue::Rate(256),
-        CellValue::Ratio(Some(1.25)),
+        CellValue::Ratio(ShareRatio::new(5, 4)),
+        CellValue::Duration(Duration::from_secs(90)),
         CellValue::State(Activity::Downloading),
     ];
     let columns = columns::builtin();
@@ -90,6 +101,7 @@ fn missing_metadata_uses_hash_and_has_no_ratio_or_progress() {
     let mut torrent = torrent();
     torrent.status.name = None;
     torrent.status.size = 0;
+    torrent.ratio = None;
     let expected = [
         (ColumnId::NAME, CellValue::Text("ab".repeat(20))),
         (ColumnId::RATIO, CellValue::Ratio(None)),
@@ -116,6 +128,7 @@ fn activity_reflects_engine_state_and_completion() {
         ),
         (TorrentState::Checking, 2, 1, Activity::Checking, "Checking"),
         (TorrentState::Paused, 2, 2, Activity::Paused, "Paused"),
+        (TorrentState::Queued, 2, 1, Activity::Queued, "Queued"),
         (
             TorrentState::Failed("disk full".into()),
             2,
@@ -165,9 +178,13 @@ fn formats_cell_values_for_display() {
         (CellValue::Bytes(1 << 50), "1024.0 TiB"),
         (CellValue::Rate(0), ""),
         (CellValue::Rate(3 << 19), "1.5 MiB/s"),
-        (CellValue::Ratio(Some(0.0)), "0.00"),
-        (CellValue::Ratio(Some(1.25)), "1.25"),
+        (CellValue::Ratio(ShareRatio::new(0, 1)), "0.00"),
+        (CellValue::Ratio(ShareRatio::new(5, 4)), "1.25"),
         (CellValue::Ratio(None), "—"),
+        (CellValue::Duration(Duration::ZERO), "0s"),
+        (CellValue::Duration(Duration::from_secs(90)), "1m 30s"),
+        (CellValue::Duration(Duration::from_mins(65)), "1h 5m"),
+        (CellValue::Duration(Duration::from_hours(25)), "1d 1h"),
         (CellValue::Progress(-0.2), "0.0%"),
         (CellValue::Progress(0.5), "50.0%"),
         (CellValue::Progress(0.99999), "99.9%"),
@@ -202,8 +219,8 @@ fn orders_numbers_activities_and_mixed_variants() {
         CellValue::Rate(999),
         CellValue::Rate(1024),
         CellValue::Ratio(None),
-        CellValue::Ratio(Some(-0.0)),
-        CellValue::Ratio(Some(0.0)),
+        CellValue::Ratio(ShareRatio::new(0, 1)),
+        CellValue::Ratio(ShareRatio::new(1, 1000)),
         CellValue::Progress(0.9),
         CellValue::Progress(1.0),
         CellValue::State(Activity::FetchingMetadata),
@@ -212,6 +229,8 @@ fn orders_numbers_activities_and_mixed_variants() {
         CellValue::State(Activity::Seeding),
         CellValue::State(Activity::Paused),
         CellValue::State(Activity::Failed),
+        CellValue::Duration(Duration::from_secs(59)),
+        CellValue::Duration(Duration::from_secs(60)),
     ];
     for pair in ascending.windows(2) {
         assert_eq!(pair[0].compare(&pair[1]), Ordering::Less, "{pair:?}");
@@ -230,12 +249,14 @@ fn first_run_shows_builtin_columns_at_their_default_widths() {
     assert_eq!(
         entries,
         [
+            (ColumnId::QUEUE_POSITION, 48.0, true),
             (ColumnId::NAME, 300.0, true),
             (ColumnId::SIZE, 90.0, true),
             (ColumnId::PROGRESS, 160.0, true),
             (ColumnId::DOWNLOAD_RATE, 90.0, true),
             (ColumnId::UPLOAD_RATE, 90.0, true),
-            (ColumnId::RATIO, 70.0, true),
+            (ColumnId::RATIO, 70.0, false),
+            (ColumnId::SEEDING_TIME, 105.0, false),
             (ColumnId::STATE, 100.0, true),
         ]
     );
@@ -317,8 +338,10 @@ fn saved_columns_drop_unknowns_append_defaults_clamp_width_and_show_name() {
     assert_eq!(layout.columns[1].id, ColumnId::NAME);
     assert_eq!(
         layout.columns[1].width.to_bits(),
-        f32::from(columns[0].min_width).to_bits()
+        f32::from(columns[1].min_width).to_bits()
     );
     assert!(layout.columns[1].visible);
-    assert_eq!(layout.columns[2..], TableLayout::new(&columns).columns[2..]);
+    let mut defaults = TableLayout::new(&columns).columns;
+    defaults.retain(|entry| !matches!(entry.id, ColumnId::NAME | ColumnId::SIZE));
+    assert_eq!(layout.columns[2..], defaults);
 }

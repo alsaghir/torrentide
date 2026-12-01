@@ -14,6 +14,7 @@ use librqbit::{
 const PIECE_LENGTH: u32 = 32 * 1024;
 // Not a multiple of the piece length, so the short last piece is covered too.
 const PAYLOAD_LENGTH: usize = 10 * PIECE_LENGTH as usize + 123;
+/// Filename shared by the generated single-file torrent and its downloaded payload.
 pub const PAYLOAD_NAME: &str = "payload.bin";
 
 /// A session with no DHT, LSD or listener unless given: it reaches only peers it is told about.
@@ -59,17 +60,18 @@ pub async fn payload_torrent(dir: &Path) -> (Vec<u8>, CreateTorrentResult) {
     (content, torrent)
 }
 
-/// Seeds `torrent`, whose data is already in its output folder, to `peer`; the seeder dials out
-/// and does not listen.
-///
-/// Returns once the torrent is added; it reaches `peer` after its hash check passes.
+/// Dials a loopback peer to seed or download a torrent, depending on which files are in `dir`.
 ///
 /// # Panics
 ///
 /// If the session cannot start or the torrent cannot be added.
-pub async fn seed(dir: &Path, torrent: &CreateTorrentResult, peer: SocketAddr) -> Arc<Session> {
+pub async fn connect_peer(
+    dir: &Path,
+    torrent: &CreateTorrentResult,
+    peer: SocketAddr,
+) -> Arc<Session> {
     let session = isolated_session(dir, None).await;
-    add_seed(&session, torrent, Some(vec![peer])).await;
+    add_payload(&session, dir, torrent, Some(vec![peer])).await;
     session
 }
 
@@ -91,7 +93,7 @@ pub async fn listening_seed(
         }),
     )
     .await;
-    add_seed(&session, torrent, None)
+    add_payload(&session, dir, torrent, None)
         .await
         .wait_until_completed()
         .await
@@ -100,8 +102,9 @@ pub async fn listening_seed(
     (session, addr)
 }
 
-async fn add_seed(
+async fn add_payload(
     session: &Arc<Session>,
+    dir: &Path,
     torrent: &CreateTorrentResult,
     initial_peers: Option<Vec<SocketAddr>>,
 ) -> Arc<ManagedTorrent> {
@@ -109,20 +112,14 @@ async fn add_seed(
         .add_torrent(
             AddTorrent::from_bytes(torrent.as_bytes().expect("torrent serialises")),
             Some(AddTorrentOptions {
-                output_folder: Some(
-                    torrent
-                        .output_folder
-                        .to_str()
-                        .expect("UTF-8 output folder")
-                        .to_owned(),
-                ),
+                output_folder: Some(dir.to_str().expect("UTF-8 output folder").to_owned()),
                 overwrite: true,
                 initial_peers,
                 ..AddTorrentOptions::default()
             }),
         )
         .await
-        .expect("seeding starts")
+        .expect("payload torrent starts")
         .into_handle()
-        .expect("seeder torrent is managed")
+        .expect("payload torrent is managed")
 }

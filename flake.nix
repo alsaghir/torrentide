@@ -20,7 +20,8 @@
     let
       inherit (nixpkgs) lib;
 
-      name = (lib.importTOML ./crates/torrentide/Cargo.toml).package.name;
+      app = (lib.importTOML ./crates/torrentide/Cargo.toml).package;
+      inherit (app) name description;
       systems = [
         "x86_64-linux"
         "aarch64-linux"
@@ -44,8 +45,10 @@
             root = ./.;
             fileset = lib.fileset.unions [
               (craneLib.fileset.commonCargoSources ./.)
-              # slint-build reads UI sources at build time, outside crane's default Cargo fileset.
-              (lib.fileset.fileFilter (file: file.hasExt "slint" || file.name == "slint-project.json") ./.)
+              # slint-build reads UI sources and images outside crane's default Cargo fileset.
+              (lib.fileset.fileFilter (
+                file: file.hasExt "slint" || file.hasExt "svg" || file.name == "slint-project.json"
+              ) ./.)
             ];
           };
           nixSrc = lib.fileset.toSource {
@@ -87,7 +90,58 @@
           };
           cargoArtifacts = craneLib.buildDepsOnly commonArgs;
 
+          package = craneLib.buildPackage (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              # Tests run as the `nextest` check.
+              doCheck = false;
+              nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ pkgs.copyDesktopItems ];
+              desktopItems = [
+                (pkgs.makeDesktopItem {
+                  inherit name;
+                  desktopName = "Torrentide";
+                  genericName = "BitTorrent Client";
+                  comment = description;
+                  exec = "${name} %U";
+                  icon = name;
+                  categories = [
+                    "Network"
+                    "FileTransfer"
+                    "P2P"
+                  ];
+                  mimeTypes = [
+                    "application/x-bittorrent"
+                    "x-scheme-handler/magnet"
+                  ];
+                  keywords = [
+                    "torrent"
+                    "magnet"
+                  ];
+                  startupWMClass = name;
+                })
+              ];
+              postInstall = ''
+                install -Dm644 assets/${name}.svg $out/share/icons/hicolor/scalable/apps/${name}.svg
+              '';
+              # winit and glutin dlopen their libraries; an rpath finds them without a wrapper
+              # whose LD_LIBRARY_PATH would leak into child processes.
+              postFixup = ''
+                patchelf --add-rpath ${lib.makeLibraryPath guiRuntimeLibs} $out/bin/${name}
+              '';
+              meta = {
+                inherit description;
+                homepage = workspace.repository;
+                license = lib.getLicenseFromSpdxId workspace.license;
+                mainProgram = name;
+                platforms = systems;
+              };
+            }
+          );
+
           checks = {
+            # Builds the installable app, so its desktop entry, icon and rpath are checked too.
+            inherit package;
             fmt = craneLib.cargoFmt { inherit (commonArgs) src pname version; };
             clippy = craneLib.cargoClippy (
               commonArgs
@@ -132,6 +186,7 @@
         in
         {
           inherit checks;
+          packages.default = package;
           # `checks` pulls in every check's build inputs (toolchain, cargo-nextest) without re-listing them.
           devShells.default =
             let
@@ -156,6 +211,7 @@
     in
     {
       checks = lib.mapAttrs (_: outputs: outputs.checks) bySystem;
+      packages = lib.mapAttrs (_: outputs: outputs.packages) bySystem;
       devShells = lib.mapAttrs (_: outputs: outputs.devShells) bySystem;
       formatter = lib.mapAttrs (_: outputs: outputs.formatter) bySystem;
     };

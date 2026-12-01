@@ -2,7 +2,12 @@
 
 mod file;
 
-use std::{num::NonZeroU16, path::PathBuf};
+use std::{
+    fmt,
+    num::{NonZeroU16, NonZeroU32},
+    path::PathBuf,
+    str::FromStr,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -16,8 +21,11 @@ const VERSION_KEY: &str = "version";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
+    /// Save location and initial activity for newly added torrents.
     pub downloads: Downloads,
+    /// Incoming peer listener and automatic port mapping preferences.
     pub connection: Connection,
+    /// Peer discovery mechanisms to use in addition to trackers.
     pub bittorrent: BitTorrent,
     /// Presentation preferences that can be absent from older settings files.
     #[serde(default, skip_serializing_if = "Table::is_empty")]
@@ -28,6 +36,21 @@ pub struct Settings {
     /// Diagnostic logging preferences.
     #[serde(default, skip_serializing_if = "Log::is_default")]
     pub log: Log,
+    /// Transfer rate limits.
+    #[serde(default, skip_serializing_if = "Speed::is_default")]
+    pub speed: Speed,
+    /// Limits on concurrent torrents.
+    #[serde(default, skip_serializing_if = "Queue::is_default")]
+    pub queue: Queue,
+    /// Goals for completed torrents.
+    #[serde(default, skip_serializing_if = "Seeding::is_default")]
+    pub seeding: Seeding,
+    /// Desktop interaction preferences.
+    #[serde(default, skip_serializing_if = "Behaviour::is_default")]
+    pub behaviour: Behaviour,
+    /// Saved desktop window dimensions and state.
+    #[serde(default, skip_serializing_if = "WindowGeometry::is_default")]
+    pub window: WindowGeometry,
 }
 
 /// Window appearance preferences.
@@ -120,21 +143,247 @@ pub enum LogLevel {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Downloads {
+    /// Default destination for files from newly added torrents.
     pub dir: PathBuf,
+    /// Add new torrents paused instead of starting them immediately.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub start_paused: bool,
 }
 
 /// How peers reach the client.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Connection {
+    /// Nonzero port on which the engine accepts incoming peer connections.
     pub listen_port: NonZeroU16,
+    /// Map the listen port using `UPnP`.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub port_forwarding: bool,
+}
+
+/// Transfer rate limits; an absent limit is unlimited.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Speed {
+    /// Maximum download rate in KiB/s.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_limit: Option<NonZeroU32>,
+    /// Maximum upload rate in KiB/s.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upload_limit: Option<NonZeroU32>,
+}
+
+impl Speed {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Limits on the number of torrents that can run concurrently.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Queue {
+    /// Enforce concurrency limits.
+    #[serde(skip_serializing_if = "is_true")]
+    pub enabled: bool,
+    /// Maximum number of downloading torrents.
+    #[serde(skip_serializing_if = "is_three")]
+    pub max_downloads: NonZeroU16,
+    /// Maximum number of seeding torrents.
+    #[serde(skip_serializing_if = "is_three")]
+    pub max_seeds: NonZeroU16,
+    /// Maximum number of downloading and seeding torrents combined.
+    #[serde(skip_serializing_if = "is_five")]
+    pub max_active: NonZeroU16,
+}
+
+impl Queue {
+    const THREE: NonZeroU16 = NonZeroU16::MIN.saturating_add(2);
+    const FIVE: NonZeroU16 = NonZeroU16::MIN.saturating_add(4);
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for Queue {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_downloads: Self::THREE,
+            max_seeds: Self::THREE,
+            max_active: Self::FIVE,
+        }
+    }
+}
+
+/// Seeding goals; reaching either configured goal pauses the torrent.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Seeding {
+    /// Goal for the ratio of lifetime uploaded bytes to wanted size.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ratio: Option<Ratio>,
+    /// Goal for time spent seeding, in minutes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub minutes: Option<NonZeroU32>,
+}
+
+impl Seeding {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// A positive share ratio represented exactly in hundredths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "f64", into = "f64")]
+pub struct Ratio(NonZeroU32);
+
+impl Ratio {
+    pub(crate) const fn hundredths(self) -> u32 {
+        self.0.get()
+    }
+}
+
+/// A share ratio outside the supported range or precision.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("expected a finite positive ratio with at most two decimal places (maximum {})", f64::from(u32::MAX) / HUNDREDTHS)]
+pub struct RatioError;
+
+const HUNDREDTHS: f64 = 100.0;
+
+impl TryFrom<f64> for Ratio {
+    type Error = RatioError;
+
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "Rounded value is checked against the positive u32 range"
+    )]
+    fn try_from(value: f64) -> Result<Self, Self::Error> {
+        let scaled = (value * HUNDREDTHS).round();
+        if !(1.0..=f64::from(u32::MAX)).contains(&scaled)
+            || (scaled / HUNDREDTHS).to_bits() != value.to_bits()
+        {
+            return Err(RatioError);
+        }
+        NonZeroU32::new(scaled as u32).map(Self).ok_or(RatioError)
+    }
+}
+
+impl From<Ratio> for f64 {
+    fn from(ratio: Ratio) -> Self {
+        f64::from(ratio.0.get()) / HUNDREDTHS
+    }
+}
+
+impl FromStr for Ratio {
+    type Err = RatioError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let value: f64 = text.parse().map_err(|_parse_error| RatioError)?;
+        Self::try_from(value)
+    }
+}
+
+impl fmt::Display for Ratio {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f64::from(*self).fmt(f)
+    }
+}
+
+/// Desktop interaction preferences.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent preference toggles"
+)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Behaviour {
+    /// Show a notification when a download finishes.
+    #[serde(skip_serializing_if = "is_true")]
+    pub notify_on_finish: bool,
+    /// Ask before removing torrents.
+    #[serde(skip_serializing_if = "is_true")]
+    pub confirm_remove: bool,
+    /// Hide the window in the tray instead of quitting on close.
+    #[serde(skip_serializing_if = "is_false")]
+    pub close_to_tray: bool,
+    /// Start with the window minimized.
+    #[serde(skip_serializing_if = "is_false")]
+    pub start_minimized: bool,
+}
+
+impl Behaviour {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for Behaviour {
+    fn default() -> Self {
+        Self {
+            notify_on_finish: true,
+            confirm_remove: true,
+            close_to_tray: false,
+            start_minimized: false,
+        }
+    }
+}
+
+/// Saved geometry of the desktop window.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WindowGeometry {
+    /// Window width in logical pixels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<NonZeroU32>,
+    /// Window height in logical pixels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<NonZeroU32>,
+    /// Whether the window was maximized.
+    #[serde(skip_serializing_if = "is_false")]
+    pub maximized: bool,
+}
+
+impl WindowGeometry {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+const fn yes() -> bool {
+    true
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "Serde passes references")]
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "Serde passes references")]
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "Serde passes references")]
+fn is_three(value: &NonZeroU16) -> bool {
+    *value == Queue::THREE
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "Serde passes references")]
+fn is_five(value: &NonZeroU16) -> bool {
+    *value == Queue::FIVE
 }
 
 /// Peer discovery beyond trackers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BitTorrent {
+    /// Discover peers through the distributed hash table; enabled on first run.
     pub dht: bool,
+    /// Discover peers on the local network; enabled on first run.
     pub lsd: bool,
 }
 
@@ -191,14 +440,19 @@ pub enum SortDirection {
 /// Settings text that cannot be read, or settings that cannot be written as TOML.
 #[derive(Debug, thiserror::Error)]
 pub enum SettingsError {
+    /// The settings file contains bytes that cannot be decoded as UTF-8.
     #[error("settings are not UTF-8 text")]
     NotUtf8(#[source] std::str::Utf8Error),
+    /// The input is malformed TOML or does not match the settings schema.
     #[error("settings are not valid")]
     Invalid(#[source] toml::de::Error),
+    /// The TOML has no top-level format version.
     #[error("settings have no `{VERSION_KEY}`")]
     MissingVersion,
+    /// The declared version is not the expected integer format version.
     #[error("settings version {0} is not supported, expected {VERSION}")]
     UnsupportedVersion(toml::Value),
+    /// A settings value cannot be serialized as TOML.
     #[error("settings cannot be written as TOML")]
     Unrepresentable(#[source] toml::ser::Error),
 }
@@ -206,10 +460,16 @@ pub enum SettingsError {
 impl Settings {
     /// First-run settings; the download directory and listen port depend on the machine.
     #[must_use]
-    pub const fn with_defaults(download_dir: PathBuf, listen_port: NonZeroU16) -> Self {
+    pub fn with_defaults(download_dir: PathBuf, listen_port: NonZeroU16) -> Self {
         Self {
-            downloads: Downloads { dir: download_dir },
-            connection: Connection { listen_port },
+            downloads: Downloads {
+                dir: download_dir,
+                start_paused: false,
+            },
+            connection: Connection {
+                listen_port,
+                port_forwarding: yes(),
+            },
             bittorrent: BitTorrent {
                 dht: true,
                 lsd: true,
@@ -225,6 +485,11 @@ impl Settings {
             log: Log {
                 level: LogLevel::Info,
             },
+            speed: Speed::default(),
+            queue: Queue::default(),
+            seeding: Seeding::default(),
+            behaviour: Behaviour::default(),
+            window: WindowGeometry::default(),
         }
     }
 
@@ -291,6 +556,13 @@ mod tests {
         assert_eq!(Settings::from_toml(DOCUMENT).unwrap(), expected);
         assert_eq!(expected.appearance.color_scheme, ColorScheme::System);
         assert_eq!(expected.log.level, LogLevel::Info);
+        assert!(!expected.downloads.start_paused);
+        assert!(expected.connection.port_forwarding);
+        assert!(expected.queue.enabled);
+        assert_eq!(expected.queue.max_downloads.get(), 3);
+        assert_eq!(expected.queue.max_seeds.get(), 3);
+        assert_eq!(expected.queue.max_active.get(), 5);
+        assert!(expected.behaviour.confirm_remove);
     }
 
     #[test]
@@ -302,7 +574,87 @@ mod tests {
         assert!(!document.contains_key("table"), "{text}");
         assert!(!document.contains_key("appearance"), "{text}");
         assert!(!document.contains_key("log"), "{text}");
+        for section in ["speed", "queue", "seeding", "behaviour", "window"] {
+            assert!(!document.contains_key(section), "{text}");
+        }
+        assert!(document["downloads"].get("start_paused").is_none());
+        assert!(document["connection"].get("port_forwarding").is_none());
         assert_eq!(Settings::from_toml(&text).unwrap(), settings());
+    }
+
+    #[test]
+    fn first_release_preferences_round_trip() {
+        let text = DOCUMENT
+            .replace(
+                "dir = \"/home/user/Downloads\"",
+                "dir = \"/home/user/Downloads\"\nstart_paused = true",
+            )
+            .replace(
+                "listen_port = 51413",
+                "listen_port = 51413\nport_forwarding = false",
+            );
+        let text = format!(
+            "{text}\n{}",
+            r"
+            [speed]
+            download_limit = 512
+            upload_limit = 128
+
+            [queue]
+            enabled = false
+            max_downloads = 4
+            max_seeds = 6
+            max_active = 8
+
+            [seeding]
+            ratio = 2.0
+            minutes = 60
+
+            [behaviour]
+            notify_on_finish = false
+            confirm_remove = false
+            close_to_tray = true
+            start_minimized = true
+
+            [window]
+            width = 1024
+            height = 768
+            maximized = true
+            "
+        );
+        let loaded = Settings::from_toml(&text).unwrap();
+        let saved = loaded.to_toml().unwrap();
+        let original: toml::Table = text.parse().unwrap();
+        let written: toml::Table = saved.parse().unwrap();
+        assert_eq!(written, original);
+        assert_eq!(Settings::from_toml(&saved).unwrap(), loaded);
+    }
+
+    #[test]
+    fn rejects_invalid_seeding_ratios() {
+        for input in ["0.0", "-1.0", "nan", "inf", "2.001", "42949672.96"] {
+            let text = format!("{DOCUMENT}\n[seeding]\nratio = {input}");
+            let Err(SettingsError::Invalid(error)) = Settings::from_toml(&text) else {
+                panic!("expected an invalid ratio: {input}");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("expected a finite positive ratio"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn omits_default_fields_in_changed_sections() {
+        let text = format!(
+            "{DOCUMENT}\n[queue]\nenabled = false\n[behaviour]\nclose_to_tray = true\n[window]\nheight = 800"
+        );
+        let saved = Settings::from_toml(&text).unwrap().to_toml().unwrap();
+        let original: toml::Table = text.parse().unwrap();
+        let written: toml::Table = saved.parse().unwrap();
+        assert_eq!(written, original);
     }
 
     #[test]

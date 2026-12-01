@@ -1,9 +1,10 @@
 //! Brings the database rows in line with the torrents the engine restored.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::{
-    AddOptions, AddSource, Database, DatabaseError, Engine, Magnet, TorrentId, error_chain,
+    AddOptions, AddSource, Database, DatabaseError, Engine, Magnet, StartMode, TorrentId,
+    TorrentState, TorrentStatus, error_chain,
 };
 
 pub(crate) async fn restore_magnets(
@@ -42,7 +43,11 @@ pub(crate) async fn restore_magnets(
 
         let options = AddOptions {
             save_path: row.save_path,
-            start_paused: row.paused,
+            start_mode: if row.paused {
+                StartMode::Paused
+            } else {
+                StartMode::Running
+            },
         };
         if let Err(error) = engine.add(AddSource::Magnet(magnet), options).await {
             tracing::warn!(torrent = %id, error = %error_chain(&error), "cannot restore saved magnet");
@@ -76,12 +81,14 @@ pub fn reconcile(
     database: &Database,
     now: i64,
 ) -> Result<Reconciled, DatabaseError> {
-    let in_engine: HashSet<TorrentId> = engine.snapshot().into_iter().map(|s| s.id).collect();
-    let in_database: HashSet<TorrentId> = database
-        .torrents()?
+    let statuses: HashMap<_, _> = engine
+        .snapshot()
         .into_iter()
-        .map(|record| record.id)
+        .map(|s| (s.id, start_mode(engine, &s)))
         .collect();
+    let rows = database.torrents()?;
+    let in_engine: HashSet<_> = statuses.keys().copied().collect();
+    let in_database: HashSet<_> = rows.iter().map(|record| record.id).collect();
 
     let mut reconciled = Reconciled {
         inserted: in_engine.difference(&in_database).copied().collect(),
@@ -93,10 +100,29 @@ pub fn reconcile(
     reconciled.deleted.sort_unstable_by_key(|id| id.info_hash());
 
     for &id in &reconciled.inserted {
-        database.insert_torrent(id, now)?;
+        database.insert_torrent(id, now, statuses[&id])?;
     }
+    for row in rows {
+        if row.stopped.is_none()
+            && let Some(&mode) = statuses.get(&row.id)
+        {
+            database.initialize_intent(row.id, mode)?;
+        }
+    }
+
     for &id in &reconciled.deleted {
         database.delete_torrent(id)?;
     }
+
     Ok(reconciled)
+}
+
+pub(crate) fn start_mode(engine: &impl Engine, status: &TorrentStatus) -> StartMode {
+    if status.state == TorrentState::Paused
+        || (status.state == TorrentState::Checking && engine.checking_paused(status.id))
+    {
+        StartMode::Paused
+    } else {
+        StartMode::Running
+    }
 }

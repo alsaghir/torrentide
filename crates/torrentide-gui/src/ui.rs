@@ -4,12 +4,56 @@ use std::rc::{Rc, Weak};
 
 #[cfg(any(test, feature = "testing"))]
 use i_slint_backend_testing::ElementQuery;
-use slint::{PlatformError, SharedString, VecModel};
-use torrentide_core::{ColorScheme, WidgetStyle};
+use slint::{PhysicalPosition, PlatformError, SharedString, VecModel};
+use torrentide_core::{ColorScheme, WidgetStyle, WindowGeometry};
 
 use crate::columns::{Align, CellKind, Sort};
-use crate::preferences::{Dialog, InputError};
+use crate::preferences::{Dialog, InputError, RemoveConfirmation};
 use crate::{Failure, Preferences, Window};
+
+#[derive(Clone, Copy)]
+pub(super) enum TrayAction {
+    Toggle,
+    Quit,
+}
+
+pub(super) trait TrayUi {
+    fn set_visible(&self, visible: bool);
+    fn set_window_visible(&self, visible: bool);
+
+    #[cfg(any(test, feature = "testing"))]
+    fn is_visible(&self) -> bool;
+    #[cfg(any(test, feature = "testing"))]
+    fn dispatch(&self, action: TrayAction);
+}
+
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    pub(super) static HEADLESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(any(test, feature = "testing"))]
+struct TestTray {
+    visible: std::cell::Cell<bool>,
+    action: Rc<dyn Fn(TrayAction)>,
+}
+
+#[cfg(any(test, feature = "testing"))]
+impl TrayUi for TestTray {
+    fn set_visible(&self, visible: bool) {
+        self.visible.set(visible);
+    }
+
+    fn set_window_visible(&self, _visible: bool) {}
+
+    fn is_visible(&self) -> bool {
+        self.visible.get()
+    }
+
+    fn dispatch(&self, action: TrayAction) {
+        (self.action)(action);
+    }
+}
 
 pub(super) struct ColumnSpec {
     pub id: &'static str,
@@ -27,6 +71,7 @@ pub(super) struct ColumnChoice {
 pub(super) struct Cell {
     pub text: SharedString,
     pub fraction: f32,
+    pub queued: bool,
 }
 
 #[derive(Clone)]
@@ -37,9 +82,17 @@ pub(super) struct Row {
 }
 
 pub(super) trait Ui {
+    #[cfg(test)]
     fn window(&self) -> &slint::Window;
+    fn geometry(&self) -> WindowGeometry;
+    fn set_geometry(&self, geometry: &WindowGeometry);
+    fn is_visible(&self) -> bool;
+    fn position(&self) -> PhysicalPosition;
+    fn set_position(&self, position: PhysicalPosition);
     fn show(&self) -> Result<(), PlatformError>;
+    fn activate(&self);
     fn hide(&self) -> Result<(), PlatformError>;
+    fn set_tray_available(&self, available: bool);
     fn bind(&self, window: &Weak<Window>, rows: &Rc<VecModel<Row>>);
     fn set_columns(&self, columns: &[ColumnSpec], choices: &[ColumnChoice]);
     fn set_column_width(&self, index: usize, width: f32);
@@ -53,6 +106,7 @@ pub(super) trait Ui {
     fn close_magnet_dialog(&self);
     fn apply_scheme(&self, scheme: ColorScheme);
     fn set_running_preferences(&self, preferences: &Preferences);
+    fn set_remove_confirmation(&self, confirmation: RemoveConfirmation);
     fn preferences_dialog(&self) -> Option<Dialog>;
     fn show_preferences(&self, dialog: Dialog);
     fn close_preferences(&self);
@@ -60,6 +114,8 @@ pub(super) trait Ui {
     fn set_preferences_browsing(&self, browsing: bool);
     fn set_preferences_folder(&self, folder: &str);
 
+    #[cfg(any(test, feature = "testing"))]
+    fn request_close(&self);
     #[cfg(any(test, feature = "testing"))]
     fn query(&self) -> ElementQuery;
     #[cfg(any(test, feature = "testing"))]
@@ -96,6 +152,19 @@ macro_rules! styles {
         pub(super) fn create(style: WidgetStyle) -> Result<Rc<dyn Ui>, PlatformError> {
             match style {
                 $(WidgetStyle::$variant => $style::create(),)+
+            }
+        }
+
+        pub(super) fn create_tray(
+            style: WidgetStyle,
+            action: Rc<dyn Fn(TrayAction)>,
+        ) -> Result<Rc<dyn TrayUi>, PlatformError> {
+            #[cfg(any(test, feature = "testing"))]
+            if HEADLESS.get() {
+                return Ok(Rc::new(TestTray { visible: std::cell::Cell::default(), action }));
+            }
+            match style {
+                $(WidgetStyle::$variant => $style::create_tray(action),)+
             }
         }
     };

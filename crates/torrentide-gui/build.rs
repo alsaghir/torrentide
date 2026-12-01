@@ -1,3 +1,5 @@
+//! Compiles the Slint interface separately for each supported widget style.
+
 use std::env;
 use std::path::PathBuf;
 
@@ -10,6 +12,7 @@ fn main() {
     for style in STYLES {
         let config = slint_build::CompilerConfiguration::new()
             .with_style(style.into())
+            .embed_resources(slint_build::EmbedResourcesKind::EmbedFiles)
             // Element queries in UI tests need it; ~22 KB, so it stays on rather than needing a test-only build.
             .with_debug_info(true);
         let dependencies =

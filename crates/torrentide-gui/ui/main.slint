@@ -1,4 +1,29 @@
-import { Button, CheckBox, ComboBox, LineEdit, ListView, Palette, ScrollView, TextEdit } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, ListView, Palette, ScrollView, TabWidget, TextEdit } from "std-widgets.slint";
+
+export component Tray inherits SystemTrayIcon {
+    in property <bool> window-visible: false;
+    in property <bool> enabled: false;
+    callback toggle-window();
+    callback quit();
+
+    icon: @image-url("../../../assets/torrentide.svg");
+    title: @tr("Torrentide");
+    tooltip: @tr("Torrentide");
+    visible: enabled;
+    clicked => { root.toggle-window(); }
+
+    Menu {
+        MenuItem {
+            title: root.window-visible ? @tr("Hide Torrentide") : @tr("Show Torrentide");
+            activated => { root.toggle-window(); }
+        }
+        MenuSeparator {}
+        MenuItem {
+            title: @tr("Quit");
+            activated => { root.quit(); }
+        }
+    }
+}
 
 export struct PreferencesDraft {
     folder: string,
@@ -8,9 +33,27 @@ export struct PreferencesDraft {
     scheme: int,
     style: int,
     log-level: int,
+    start-paused: bool,
+    port-forwarding: bool,
+    download-limit: string,
+    upload-limit: string,
+    queue-enabled: bool,
+    max-downloads: string,
+    max-seeds: string,
+    max-active: string,
+    ratio-enabled: bool,
+    ratio: string,
+    minutes-enabled: bool,
+    minutes: string,
+    notify-on-finish: bool,
+    confirm-remove: bool,
+    close-to-tray: bool,
+    start-minimized: bool,
 }
 
-export enum PreferencesError { folder, port, save, folder-encoding, browse }
+export enum PreferencesError {
+    folder, port, save, folder-encoding, browse, download-limit, upload-limit, queue-maximum, ratio, minutes
+}
 
 component PreferencesLabel inherits Text {
     color: Palette.foreground;
@@ -21,14 +64,38 @@ component PreferencesSection inherits PreferencesLabel {
     font-weight: 600;
 }
 
+component PreferencesPage inherits ScrollView {
+    content-height: fields.preferred-height;
+    fields := VerticalLayout {
+        padding: 8px;
+        spacing: 8px;
+        alignment: start;
+        @children
+    }
+}
+
+component PreferenceToggle inherits CheckBox {
+    accessible-label: self.text;
+}
+
+component PreferenceField inherits HorizontalLayout {
+    in property <string> label;
+    in property <bool> enabled: true;
+    in-out property <string> value <=> editor.text;
+    spacing: 8px;
+
+    PreferencesLabel { text: root.label; vertical-alignment: center; }
+    editor := LineEdit { accessible-label: root.label; enabled: root.enabled; }
+}
+
 export enum CellAlign { start, end }
 
 export enum CellKind { text, progress }
 export enum TableMove { up, down, home, end, page-up, page-down, all }
 
-export enum ToolbarAction { pause, resume, remove-keeping-files, remove-deleting-files }
+export enum ToolbarAction { pause, resume, force-start, queue-top, queue-up, queue-down, queue-bottom, remove-keeping-files, remove-deleting-files }
 
-export enum FailureKind { none, add-file, add-magnet, pause, resume, remove }
+export enum FailureKind { none, add-file, add-magnet, pause, resume, force-start, queue-move, remove, engine-settings }
 
 export struct ColumnSpec {
     id: string,
@@ -45,6 +112,7 @@ export struct ColumnChoice {
 export struct Cell {
     text: string,
     fraction: float,
+    queued: bool,
 }
 
 export struct TorrentRow {
@@ -55,12 +123,14 @@ export struct TorrentRow {
 
 global ColumnTitles {
     pure public function of(id: string) -> string {
+        if id == "queue_position" { return @tr("#"); }
         if id == "name" { return @tr("Name"); }
         if id == "size" { return @tr("Size"); }
         if id == "progress" { return @tr("Progress"); }
         if id == "download_rate" { return @tr("Down"); }
         if id == "upload_rate" { return @tr("Up"); }
         if id == "ratio" { return @tr("Ratio"); }
+        if id == "seeding_time" { return @tr("Seeding time"); }
         if id == "state" { return @tr("State"); }
         return id;
     }
@@ -211,6 +281,7 @@ export component MainWindow inherits Window {
     callback column-toggled(string);
     callback columns-reset();
     callback table-moved(TableMove, bool, int);
+    callback clear-selection();
     callback row-clicked(int, bool, bool);
     callback row-menu-requested(int);
     callback add-clicked();
@@ -220,8 +291,11 @@ export component MainWindow inherits Window {
     out property <int> palette-scheme: Palette.color-scheme == ColorScheme.dark ? 2
         : Palette.color-scheme == ColorScheme.light ? 1 : 0;
     in property <PreferencesDraft> running-preferences;
+    in property <bool> tray-available;
+    in property <bool> confirm-remove: true;
     out property <bool> preferences-open: preferences-dialog.is-open;
     out property <bool> preferences-restart: draft-port != running-preferences.port
+        || draft-port-forwarding != running-preferences.port-forwarding
         || draft-dht != running-preferences.dht || draft-lsd != running-preferences.lsd;
     in-out property <bool> preferences-browsing;
     private property <string> draft-folder;
@@ -231,6 +305,22 @@ export component MainWindow inherits Window {
     private property <int> draft-scheme;
     private property <int> draft-style;
     private property <int> draft-level;
+    private property <bool> draft-start-paused;
+    private property <bool> draft-port-forwarding;
+    private property <string> draft-download-limit;
+    private property <string> draft-upload-limit;
+    private property <bool> draft-queue-enabled;
+    private property <string> draft-max-downloads;
+    private property <string> draft-max-seeds;
+    private property <string> draft-max-active;
+    private property <bool> draft-ratio-enabled;
+    private property <string> draft-ratio;
+    private property <bool> draft-minutes-enabled;
+    private property <string> draft-minutes;
+    private property <bool> draft-notify-on-finish;
+    private property <bool> draft-confirm-remove;
+    private property <bool> draft-close-to-tray;
+    private property <bool> draft-start-minimized;
     in-out property <string> preferences-error;
     callback open-preferences();
     callback save-preferences(PreferencesDraft);
@@ -261,13 +351,18 @@ export component MainWindow inherits Window {
         if root.failure-kind == FailureKind.add-magnet { return @tr("Could not add magnet link"); }
         if root.failure-kind == FailureKind.pause { return @tr("Could not pause"); }
         if root.failure-kind == FailureKind.resume { return @tr("Could not resume"); }
+        if root.failure-kind == FailureKind.force-start { return @tr("Could not force start"); }
+        if root.failure-kind == FailureKind.queue-move { return @tr("Could not move torrents in queue"); }
         if root.failure-kind == FailureKind.remove { return @tr("Could not remove"); }
+        if root.failure-kind == FailureKind.engine-settings { return @tr("Settings saved, but could not fully apply them to the torrent engine"); }
         return "";
     }
 
     title: @tr("Torrentide");
-    preferred-width: 900px;
-    preferred-height: 600px;
+    out property <length> default-width: 900px;
+    out property <length> default-height: 600px;
+    preferred-width: default-width;
+    preferred-height: default-height;
     background: Palette.background;
 
     public function apply-color-scheme(scheme: int) {
@@ -277,7 +372,15 @@ export component MainWindow inherits Window {
 
     public function preferences-draft() -> PreferencesDraft {
         return { folder: draft-folder, port: draft-port, dht: draft-dht, lsd: draft-lsd,
-            scheme: draft-scheme, style: draft-style, log-level: draft-level };
+            scheme: draft-scheme, style: draft-style, log-level: draft-level,
+            start-paused: draft-start-paused, port-forwarding: draft-port-forwarding,
+            download-limit: draft-download-limit, upload-limit: draft-upload-limit,
+            queue-enabled: draft-queue-enabled,
+            max-downloads: draft-max-downloads, max-seeds: draft-max-seeds, max-active: draft-max-active,
+            ratio-enabled: draft-ratio-enabled, ratio: draft-ratio,
+            minutes-enabled: draft-minutes-enabled, minutes: draft-minutes,
+            notify-on-finish: draft-notify-on-finish, confirm-remove: draft-confirm-remove,
+            close-to-tray: draft-close-to-tray, start-minimized: draft-start-minimized };
     }
 
     public function show-preferences(draft: PreferencesDraft) {
@@ -288,6 +391,22 @@ export component MainWindow inherits Window {
         root.draft-scheme = draft.scheme;
         root.draft-style = draft.style;
         root.draft-level = draft.log-level;
+        root.draft-start-paused = draft.start-paused;
+        root.draft-port-forwarding = draft.port-forwarding;
+        root.draft-download-limit = draft.download-limit;
+        root.draft-upload-limit = draft.upload-limit;
+        root.draft-queue-enabled = draft.queue-enabled;
+        root.draft-max-downloads = draft.max-downloads;
+        root.draft-max-seeds = draft.max-seeds;
+        root.draft-max-active = draft.max-active;
+        root.draft-ratio-enabled = draft.ratio-enabled;
+        root.draft-ratio = draft.ratio;
+        root.draft-minutes-enabled = draft.minutes-enabled;
+        root.draft-minutes = draft.minutes;
+        root.draft-notify-on-finish = draft.notify-on-finish;
+        root.draft-confirm-remove = draft.confirm-remove;
+        root.draft-close-to-tray = draft.close-to-tray;
+        root.draft-start-minimized = draft.start-minimized;
         root.preferences-error = "";
         root.preferences-browsing = false;
         preferences-dialog.show();
@@ -310,6 +429,16 @@ export component MainWindow inherits Window {
             root.preferences-error = @tr("The selected folder is not valid UTF-8.");
         } else if kind == PreferencesError.browse {
             root.preferences-error = @tr("Could not open the folder picker.");
+        } else if kind == PreferencesError.download-limit {
+            root.preferences-error = @tr("Enter a download limit from 0 to 4294967295 KiB/s, or leave it empty.");
+        } else if kind == PreferencesError.upload-limit {
+            root.preferences-error = @tr("Enter an upload limit from 0 to 4294967295 KiB/s, or leave it empty.");
+        } else if kind == PreferencesError.queue-maximum {
+            root.preferences-error = @tr("Enter queue maxima from 1 to 65535.");
+        } else if kind == PreferencesError.ratio {
+            root.preferences-error = @tr("Enter a seeding ratio from 0.01 to 42949672.95, with at most two decimal places.");
+        } else if kind == PreferencesError.minutes {
+            root.preferences-error = @tr("Enter a seeding time from 1 to 4294967295 minutes.");
         } else {
             root.preferences-error = @tr("Could not save preferences: {}", detail);
         }
@@ -328,7 +457,7 @@ export component MainWindow inherits Window {
 
             Rectangle {
                 width: min(520px, max(0px, parent.width - 32px));
-                height: min(panel.preferred-height, max(0px, parent.height - 32px));
+                height: min(460px, max(0px, parent.height - 32px));
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 background: Palette.background;
@@ -336,87 +465,128 @@ export component MainWindow inherits Window {
                 border-width: 1px;
                 border-radius: 6px;
 
-                panel := VerticalLayout {
+                VerticalLayout {
                     padding: 16px;
                     spacing: 8px;
 
-                    ScrollView {
-                        preferred-height: content.preferred-height;
+                    PreferencesSection { text: @tr("Preferences"); font-size: 20px; }
+                    TabWidget {
                         vertical-stretch: 1;
-                        content-height: content.preferred-height;
-                        content := VerticalLayout {
-                            spacing: 8px;
-
-                            PreferencesSection { text: @tr("Preferences"); font-size: 20px; }
-                            PreferencesSection { text: @tr("Downloads"); }
-                            PreferencesLabel { text: @tr("Save folder"); }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                LineEdit {
-                                    accessible-label: @tr("Save folder");
-                                    text <=> root.draft-folder;
-                                    init => { self.focus(); }
+                        Tab {
+                            title: @tr("General");
+                            PreferencesPage {
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    PreferencesLabel { text: @tr("Colour scheme"); vertical-alignment: center; }
+                                    ComboBox {
+                                        accessible-label: @tr("Colour scheme");
+                                        model: [@tr("System"), @tr("Light"), @tr("Dark")];
+                                        current-index <=> root.draft-scheme;
+                                    }
                                 }
-                                Button {
-                                    text: @tr("Browse…");
-                                    accessible-label: self.text;
-                                    enabled: !root.preferences-browsing;
-                                    clicked => { root.browse-preferences(); }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    PreferencesLabel { text: @tr("Widget style"); vertical-alignment: center; }
+                                    ComboBox {
+                                        accessible-label: @tr("Widget style");
+                                        model: [@tr("Fluent"), @tr("Material"), @tr("Cupertino"), @tr("COSMIC")];
+                                        current-index <=> root.draft-style;
+                                    }
                                 }
-                            }
-
-                            PreferencesSection { text: @tr("Connection"); }
-                            PreferencesLabel { text: @tr("Listen port"); }
-                            LineEdit { accessible-label: @tr("Listen port"); text <=> root.draft-port; }
-
-                            PreferencesSection { text: @tr("BitTorrent"); }
-                            CheckBox {
-                                text: @tr("DHT");
-                                accessible-label: self.text;
-                                checked <=> root.draft-dht;
-                            }
-                            CheckBox {
-                                text: @tr("Local Peer Discovery");
-                                accessible-label: self.text;
-                                checked <=> root.draft-lsd;
-                            }
-                            if root.preferences-restart: PreferencesLabel {
-                                text: @tr("Port, DHT and Local Peer Discovery changes apply after restart");
-                            }
-
-                            PreferencesSection { text: @tr("Appearance"); }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                PreferencesLabel { text: @tr("Colour scheme"); vertical-alignment: center; }
-                                ComboBox {
-                                    accessible-label: @tr("Colour scheme");
-                                    model: [@tr("System"), @tr("Light"), @tr("Dark")];
-                                    current-index <=> root.draft-scheme;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    PreferencesLabel { text: @tr("Log level"); vertical-alignment: center; }
+                                    ComboBox {
+                                        accessible-label: @tr("Log level");
+                                        model: [@tr("Error"), @tr("Warn"), @tr("Info"), @tr("Debug"), @tr("Trace")];
+                                        current-index <=> root.draft-level;
+                                    }
+                                }
+                                PreferenceToggle { text: @tr("Notify when a download finishes"); checked <=> root.draft-notify-on-finish; }
+                                PreferenceToggle { text: @tr("Confirm torrent removal"); checked <=> root.draft-confirm-remove; }
+                                PreferenceToggle { text: @tr("Close to tray"); checked <=> root.draft-close-to-tray; }
+                                PreferenceToggle { text: @tr("Start minimized"); checked <=> root.draft-start-minimized; }
+                                if !root.tray-available: PreferencesLabel {
+                                    text: @tr("No system tray found; needs a StatusNotifierItem host");
                                 }
                             }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                PreferencesLabel { text: @tr("Widget style"); vertical-alignment: center; }
-                                ComboBox {
-                                    accessible-label: @tr("Widget style");
-                                    model: [@tr("Fluent"), @tr("Material"), @tr("Cupertino"), @tr("COSMIC")];
-                                    current-index <=> root.draft-style;
+                        }
+                        Tab {
+                            title: @tr("Downloads");
+                            PreferencesPage {
+                                PreferencesLabel { text: @tr("Save folder"); }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    LineEdit {
+                                        accessible-label: @tr("Save folder");
+                                        text <=> root.draft-folder;
+                                    }
+                                    Button {
+                                        text: @tr("Browse…");
+                                        accessible-label: self.text;
+                                        enabled: !root.preferences-browsing;
+                                        clicked => { root.browse-preferences(); }
+                                    }
                                 }
+                                PreferenceToggle { text: @tr("Start torrents paused"); checked <=> root.draft-start-paused; }
                             }
-
-                            PreferencesSection { text: @tr("Logging"); }
-                            HorizontalLayout {
-                                spacing: 8px;
-                                PreferencesLabel { text: @tr("Log level"); vertical-alignment: center; }
-                                ComboBox {
-                                    accessible-label: @tr("Log level");
-                                    model: [@tr("Error"), @tr("Warn"), @tr("Info"), @tr("Debug"), @tr("Trace")];
-                                    current-index <=> root.draft-level;
+                        }
+                        Tab {
+                            title: @tr("Connection");
+                            PreferencesPage {
+                                PreferenceField { label: @tr("Listen port"); value <=> root.draft-port; }
+                                PreferenceToggle { text: @tr("Port forwarding (UPnP)"); checked <=> root.draft-port-forwarding; }
+                                PreferenceToggle { text: @tr("DHT"); checked <=> root.draft-dht; }
+                                PreferenceToggle { text: @tr("Local Peer Discovery"); checked <=> root.draft-lsd; }
+                            }
+                        }
+                        Tab {
+                            title: @tr("Speed");
+                            PreferencesPage {
+                                PreferencesLabel { text: @tr("Leave a limit empty or enter 0 for unlimited."); }
+                                PreferenceField { label: @tr("Download limit (KiB/s)"); value <=> root.draft-download-limit; }
+                                PreferenceField { label: @tr("Upload limit (KiB/s)"); value <=> root.draft-upload-limit; }
+                            }
+                        }
+                        Tab {
+                            title: @tr("Queue");
+                            PreferencesPage {
+                                PreferenceToggle { text: @tr("Enable torrent queue"); checked <=> root.draft-queue-enabled; }
+                                PreferenceField {
+                                    label: @tr("Maximum downloads");
+                                    value <=> root.draft-max-downloads;
+                                    enabled: root.draft-queue-enabled;
+                                }
+                                PreferenceField {
+                                    label: @tr("Maximum seeds");
+                                    value <=> root.draft-max-seeds;
+                                    enabled: root.draft-queue-enabled;
+                                }
+                                PreferenceField {
+                                    label: @tr("Maximum active (downloads and seeds)");
+                                    value <=> root.draft-max-active;
+                                    enabled: root.draft-queue-enabled;
+                                }
+                                PreferencesSection { text: @tr("Seeding goals"); }
+                                PreferenceToggle { text: @tr("Pause at a seeding ratio"); checked <=> root.draft-ratio-enabled; }
+                                PreferenceField {
+                                    label: @tr("Seeding ratio");
+                                    value <=> root.draft-ratio;
+                                    enabled: root.draft-ratio-enabled;
+                                }
+                                PreferenceToggle { text: @tr("Pause after a seeding time"); checked <=> root.draft-minutes-enabled; }
+                                PreferenceField {
+                                    label: @tr("Seeding time (minutes)");
+                                    value <=> root.draft-minutes;
+                                    enabled: root.draft-minutes-enabled;
                                 }
                             }
                         }
                     }
 
+                    if root.preferences-restart: PreferencesLabel {
+                        text: @tr("Applying changes to the port, port forwarding, DHT or Local Peer Discovery reconnects all peers");
+                    }
                     // Validation and actions must stay reachable when the form needs to scroll.
                     if root.preferences-error != "": PreferencesLabel {
                         text: root.preferences-error;
@@ -524,6 +694,16 @@ export component MainWindow inherits Window {
         root.magnet-text = "";
     }
 
+    function request_removal() {
+        if root.selected-count > 0 {
+            if root.confirm-remove {
+                confirm-removal.show();
+            } else {
+                root.action-clicked(ToolbarAction.remove-keeping-files);
+            }
+        }
+    }
+
     confirm-removal := PopupWindow {
         close-policy: no-auto-close;
         x: (root.width - self.width) / 2;
@@ -535,40 +715,54 @@ export component MainWindow inherits Window {
             border-width: 1px;
             border-radius: 6px;
 
-            VerticalLayout {
-                padding: 16px;
-                spacing: 12px;
-
-                Text {
-                    text: @tr("Remove {n} torrent?" | "Remove {n} torrents?" % root.selected-count);
-                    color: Palette.foreground;
+            FocusScope {
+                init => { self.focus(); }
+                capture-key-pressed(event) => {
+                    if event.text == Key.Escape {
+                        confirm-removal.close();
+                        return accept;
+                    }
+                    return reject;
                 }
 
-                HorizontalLayout {
-                    spacing: 8px;
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
 
-                    Button {
-                        text: @tr("Keep Files");
-                        enabled: root.selected-count > 0;
-                        primary: true;
-                        clicked => {
-                            root.action-clicked(ToolbarAction.remove-keeping-files);
-                            confirm-removal.close();
-                        }
+                    Text {
+                        text: @tr("Remove {n} torrent?" | "Remove {n} torrents?" % root.selected-count);
+                        color: Palette.foreground;
                     }
 
-                    Button {
-                        text: @tr("Delete Files");
-                        enabled: root.selected-count > 0;
-                        clicked => {
-                            root.action-clicked(ToolbarAction.remove-deleting-files);
-                            confirm-removal.close();
-                        }
-                    }
+                    HorizontalLayout {
+                        spacing: 8px;
 
-                    Button {
-                        text: @tr("Cancel");
-                        clicked => { confirm-removal.close(); }
+                        Button {
+                            text: @tr("Keep Files");
+                            accessible-label: self.text;
+                            enabled: root.selected-count > 0;
+                            primary: true;
+                            clicked => {
+                                root.action-clicked(ToolbarAction.remove-keeping-files);
+                                confirm-removal.close();
+                            }
+                        }
+
+                        Button {
+                            text: @tr("Delete Files");
+                            accessible-label: self.text;
+                            enabled: root.selected-count > 0;
+                            clicked => {
+                                root.action-clicked(ToolbarAction.remove-deleting-files);
+                                confirm-removal.close();
+                            }
+                        }
+
+                        Button {
+                            text: @tr("Cancel");
+                            accessible-label: self.text;
+                            clicked => { confirm-removal.close(); }
+                        }
                     }
                 }
             }
@@ -625,7 +819,7 @@ export component MainWindow inherits Window {
             Button {
                 text: @tr("Remove");
                 enabled: root.selected-count > 0;
-                clicked => { confirm-removal.show(); }
+                clicked => { root.request-removal(); }
             }
 
             Button {
@@ -650,8 +844,12 @@ export component MainWindow inherits Window {
                     }
                     return reject;
                 }
+                if event.text == Key.Escape && !event.modifiers.shift {
+                    root.clear-selection();
+                    return accept;
+                }
                 if event.text == Key.Delete && !event.modifiers.shift {
-                    if root.selected-count > 0 { confirm-removal.show(); }
+                    root.request-removal();
                     return accept;
                 }
                 let page = max(1, floor(table-rows.visible-height / root.row-height));
@@ -721,68 +919,119 @@ export component MainWindow inherits Window {
                 }
             }
 
-        table-rows := ListView {
-            for row[index] in root.rows: Rectangle {
-                height: root.row-height;
-                background: row.selected ? Palette.selection-background : transparent;
-                accessible-role: list-item;
-                accessible-label: row.label;
-                accessible-item-selected: row.selected;
+        Rectangle {
+            // Leave row and scrollbar input to the list above this background.
+            TouchArea {
+                x: 0px;
+                y: clamp(table-rows.content-y + root.rows.length * root.row-height, 0px, table-rows.visible-height);
+                width: table-rows.visible-width;
+                height: table-rows.visible-height - self.y;
+                visible: self.height > 0px;
+                accessible-role: button;
+                accessible-label: @tr("Empty torrent table area");
                 accessible-action-default => {
-                    table-focus.focus();
-                    root.row-clicked(index, false, false);
-                }
-
-                HorizontalLayout {
-                    alignment: start;
-                    spacing: 0px;
-                    for cell[i] in row.cells: TableCell {
-                        width: root.columns[i].width;
-                        align: root.columns[i].align;
-                        kind: root.columns[i].kind;
-                        text: cell.text;
-                        fraction: cell.fraction;
-                        selected: row.selected;
+                    if !root.modal-open {
+                        table-focus.focus();
+                        root.clear-selection();
                     }
                 }
+                pointer-event(event) => {
+                    if !root.modal-open && event.kind == PointerEventKind.down
+                        && (event.button == PointerEventButton.left || event.button == PointerEventButton.right) {
+                        table-focus.focus();
+                        if event.button == PointerEventButton.right || !event.modifiers.control {
+                            root.clear-selection();
+                        }
+                    }
+                }
+            }
 
-                menu := ContextMenuArea {
-                    // Show programmatically because an enabled area intercepts right presses before the TouchArea.
-                    enabled: false;
-                    width: parent.width;
-                    height: parent.height;
+            table-rows := ListView {
+                for row[index] in root.rows: Rectangle {
+                    height: root.row-height;
+                    background: row.selected ? Palette.selection-background : transparent;
+                    accessible-role: list-item;
+                    accessible-label: row.label;
+                    accessible-item-selected: row.selected;
+                    accessible-action-default => {
+                        table-focus.focus();
+                        root.row-clicked(index, false, false);
+                    }
 
-                    TouchArea {
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 0px;
+                        for cell[i] in row.cells: TableCell {
+                            width: root.columns[i].width;
+                            align: root.columns[i].align;
+                            kind: root.columns[i].kind;
+                            text: cell.queued ? @tr("Queued") : cell.text;
+                            fraction: cell.fraction;
+                            selected: row.selected;
+                        }
+                    }
+
+                    menu := ContextMenuArea {
+                        // Show programmatically because an enabled area intercepts right presses before the TouchArea.
+                        enabled: false;
                         width: parent.width;
                         height: parent.height;
-                        pointer-event(event) => {
-                            if event.kind == PointerEventKind.down {
-                                table-focus.focus();
-                                if event.button == PointerEventButton.left {
-                                    root.row-clicked(index, event.modifiers.control, event.modifiers.shift);
-                                } else if event.button == PointerEventButton.right {
-                                    root.row-menu-requested(index);
-                                    menu.show({ x: self.mouse-x, y: self.mouse-y });
+
+                        TouchArea {
+                            width: parent.width;
+                            height: parent.height;
+                            pointer-event(event) => {
+                                if event.kind == PointerEventKind.down {
+                                    table-focus.focus();
+                                    if event.button == PointerEventButton.left {
+                                        root.row-clicked(index, event.modifiers.control, event.modifiers.shift);
+                                    } else if event.button == PointerEventButton.right {
+                                        root.row-menu-requested(index);
+                                        menu.show({ x: self.mouse-x, y: self.mouse-y });
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    Menu {
-                        MenuItem {
-                            title: @tr("Pause");
-                            enabled: root.can-pause;
-                            activated => { root.action-clicked(ToolbarAction.pause); }
-                        }
-                        MenuItem {
-                            title: @tr("Resume");
-                            enabled: root.can-resume;
-                            activated => { root.action-clicked(ToolbarAction.resume); }
-                        }
-                        MenuItem {
-                            title: @tr("Remove…");
-                            enabled: root.selected-count > 0;
-                            activated => { confirm-removal.show(); }
+                        Menu {
+                            MenuItem {
+                                title: @tr("Pause");
+                                enabled: root.can-pause;
+                                activated => { root.action-clicked(ToolbarAction.pause); }
+                            }
+                            MenuItem {
+                                title: @tr("Resume");
+                                enabled: root.can-resume;
+                                activated => { root.action-clicked(ToolbarAction.resume); }
+                            }
+                            MenuItem {
+                                title: @tr("Force Start");
+                                activated => { root.action-clicked(ToolbarAction.force-start); }
+                            }
+                            Menu {
+                                title: @tr("Queue");
+                                MenuItem {
+                                    title: @tr("Move to Top");
+                                    activated => { root.action-clicked(ToolbarAction.queue-top); }
+                                }
+                                MenuItem {
+                                    title: @tr("Move Up");
+                                    activated => { root.action-clicked(ToolbarAction.queue-up); }
+                                }
+                                MenuItem {
+                                    title: @tr("Move Down");
+                                    activated => { root.action-clicked(ToolbarAction.queue-down); }
+                                }
+                                MenuItem {
+                                    title: @tr("Move to Bottom");
+                                    activated => { root.action-clicked(ToolbarAction.queue-bottom); }
+                                }
+                            }
+                            MenuItem {
+                                title: @tr("Remove…");
+                                enabled: root.selected-count > 0;
+                                activated => { root.request-removal(); }
+                            }
                         }
                     }
                 }

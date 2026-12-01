@@ -1,8 +1,8 @@
 //! Startup reconcile between an engine's torrents and the database rows.
 
 use torrentide_core::{
-    AddOptions, AddSource, Database, Engine, EngineError, Paths, Reconciled, RemoveMode, TorrentId,
-    TorrentRecord, TorrentState, TorrentStatus, reconcile,
+    AddOptions, AddSource, Database, Engine, EngineError, Paths, Reconciled, RemoveMode, Settings,
+    Speed, StartMode, TorrentId, TorrentRecord, TorrentState, TorrentStatus, reconcile,
 };
 
 /// Panics when called: [`reconcile`] must not change the engine.
@@ -14,6 +14,18 @@ fn unused<T>() -> std::future::Ready<T> {
 struct FixedEngine(Vec<TorrentId>);
 
 impl Engine for FixedEngine {
+    fn set_rate_limits(&self, _: &Speed) -> Result<(), EngineError> {
+        unreachable!("reconcile only reads the snapshot")
+    }
+
+    fn needs_restart(&self, _: &Settings) -> bool {
+        unreachable!("reconcile only reads the snapshot")
+    }
+
+    fn reconfigure(&mut self, _: &Settings) -> impl Future<Output = Result<(), EngineError>> {
+        unused()
+    }
+
     fn torrent_id(&self, _: &AddSource) -> Result<TorrentId, EngineError> {
         unreachable!("reconcile only reads the snapshot")
     }
@@ -50,6 +62,7 @@ impl Engine for FixedEngine {
                 download_rate: 0,
                 upload_rate: 0,
                 session_uploaded: 0,
+                session_downloaded: 0,
             })
             .collect()
     }
@@ -77,7 +90,9 @@ fn ids(database: &Database) -> Vec<TorrentId> {
 #[test]
 fn matching_lists_are_left_alone() {
     let (_root, database) = database();
-    database.insert_torrent(id(1), 100).unwrap();
+    database
+        .insert_torrent(id(1), 100, StartMode::Paused)
+        .unwrap();
     let before = database.torrents().unwrap();
 
     let reconciled = reconcile(&FixedEngine(vec![id(1)]), &database, 500).unwrap();
@@ -89,7 +104,9 @@ fn matching_lists_are_left_alone() {
 #[test]
 fn engine_torrents_without_a_row_are_queued_last() {
     let (_root, database) = database();
-    database.insert_torrent(id(1), 100).unwrap();
+    database
+        .insert_torrent(id(1), 100, StartMode::Paused)
+        .unwrap();
 
     let reconciled = reconcile(&FixedEngine(vec![id(3), id(1), id(2)]), &database, 500).unwrap();
 
@@ -109,6 +126,10 @@ fn engine_torrents_without_a_row_are_queued_last() {
                 added_at: 500,
                 completed_at: None,
                 uploaded: 0,
+                seeding_time: std::time::Duration::ZERO,
+                goal_reached: false,
+                stopped: Some(true),
+                forced: false,
             },
             TorrentRecord {
                 id: id(3),
@@ -116,6 +137,10 @@ fn engine_torrents_without_a_row_are_queued_last() {
                 added_at: 500,
                 completed_at: None,
                 uploaded: 0,
+                seeding_time: std::time::Duration::ZERO,
+                goal_reached: false,
+                stopped: Some(true),
+                forced: false,
             },
         ]
     );
@@ -124,8 +149,12 @@ fn engine_torrents_without_a_row_are_queued_last() {
 #[test]
 fn rows_without_an_engine_torrent_are_deleted() {
     let (_root, database) = database();
-    database.insert_torrent(id(1), 100).unwrap();
-    database.insert_torrent(id(2), 200).unwrap();
+    database
+        .insert_torrent(id(1), 100, StartMode::Paused)
+        .unwrap();
+    database
+        .insert_torrent(id(2), 200, StartMode::Paused)
+        .unwrap();
 
     let reconciled = reconcile(&FixedEngine(vec![id(2)]), &database, 500).unwrap();
 
@@ -142,7 +171,9 @@ fn rows_without_an_engine_torrent_are_deleted() {
 #[test]
 fn reconciling_twice_changes_nothing_the_second_time() {
     let (_root, database) = database();
-    database.insert_torrent(id(1), 100).unwrap();
+    database
+        .insert_torrent(id(1), 100, StartMode::Paused)
+        .unwrap();
     let engine = FixedEngine(vec![id(2)]);
     reconcile(&engine, &database, 500).unwrap();
 

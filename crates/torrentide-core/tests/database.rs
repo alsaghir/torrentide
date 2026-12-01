@@ -1,9 +1,12 @@
 //! The database file on disk, under a temporary portable root.
 
-use std::fs;
+use std::{fs, time::Duration};
 
 use rusqlite::Connection;
-use torrentide_core::{Database, DatabaseError, Magnet, Paths, TorrentId, TorrentRecord};
+use torrentide_core::{
+    Database, DatabaseError, Magnet, Paths, QueueMove, StartMode, TorrentId, TorrentProgress,
+    TorrentRecord,
+};
 
 fn portable() -> (tempfile::TempDir, Paths) {
     let root = tempfile::tempdir().expect("temp dir");
@@ -24,7 +27,7 @@ fn opening_creates_the_current_schema() {
     drop(Database::open(&paths).unwrap());
 
     let connection = Connection::open(Database::file_path(&paths)).unwrap();
-    assert_eq!(user_version(&connection), 3);
+    assert_eq!(user_version(&connection), 5);
     let torrents: i64 = connection
         .query_row("SELECT count(*) FROM torrent", [], |row| row.get(0))
         .unwrap();
@@ -67,8 +70,38 @@ fn migrating_from_version_one_keeps_rows_with_zero_uploads() {
             added_at: 100,
             completed_at: Some(200),
             uploaded: 0,
+            seeding_time: Duration::ZERO,
+            goal_reached: false,
+            stopped: None,
+            forced: false,
         }]
     );
+}
+
+#[test]
+fn migrating_from_version_four_preserves_uploads_and_intent() {
+    let (_root, paths) = portable();
+    let db = Database::open(&paths).unwrap();
+    db.insert_torrent(id(1), 100, StartMode::Running).unwrap();
+    drop(db);
+    let connection = Connection::open(Database::file_path(&paths)).unwrap();
+    connection
+        .execute_batch(
+            "ALTER TABLE torrent DROP COLUMN seeding_time_ms;
+             ALTER TABLE torrent DROP COLUMN goal_reached;
+             UPDATE torrent SET uploaded = 123, forced = 1;
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
+    drop(connection);
+
+    let db = Database::open(&paths).unwrap();
+    let rows = db.torrents().unwrap();
+    assert_eq!(rows[0].uploaded, 123);
+    assert!(rows[0].forced);
+    assert_eq!(rows[0].stopped, Some(false));
+    assert_eq!(rows[0].seeding_time, Duration::ZERO);
+    assert!(!rows[0].goal_reached);
 }
 
 #[test]
@@ -77,7 +110,7 @@ fn a_newer_schema_is_refused() {
     drop(Database::open(&paths).unwrap());
     Connection::open(Database::file_path(&paths))
         .unwrap()
-        .pragma_update(None, "user_version", 4)
+        .pragma_update(None, "user_version", 6)
         .unwrap();
 
     let error = Database::open(&paths).unwrap_err();
@@ -86,8 +119,8 @@ fn a_newer_schema_is_refused() {
         matches!(
             error,
             DatabaseError::TooNew {
-                found: 4,
-                supported: 3,
+                found: 6,
+                supported: 5,
                 ..
             }
         ),
@@ -116,12 +149,43 @@ fn id(byte: u8) -> TorrentId {
 }
 
 #[test]
+fn queue_moves_preserve_selection_order_and_close_gaps() {
+    for (movement, expected) in [
+        (QueueMove::Top, [3, 4, 6, 1, 7]),
+        (QueueMove::Up, [3, 4, 6, 1, 7]),
+        (QueueMove::Down, [1, 7, 3, 4, 6]),
+        (QueueMove::Bottom, [1, 7, 3, 4, 6]),
+    ] {
+        let (_root, paths) = portable();
+        let mut db = Database::open(&paths).unwrap();
+        for byte in 1..=7 {
+            db.insert_torrent(id(byte), 0, StartMode::Paused).unwrap();
+        }
+        db.delete_torrent(id(2)).unwrap();
+        db.delete_torrent(id(5)).unwrap();
+        db.move_in_queue(&[id(6), id(4), id(3), id(3)], movement)
+            .unwrap();
+        let rows = db.torrents().unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+            expected.map(id)
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.queue_position)
+                .collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4]
+        );
+    }
+}
+
+#[test]
 fn added_torrents_are_listed_in_queue_order() {
     let (_root, paths) = portable();
     let db = Database::open(&paths).unwrap();
 
-    assert!(db.insert_torrent(id(1), 100).unwrap());
-    assert!(db.insert_torrent(id(2), 200).unwrap());
+    assert!(db.insert_torrent(id(1), 100, StartMode::Paused).unwrap());
+    assert!(db.insert_torrent(id(2), 200, StartMode::Running).unwrap());
 
     assert_eq!(
         db.torrents().unwrap(),
@@ -132,6 +196,10 @@ fn added_torrents_are_listed_in_queue_order() {
                 added_at: 100,
                 completed_at: None,
                 uploaded: 0,
+                seeding_time: Duration::ZERO,
+                goal_reached: false,
+                stopped: Some(true),
+                forced: false,
             },
             TorrentRecord {
                 id: id(2),
@@ -139,6 +207,10 @@ fn added_torrents_are_listed_in_queue_order() {
                 added_at: 200,
                 completed_at: None,
                 uploaded: 0,
+                seeding_time: Duration::ZERO,
+                goal_reached: false,
+                stopped: Some(false),
+                forced: false,
             },
         ]
     );
@@ -148,9 +220,8 @@ fn added_torrents_are_listed_in_queue_order() {
 fn adding_a_known_torrent_keeps_its_row() {
     let (_root, paths) = portable();
     let db = Database::open(&paths).unwrap();
-    db.insert_torrent(id(1), 100).unwrap();
-
-    assert!(!db.insert_torrent(id(1), 200).unwrap());
+    db.insert_torrent(id(1), 100, StartMode::Running).unwrap();
+    assert!(!db.insert_torrent(id(1), 200, StartMode::Paused).unwrap());
     assert_eq!(
         db.torrents().unwrap(),
         [TorrentRecord {
@@ -159,6 +230,10 @@ fn adding_a_known_torrent_keeps_its_row() {
             added_at: 100,
             completed_at: None,
             uploaded: 0,
+            seeding_time: Duration::ZERO,
+            goal_reached: false,
+            stopped: Some(false),
+            forced: false,
         }]
     );
 }
@@ -167,7 +242,7 @@ fn adding_a_known_torrent_keeps_its_row() {
 fn removing_reports_whether_the_torrent_was_known() {
     let (_root, paths) = portable();
     let db = Database::open(&paths).unwrap();
-    db.insert_torrent(id(1), 100).unwrap();
+    db.insert_torrent(id(1), 100, StartMode::Paused).unwrap();
 
     assert!(db.delete_torrent(id(1)).unwrap());
     assert!(!db.delete_torrent(id(1)).unwrap());
@@ -180,7 +255,7 @@ fn deleting_a_torrent_cascades_to_its_pending_magnet() {
     let mut db = Database::open(&paths).unwrap();
     let magnet: Magnet = format!("magnet:?xt=urn:btih:{}", id(1)).parse().unwrap();
     assert!(
-        db.insert_magnet_torrent(&magnet, 100, "downloads", true)
+        db.insert_magnet_torrent(&magnet, 100, "downloads", StartMode::Paused)
             .unwrap()
     );
 
@@ -197,9 +272,9 @@ fn deleting_a_torrent_cascades_to_its_pending_magnet() {
 fn removing_keeps_the_other_positions() {
     let (_root, paths) = portable();
     let db = Database::open(&paths).unwrap();
-    db.insert_torrent(id(1), 100).unwrap();
-    db.insert_torrent(id(2), 200).unwrap();
-    db.insert_torrent(id(3), 300).unwrap();
+    db.insert_torrent(id(1), 100, StartMode::Paused).unwrap();
+    db.insert_torrent(id(2), 200, StartMode::Paused).unwrap();
+    db.insert_torrent(id(3), 300, StartMode::Paused).unwrap();
 
     db.delete_torrent(id(2)).unwrap();
 
@@ -214,7 +289,7 @@ fn removing_keeps_the_other_positions() {
 fn torrent_rows_survive_reopening() {
     let (_root, paths) = portable();
     let db = Database::open(&paths).unwrap();
-    db.insert_torrent(id(1), 100).unwrap();
+    db.insert_torrent(id(1), 100, StartMode::Paused).unwrap();
     drop(db);
 
     let db = Database::open(&paths).unwrap();
@@ -224,14 +299,22 @@ fn torrent_rows_survive_reopening() {
 }
 
 #[test]
-fn upload_totals_survive_reopening() {
+fn progress_totals_survive_reopening() {
     let (_root, paths) = portable();
     let mut db = Database::open(&paths).unwrap();
-    db.insert_torrent(id(1), 100).unwrap();
-    db.insert_torrent(id(2), 200).unwrap();
+    db.insert_torrent(id(1), 100, StartMode::Paused).unwrap();
+    db.insert_torrent(id(2), 200, StartMode::Paused).unwrap();
     let largest = u64::try_from(i64::MAX).unwrap();
-    db.set_uploaded([(id(1), 1000), (id(2), largest), (id(3), 10)])
-        .unwrap();
+    db.set_progress([(1, 1000), (2, largest), (3, 10)].map(|(byte, uploaded)| {
+        (
+            id(byte),
+            TorrentProgress {
+                uploaded,
+                seeding_time: Duration::from_millis(1_234),
+            },
+        )
+    }))
+    .unwrap();
     drop(db);
 
     let db = Database::open(&paths).unwrap();
@@ -239,23 +322,33 @@ fn upload_totals_survive_reopening() {
         .torrents()
         .unwrap()
         .into_iter()
-        .map(|record| (record.id, record.uploaded))
+        .map(|record| (record.id, record.uploaded, record.seeding_time))
         .collect();
-    assert_eq!(totals, [(id(1), 1000), (id(2), largest)]);
+    let elapsed = Duration::from_millis(1_234);
+    assert_eq!(totals, [(id(1), 1000, elapsed), (id(2), largest, elapsed)]);
 }
 
 #[test]
 fn an_out_of_range_upload_total_leaves_the_batch_unwritten() {
     let (_root, paths) = portable();
     let mut db = Database::open(&paths).unwrap();
-    db.insert_torrent(id(1), 100).unwrap();
-    db.insert_torrent(id(2), 200).unwrap();
+    db.insert_torrent(id(1), 100, StartMode::Paused).unwrap();
+    db.insert_torrent(id(2), 200, StartMode::Paused).unwrap();
 
     let error = db
-        .set_uploaded([(id(1), 1000), (id(2), u64::MAX)])
+        .set_progress([(1, 1000), (2, u64::MAX)].map(|(byte, uploaded)| {
+            (
+                id(byte),
+                TorrentProgress {
+                    uploaded,
+                    seeding_time: Duration::from_secs(60),
+                },
+            )
+        }))
         .unwrap_err();
 
     assert!(matches!(error, DatabaseError::Sqlite { .. }), "{error:?}");
     let rows = db.torrents().unwrap();
     assert_eq!((rows[0].uploaded, rows[1].uploaded), (0, 0));
+    assert!(rows.iter().all(|row| row.seeding_time.is_zero()));
 }

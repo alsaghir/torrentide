@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use slint::{Timer, TimerMode};
-use torrentide_core::{Torrent, TorrentId, TorrentState, TorrentStatus};
+use torrentide_core::{ShareRatio, Torrent, TorrentId, TorrentState, TorrentStatus};
 use torrentide_gui::{RunError, Window, columns};
 
 const ROWS: usize = 5_000;
@@ -46,6 +46,7 @@ fn torrent(number: usize, seed: &mut u64) -> Torrent {
     } else {
         next(seed) % size
     };
+    let uploaded = next(seed) % (2 * size);
     Torrent {
         status: TorrentStatus {
             id: TorrentId::from_info_hash(hash),
@@ -56,8 +57,12 @@ fn torrent(number: usize, seed: &mut u64) -> Torrent {
             download_rate: 0,
             upload_rate: 0,
             session_uploaded: 0,
+            session_downloaded: 0,
         },
-        uploaded: next(seed) % (2 * size),
+        uploaded,
+        ratio: ShareRatio::new(uploaded, size),
+        seeding_time: Duration::ZERO,
+        queue_position: u32::try_from(number).expect("sample number fits in u32"),
     }
 }
 
