@@ -697,14 +697,16 @@ async fn listening_engine(dir: &Path) -> (RqbitEngine, Arc<Session>, SocketAddr)
     (RqbitEngine::new(Arc::clone(&session)), session, addr)
 }
 
-/// A session with a DHT that knows no other node, so it never leaves the machine.
+/// A session with a DHT that knows no other node and saves nothing, so it never leaves the
+/// machine or touches the user's cache directory.
 async fn dht_session(dir: &Path) -> Arc<Session> {
     Session::new_with_opts(
         dir.to_owned(),
         SessionOptions {
             dht: Some(DhtSessionConfig {
                 bootstrap_addrs: Some(Vec::new()),
-                ..DhtSessionConfig::default()
+                port: None,
+                persistence: None,
             }),
             disable_local_service_discovery: true,
             ..SessionOptions::default()
