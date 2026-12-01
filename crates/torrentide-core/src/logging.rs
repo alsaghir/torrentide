@@ -12,15 +12,25 @@ use tracing_appender::{
     rolling::{InitError, RollingFileAppender, Rotation},
 };
 use tracing_subscriber::{
-    EnvFilter, fmt as subscriber_fmt,
+    EnvFilter, Registry, fmt as subscriber_fmt,
     layer::SubscriberExt,
+    reload,
     util::{SubscriberInitExt, TryInitError},
 };
 
-use crate::{APP_NAME, Paths};
+use crate::{APP_NAME, LogLevel, Paths};
 
-// Target directives match by prefix, so all Torrentide crates get info while dependencies stay at warn.
-const DEFAULT_DIRECTIVES: &str = "warn,torrentide=info";
+fn directives_for(level: LogLevel) -> String {
+    let level = match level {
+        LogLevel::Error => "error",
+        LogLevel::Warn => "warn",
+        LogLevel::Info => "info",
+        LogLevel::Debug => "debug",
+        LogLevel::Trace => "trace",
+    };
+    // EnvFilter target directives already match by prefix.
+    format!("torrentide={level},warn")
+}
 
 /// Where [`init`] writes log files: `<state dir>/logs`.
 #[must_use]
@@ -35,6 +45,33 @@ pub fn dir(paths: &Paths) -> PathBuf {
 #[derive(Debug)]
 pub struct LogGuard {
     _writer: WorkerGuard,
+    filter: LevelFilter,
+}
+
+impl LogGuard {
+    /// Returns a handle to update the running filter without owning the log writer.
+    #[must_use]
+    pub fn filter(&self) -> LevelFilter {
+        self.filter.clone()
+    }
+}
+
+/// Updates the running filter when there is no valid `RUST_LOG` override.
+#[derive(Clone, Debug)]
+pub struct LevelFilter(Option<reload::Handle<EnvFilter, Registry>>);
+
+impl LevelFilter {
+    /// Applies a configured level, leaving an explicit override in effect.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the running subscriber cannot be updated.
+    pub fn set_level(&self, level: LogLevel) -> Result<(), reload::Error> {
+        if let Some(handle) = &self.0 {
+            handle.reload(EnvFilter::new(directives_for(level)))?;
+        }
+        Ok(())
+    }
 }
 
 /// Diagnostic logging could not be initialised.
@@ -97,11 +134,13 @@ pub fn init(paths: &Paths, directives: Option<&str>) -> Result<LogGuard, LogErro
         })?;
     let (writer, guard) = tracing_appender::non_blocking(appender);
 
-    let directives = directives.unwrap_or(DEFAULT_DIRECTIVES);
-    let (filter, rejected) = match EnvFilter::try_new(directives) {
-        Ok(filter) => (filter, None),
-        Err(error) => (EnvFilter::new(DEFAULT_DIRECTIVES), Some(error)),
+    let default_filter = || EnvFilter::new(directives_for(LogLevel::default()));
+    let (filter, overridden, rejected) = match directives.map(EnvFilter::try_new) {
+        Some(Ok(filter)) => (filter, true, None),
+        Some(Err(error)) => (default_filter(), false, Some(error)),
+        None => (default_filter(), false, None),
     };
+    let (filter, handle) = reload::Layer::new(filter);
     let file_layer = subscriber_fmt::layer().with_writer(writer).with_ansi(false);
     let stderr_layer = subscriber_fmt::layer()
         .with_writer(io::stderr)
@@ -113,7 +152,7 @@ pub fn init(paths: &Paths, directives: Option<&str>) -> Result<LogGuard, LogErro
         .try_init()
         .map_err(LogError::AlreadyInitialised)?;
 
-    if let Some(error) = rejected {
+    if let (Some(directives), Some(error)) = (directives, rejected) {
         tracing::warn!(directives, %error, "invalid log directives; using defaults");
     }
 
@@ -124,5 +163,8 @@ pub fn init(paths: &Paths, directives: Option<&str>) -> Result<LogGuard, LogErro
         previous(info);
     }));
 
-    Ok(LogGuard { _writer: guard })
+    Ok(LogGuard {
+        _writer: guard,
+        filter: LevelFilter((!overridden).then_some(handle)),
+    })
 }

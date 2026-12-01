@@ -13,7 +13,7 @@ const VERSION: i64 = 1;
 const VERSION_KEY: &str = "version";
 
 /// Settings that apply to every torrent unless a torrent overrides them.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub downloads: Downloads,
@@ -22,6 +22,98 @@ pub struct Settings {
     /// Presentation preferences that can be absent from older settings files.
     #[serde(default, skip_serializing_if = "Table::is_empty")]
     pub table: Table,
+    /// Window colour preferences.
+    #[serde(default, skip_serializing_if = "Appearance::is_default")]
+    pub appearance: Appearance,
+    /// Diagnostic logging preferences.
+    #[serde(default, skip_serializing_if = "Log::is_default")]
+    pub log: Log,
+}
+
+/// Window appearance preferences.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Appearance {
+    /// Colour scheme used by the desktop window.
+    pub color_scheme: ColorScheme,
+    /// Widget style used by the desktop window.
+    #[serde(skip_serializing_if = "WidgetStyle::is_default")]
+    pub style: WidgetStyle,
+}
+
+impl Appearance {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Widget style for the desktop window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WidgetStyle {
+    /// Use the Fluent style.
+    #[default]
+    Fluent,
+    /// Use the Material style.
+    Material,
+    /// Use the Cupertino style.
+    Cupertino,
+    /// Use the COSMIC style.
+    Cosmic,
+}
+
+impl WidgetStyle {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "Serde passes a reference to the predicate"
+    )]
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Colour scheme for the desktop window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorScheme {
+    /// Follow the system preference.
+    #[default]
+    System,
+    /// Use light colours.
+    Light,
+    /// Use dark colours.
+    Dark,
+}
+
+/// Diagnostic logging preferences.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Log {
+    /// Minimum level for Torrentide events when there is no environment override.
+    pub level: LogLevel,
+}
+
+impl Log {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Minimum severity recorded for Torrentide events.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    /// Errors only.
+    Error,
+    /// Warnings and errors.
+    Warn,
+    /// Operational information and higher severities.
+    #[default]
+    Info,
+    /// Debug information and higher severities.
+    Debug,
+    /// All diagnostic events.
+    Trace,
 }
 
 /// Where new torrents are saved.
@@ -47,17 +139,33 @@ pub struct BitTorrent {
 }
 
 /// Presentation preferences for the torrent table.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Table {
     /// If absent, the GUI chooses its own default sort.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sort: Option<TableSort>,
+    /// Columns in display order; an empty list uses the GUI registry defaults.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<ColumnLayout>,
 }
 
 impl Table {
     fn is_empty(&self) -> bool {
-        self.sort.is_none()
+        self.sort.is_none() && self.columns.is_empty()
     }
+}
+
+/// A saved torrent table column.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColumnLayout {
+    /// The stable registry ID.
+    pub id: String,
+    /// The column width in logical pixels.
+    pub width: f32,
+    /// Whether the column is shown.
+    pub visible: bool,
 }
 
 /// A saved sort preference for the torrent table.
@@ -106,7 +214,17 @@ impl Settings {
                 dht: true,
                 lsd: true,
             },
-            table: Table { sort: None },
+            table: Table {
+                sort: None,
+                columns: Vec::new(),
+            },
+            appearance: Appearance {
+                color_scheme: ColorScheme::System,
+                style: WidgetStyle::Fluent,
+            },
+            log: Log {
+                level: LogLevel::Info,
+            },
         }
     }
 
@@ -165,12 +283,14 @@ mod tests {
     }
 
     #[test]
-    fn reads_a_settings_document_without_a_table_section() {
+    fn reads_a_legacy_settings_document_with_preference_defaults() {
         let mut expected = settings();
         expected.bittorrent.dht = false;
         expected.bittorrent.lsd = false;
 
         assert_eq!(Settings::from_toml(DOCUMENT).unwrap(), expected);
+        assert_eq!(expected.appearance.color_scheme, ColorScheme::System);
+        assert_eq!(expected.log.level, LogLevel::Info);
     }
 
     #[test]
@@ -180,7 +300,71 @@ mod tests {
         assert!(text.contains("version = 1"), "{text}");
         let document: toml::Table = text.parse().unwrap();
         assert!(!document.contains_key("table"), "{text}");
+        assert!(!document.contains_key("appearance"), "{text}");
+        assert!(!document.contains_key("log"), "{text}");
         assert_eq!(Settings::from_toml(&text).unwrap(), settings());
+    }
+
+    #[test]
+    fn appearance_and_log_preferences_round_trip() {
+        for (scheme, scheme_text) in [(ColorScheme::Light, "light"), (ColorScheme::Dark, "dark")] {
+            for (level, level_text) in [
+                (LogLevel::Error, "error"),
+                (LogLevel::Warn, "warn"),
+                (LogLevel::Debug, "debug"),
+                (LogLevel::Trace, "trace"),
+            ] {
+                let mut expected = settings();
+                expected.appearance.color_scheme = scheme;
+                expected.log.level = level;
+                let text = expected.to_toml().unwrap();
+                assert!(text.contains(&format!("color_scheme = \"{scheme_text}\"")));
+                assert!(text.contains(&format!("level = \"{level_text}\"")));
+                assert_eq!(Settings::from_toml(&text).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_appearance_and_log_preferences() {
+        for section in [
+            "[appearance]\ncolor_scheme = \"blue\"",
+            "[appearance]\nstyle = \"native\"",
+            "[log]\nlevel = \"verbose\"",
+            "[appearance]\nextra = true",
+            "[log]\nextra = true",
+        ] {
+            let text = format!("{DOCUMENT}\n{section}");
+            assert!(matches!(
+                Settings::from_toml(&text),
+                Err(SettingsError::Invalid(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn widget_styles_round_trip_and_default_to_fluent() {
+        let legacy = format!("{DOCUMENT}\n[appearance]\ncolor_scheme = \"dark\"");
+        let mut settings = Settings::from_toml(&legacy).unwrap();
+        assert_eq!(settings.appearance.style, WidgetStyle::Fluent);
+        for (style, name) in [
+            (WidgetStyle::Fluent, "fluent"),
+            (WidgetStyle::Material, "material"),
+            (WidgetStyle::Cupertino, "cupertino"),
+            (WidgetStyle::Cosmic, "cosmic"),
+        ] {
+            settings.appearance.style = style;
+            let text = settings.to_toml().unwrap();
+            assert_eq!(
+                text.contains(&format!("style = \"{name}\"")),
+                style != WidgetStyle::Fluent
+            );
+            assert_eq!(Settings::from_toml(&text).unwrap(), settings);
+            assert_eq!(
+                Settings::from_toml(&format!("{legacy}\nstyle = \"{name}\"")).unwrap(),
+                settings
+            );
+        }
     }
 
     #[test]
@@ -205,12 +389,37 @@ mod tests {
             let text = expected.to_toml().unwrap();
 
             assert!(text.contains("[table.sort]"), "{text}");
+            assert!(!text.contains("columns"), "{text}");
             assert!(
                 text.contains(&format!("direction = \"{spelling}\"")),
                 "{text}"
             );
             assert_eq!(Settings::from_toml(&text).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn written_table_columns_round_trip_in_display_order_with_sort() {
+        let mut expected = settings();
+        expected.table.sort = Some(TableSort {
+            column: "size".into(),
+            direction: SortDirection::Descending,
+        });
+        expected.table.columns = vec![
+            ColumnLayout {
+                id: "size".into(),
+                width: 120.5,
+                visible: false,
+            },
+            ColumnLayout {
+                id: "name".into(),
+                width: 300.0,
+                visible: true,
+            },
+        ];
+        let text = expected.to_toml().unwrap();
+        assert_eq!(text.matches("[[table.columns]]").count(), 2, "{text}");
+        assert_eq!(Settings::from_toml(&text).unwrap(), expected);
     }
 
     #[test]

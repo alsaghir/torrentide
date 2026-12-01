@@ -1,10 +1,11 @@
 //! `RqbitEngine` against isolated sessions, with peer connections limited to loopback.
 
-use std::{fs, path::Path, time::Duration};
+use std::{fs, net::TcpListener, path::Path, time::Duration};
 
+use librqbit::{Session, SessionOptions, SessionPersistenceConfig};
 use torrentide_core::{
-    AddOptions, AddSource, Engine, EngineError, Magnet, Paths, RemoveMode, Settings, TorrentId,
-    TorrentState, TorrentStatus,
+    AddOptions, AddSource, ClientHandle, Database, Engine, EngineError, Magnet, Paths, RemoveMode,
+    Settings, TorrentId, TorrentState, TorrentStatus,
 };
 use torrentide_engine_rqbit::RqbitEngine;
 use torrentide_testkit::{PAYLOAD_NAME, isolated_session, listening_seed, payload_torrent};
@@ -54,13 +55,30 @@ fn state(engine: &RqbitEngine, id: TorrentId) -> Option<TorrentState> {
 /// Polls until the torrent reaches `expected`: the hash check runs in the background.
 // TODO: wait on engine events instead of polling once the engine reports them.
 async fn wait_for_state(engine: &RqbitEngine, id: TorrentId, expected: TorrentState) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while state(engine, id).as_ref() != Some(&expected) {
+    wait_for_status(engine, id, Duration::from_secs(10), |s| s.state == expected).await;
+}
+
+async fn wait_for_status(
+    engine: &RqbitEngine,
+    id: TorrentId,
+    deadline: Duration,
+    ready: impl Fn(&TorrentStatus) -> bool,
+) -> TorrentStatus {
+    tokio::time::timeout(deadline, async {
+        loop {
+            if let Some(status) = status(engine, id).filter(&ready) {
+                return status;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .unwrap_or_else(|_| panic!("expected {expected:?}, got {:?}", state(engine, id)));
+    .unwrap_or_else(|_| {
+        panic!(
+            "torrent {id} did not reach expected status: {:?}",
+            status(engine, id)
+        )
+    })
 }
 
 #[tokio::test]
@@ -97,7 +115,7 @@ async fn torrent_id_rejects_invalid_metadata() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn adds_magnet_with_metadata_from_peer() {
+async fn adds_magnet_before_fetching_metadata_from_peer() {
     let seed_dir = tempfile::tempdir().unwrap();
     let (payload, torrent) = payload_torrent(seed_dir.path()).await;
     let (_seeder, addr) = listening_seed(seed_dir.path(), &torrent).await;
@@ -111,46 +129,151 @@ async fn adds_magnet_with_metadata_from_peer() {
     let magnet_id = magnet.id();
     let source = AddSource::Magnet(magnet);
     assert_eq!(engine.torrent_id(&source).unwrap(), magnet_id);
-    let added = tokio::time::timeout(
-        Duration::from_secs(60),
+    let added = add_magnet(&engine, leech_dir.path(), source, false)
+        .await
+        .unwrap();
+
+    assert_eq!(added, id);
+    let first = status(&engine, id).expect("magnet visible immediately");
+    let size = u64::try_from(payload.len()).unwrap();
+    if first.state == TorrentState::FetchingMetadata {
+        assert_eq!(first.name.as_deref(), Some("wrong-name"));
+        assert_eq!(first.size, 0);
+    } else {
+        assert_eq!(first.name.as_deref(), Some(PAYLOAD_NAME));
+        assert_eq!(first.size, size);
+    }
+    wait_for_metadata(&engine, id, size).await;
+    engine.stop().await;
+}
+
+async fn wait_for_metadata(engine: &RqbitEngine, id: TorrentId, size: u64) {
+    wait_for_status(engine, id, Duration::from_secs(60), |s| {
+        s.state != TorrentState::FetchingMetadata
+            && s.name.as_deref() == Some(PAYLOAD_NAME)
+            && s.size == size
+    })
+    .await;
+}
+
+async fn add_magnet(
+    engine: &RqbitEngine,
+    path: &Path,
+    source: AddSource,
+    start_paused: bool,
+) -> Result<TorrentId, EngineError> {
+    tokio::time::timeout(
+        Duration::from_secs(5),
         engine.add(
             source,
             AddOptions {
-                save_path: leech_dir.path().to_owned(),
-                start_paused: false,
+                save_path: path.to_owned(),
+                start_paused,
             },
         ),
     )
     .await
-    .expect("metadata arrives within 60 s")
-    .unwrap();
-
-    assert_eq!(added, id);
-    let resolved = status(&engine, id).expect("resolved torrent in snapshot");
-    assert_eq!(resolved.name.as_deref(), Some(PAYLOAD_NAME));
-    assert_eq!(resolved.size, u64::try_from(payload.len()).unwrap());
+    .expect("adding a magnet does not wait for peers")
 }
 
 #[tokio::test]
-async fn rejects_magnet_without_peer_source() {
+async fn magnet_without_peer_source_fails() {
     let dir = tempfile::tempdir().unwrap();
     let engine = RqbitEngine::new(isolated_session(dir.path(), None).await);
     let id = TorrentId::from_info_hash([1; 20]);
-    let magnet = format!("magnet:?xt=urn:btih:{id}").parse().unwrap();
-    let result = tokio::time::timeout(
-        Duration::from_secs(10),
-        engine.add(
-            AddSource::Magnet(magnet),
-            AddOptions {
-                save_path: dir.path().to_owned(),
-                start_paused: false,
-            },
-        ),
+    let magnet = format!("magnet:?xt=urn:btih:{id}&dn=Pending")
+        .parse()
+        .unwrap();
+    let added = add_magnet(&engine, dir.path(), AddSource::Magnet(magnet), false)
+        .await
+        .unwrap();
+
+    assert_eq!(added, id);
+    let failed = wait_for_status(&engine, id, Duration::from_secs(10), |s| {
+        matches!(&s.state, TorrentState::Failed(error) if error.contains("no known way to resolve peers"))
+    })
+    .await;
+    assert_eq!(failed.name.as_deref(), Some("Pending"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn magnet_added_paused_waits_for_resume() {
+    let seed_dir = tempfile::tempdir().unwrap();
+    let (payload, torrent) = payload_torrent(seed_dir.path()).await;
+    let (_seeder, addr) = listening_seed(seed_dir.path(), &torrent).await;
+    let id = TorrentId::from_info_hash(torrent.info_hash().0);
+    let magnet = format!("magnet:?xt=urn:btih:{id}&x.pe={addr}")
+        .parse()
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let engine = RqbitEngine::new(isolated_session(dir.path(), None).await);
+
+    assert_eq!(
+        add_magnet(&engine, dir.path(), AddSource::Magnet(magnet), true)
+            .await
+            .unwrap(),
+        id
+    );
+    let paused = status(&engine, id).unwrap();
+    assert_eq!(paused.state, TorrentState::Paused);
+    assert_eq!(paused.name, None);
+    assert_eq!(paused.size, 0);
+
+    engine.resume(id).await.unwrap();
+    wait_for_metadata(&engine, id, u64::try_from(payload.len()).unwrap()).await;
+    engine.stop().await;
+}
+
+fn unresponsive_peer() -> (TcpListener, Magnet) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let id = TorrentId::from_info_hash([1; 20]);
+    let addr = listener.local_addr().unwrap();
+    let magnet = format!("magnet:?xt=urn:btih:{id}&x.pe={addr}")
+        .parse()
+        .unwrap();
+    (listener, magnet)
+}
+
+#[tokio::test]
+async fn pending_magnet_can_be_paused_and_removed() {
+    let (_listener, magnet) = unresponsive_peer();
+    let dir = tempfile::tempdir().unwrap();
+    let engine = RqbitEngine::new(isolated_session(dir.path(), None).await);
+    let id = add_magnet(&engine, dir.path(), AddSource::Magnet(magnet), false)
+        .await
+        .unwrap();
+
+    assert_eq!(state(&engine, id), Some(TorrentState::FetchingMetadata));
+    engine.pause(id).await.unwrap();
+    assert_eq!(state(&engine, id), Some(TorrentState::Paused));
+    engine.resume(id).await.unwrap();
+    assert_eq!(state(&engine, id), Some(TorrentState::FetchingMetadata));
+    engine.remove(id, RemoveMode::KeepFiles).await.unwrap();
+    assert_eq!(status(&engine, id), None);
+    assert!(matches!(
+        engine.remove(id, RemoveMode::KeepFiles).await,
+        Err(EngineError::UnknownTorrent(missing)) if missing == id
+    ));
+}
+
+#[tokio::test]
+async fn adding_a_pending_magnet_twice_is_rejected() {
+    let (_listener, magnet) = unresponsive_peer();
+    let dir = tempfile::tempdir().unwrap();
+    let engine = RqbitEngine::new(isolated_session(dir.path(), None).await);
+    let id = add_magnet(
+        &engine,
+        dir.path(),
+        AddSource::Magnet(magnet.clone()),
+        false,
     )
     .await
-    .expect("magnet without peer sources is rejected within 10 s");
-
-    assert!(matches!(result, Err(EngineError::Backend(_))));
+    .unwrap();
+    assert!(matches!(
+        add_magnet(&engine, dir.path(), AddSource::Magnet(magnet), false).await,
+        Err(EngineError::AlreadyAdded(duplicate)) if duplicate == id
+    ));
+    engine.stop().await;
 }
 
 #[tokio::test]
@@ -326,6 +449,71 @@ async fn restart_restores_the_torrents() {
     assert_eq!(restored.size, payload_size);
     assert_eq!(restored.done, payload_size);
     engine.stop().await;
+}
+
+#[tokio::test]
+async fn restart_restores_a_paused_pending_magnet() {
+    let (_root, paths, settings) = test_setup();
+    let start_engine = || async {
+        let session = Session::new_with_opts(
+            settings.downloads.dir.clone(),
+            SessionOptions {
+                dht: None,
+                disable_local_service_discovery: true,
+                listen: None,
+                persistence: Some(SessionPersistenceConfig::Json {
+                    folder: Some(paths.data_dir().join("engine")),
+                }),
+                ..SessionOptions::default()
+            },
+        )
+        .await
+        .expect("isolated persistent session starts");
+        RqbitEngine::new(session)
+    };
+    let tick = Duration::from_secs(1);
+    let magnet: Magnet =
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=My%20Download"
+            .parse()
+            .expect("valid magnet");
+    let expected_id = magnet.id();
+
+    let engine = start_engine().await;
+    let database = Database::open(&paths).expect("database opens");
+    let handle = ClientHandle::spawn(engine, database, tick)
+        .await
+        .expect("client starts");
+    handle
+        .client()
+        .add(
+            AddSource::Magnet(magnet),
+            AddOptions {
+                save_path: settings.downloads.dir.clone(),
+                start_paused: true,
+            },
+        )
+        .await
+        .expect("paused magnet added");
+    handle.shutdown().await.stop().await;
+
+    let engine = start_engine().await;
+    assert_eq!(
+        engine.snapshot(),
+        [],
+        "the engine did not save the pending magnet"
+    );
+    let database = Database::open(&paths).expect("database reopens");
+    let handle = ClientHandle::spawn(engine, database, tick)
+        .await
+        .expect("client restarts");
+
+    let torrents = handle.client().snapshot();
+    assert_eq!(torrents.borrow().len(), 1);
+    let restored = torrents.borrow()[0].status.clone();
+    assert_eq!(restored.id, expected_id);
+    assert_eq!(restored.state, TorrentState::Paused);
+    assert_eq!(restored.name.as_deref(), Some("My Download"));
+    handle.shutdown().await.stop().await;
 }
 
 #[tokio::test]

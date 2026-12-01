@@ -10,17 +10,17 @@ use tempfile::TempDir;
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
 use tokio::time;
-use torrentide::{App, PickedFiles};
+use torrentide::{App, PickedFiles, PickedFolder, Pickers, StartError};
 use torrentide_core::{
-    AddOptions, AddSource, Client, Paths, RemoveMode, Settings, SettingsFile, SortDirection,
-    TableSort, Torrent, TorrentId, TorrentState,
+    AddOptions, AddSource, Client, ColorScheme, Paths, RemoveMode, Settings, SettingsFile,
+    SortDirection, TableSort, Torrent, TorrentId, TorrentState, WidgetStyle,
 };
 use torrentide_gui::{
     Driver,
     columns::{self, Activity, ColumnId},
     init_testing,
 };
-use torrentide_testkit::{PAYLOAD_NAME, payload_torrent, seed};
+use torrentide_testkit::{PAYLOAD_NAME, listening_seed, payload_torrent, seed};
 
 const SNAPSHOT_DEADLINE: Duration = Duration::from_secs(10);
 const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(60);
@@ -66,6 +66,17 @@ fn write_torrent(root: &Path, name: &str, length: u16) -> PathBuf {
 
 fn picks(files: Vec<PathBuf>) -> impl Fn() -> PickedFiles {
     move || Box::pin(std::future::ready(files.clone()))
+}
+
+fn start(paths: &Paths, files: impl Fn() -> PickedFiles + 'static) -> Result<App, StartError> {
+    App::start(
+        paths,
+        Pickers {
+            files,
+            folder: || -> PickedFolder { Box::pin(std::future::ready(None)) },
+        },
+        None,
+    )
 }
 
 fn add_paused(
@@ -188,7 +199,7 @@ fn stored_torrent_is_shown_and_restored_after_closing() {
     init_testing();
     let (root, paths) = portable_root(free_port(), None);
     let runtime = Runtime::new().expect("test runtime");
-    let app = App::start(&paths, picks(Vec::new())).expect("start desktop app");
+    let app = start(&paths, picks(Vec::new())).expect("start desktop app");
     let id = add_paused(app.client(), &runtime, &root, "a", 1);
     let rows = run_until(app, &runtime, SNAPSHOT_DEADLINE, move |torrents| {
         torrents.iter().any(|torrent| torrent.status.id == id)
@@ -196,7 +207,7 @@ fn stored_torrent_is_shown_and_restored_after_closing() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0][column(ColumnId::NAME)], "a");
 
-    let app = App::start(&paths, picks(Vec::new())).expect("restart desktop app");
+    let app = start(&paths, picks(Vec::new())).expect("restart desktop app");
     let rows = run_until(app, &runtime, SNAPSHOT_DEADLINE, |_| true);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0][column(ColumnId::NAME)], "a");
@@ -213,17 +224,114 @@ fn stored_torrents_follow_saved_size_sort_at_startup() {
         }),
     );
     let runtime = Runtime::new().expect("test runtime");
-    let app = App::start(&paths, picks(Vec::new())).expect("start desktop app");
+    let app = start(&paths, picks(Vec::new())).expect("start desktop app");
     for (name, length) in [("a", 1), ("b", 2)] {
         add_paused(app.client(), &runtime, &root, name, length);
     }
     app.shutdown();
 
-    let app = App::start(&paths, picks(Vec::new())).expect("restart desktop app");
+    let app = start(&paths, picks(Vec::new())).expect("restart desktop app");
     let rows = run_until(app, &runtime, SNAPSHOT_DEADLINE, |torrents| {
         torrents.len() == 2
     });
     assert_eq!(names(&rows), ["b", "a"]);
+}
+
+#[test]
+fn widget_style_applies_on_save_and_survives_restart() {
+    init_testing();
+    let (_root, paths) = portable_root(free_port(), None);
+    let runtime = Runtime::new().expect("test runtime");
+    let app = start(&paths, picks(Vec::new())).expect("start desktop app");
+    run_scenario(app, &runtime, SNAPSHOT_DEADLINE, |_, driver| async move {
+        assert_eq!(driver.style().await.unwrap(), WidgetStyle::Fluent);
+        driver.click("Preferences…").await.unwrap();
+        driver.choose("Widget style", "Cupertino").await.unwrap();
+        driver.click("Save").await.unwrap();
+        assert_eq!(driver.style().await.unwrap(), WidgetStyle::Cupertino);
+    });
+    let saved = SettingsFile::load_logged(&paths).expect("load saved preferences");
+    assert_eq!(saved.appearance.style, WidgetStyle::Cupertino);
+
+    let app = start(&paths, picks(Vec::new())).expect("restart desktop app");
+    run_scenario(app, &runtime, SNAPSHOT_DEADLINE, |_, driver| async move {
+        assert_eq!(driver.style().await.unwrap(), WidgetStyle::Cupertino);
+        driver.click("Preferences…").await.unwrap();
+        assert_eq!(
+            driver.combo_value("Widget style").await.unwrap().as_deref(),
+            Some("Cupertino")
+        );
+    });
+}
+
+#[test]
+fn preferences_persist_and_redirect_subsequent_downloads() {
+    init_testing();
+    let (root, paths) = portable_root(free_port(), None);
+    let runtime = Runtime::new().expect("test runtime");
+    let folder = root.path().join("new downloads");
+    fs::create_dir(&folder).expect("create the selected folder");
+    let picked_folder = folder.clone();
+    let app = App::start(
+        &paths,
+        Pickers {
+            files: picks(vec![write_torrent(root.path(), "a", 1)]),
+            folder: move || -> PickedFolder {
+                Box::pin(std::future::ready(Some(picked_folder.clone())))
+            },
+        },
+        None,
+    )
+    .expect("start desktop app");
+
+    let selected = folder.clone();
+    let settings_paths = paths.clone();
+    run_scenario(
+        app,
+        &runtime,
+        SNAPSHOT_DEADLINE,
+        |mut snapshots, driver| async move {
+            driver.click("Preferences…").await.unwrap();
+            driver.click("Browse…").await.unwrap();
+            while driver.editor_text("Save folder").await.unwrap().as_deref() != selected.to_str() {
+                tokio::task::yield_now().await;
+            }
+            driver.choose("Colour scheme", "Dark").await.unwrap();
+            driver.click("Save").await.unwrap();
+            assert_eq!(driver.color_scheme().await.unwrap(), ColorScheme::Dark);
+            driver.click("Size").await.unwrap();
+            let saved = SettingsFile::load_logged(&settings_paths).expect("load saved preferences");
+            assert_eq!(saved.downloads.dir, selected);
+            assert_eq!(saved.appearance.color_scheme, ColorScheme::Dark);
+            assert_eq!(saved.table.sort.expect("saved sort").column, "size");
+
+            driver.click("Add torrent file…").await.unwrap();
+            wait_for_state(&mut snapshots, |state| *state == TorrentState::Running).await;
+            assert!(
+                selected.join("a").is_file(),
+                "torrent did not use {selected:?}"
+            );
+        },
+    );
+    assert!(!root.path().join("downloads/a").exists());
+
+    let app = start(&paths, picks(Vec::new())).expect("restart desktop app");
+    run_scenario(app, &runtime, SNAPSHOT_DEADLINE, |_, driver| async move {
+        assert_eq!(driver.color_scheme().await.unwrap(), ColorScheme::Dark);
+        driver.click("Preferences…").await.unwrap();
+        assert_eq!(
+            driver.editor_text("Save folder").await.unwrap().as_deref(),
+            folder.to_str()
+        );
+        assert_eq!(
+            driver
+                .combo_value("Colour scheme")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Dark")
+        );
+    });
 }
 
 #[test]
@@ -236,14 +344,17 @@ fn toolbar_adds_the_picked_torrent_files() {
         write_torrent(root.path(), "b", 2),
     ];
     let payload = root.path().join("downloads/a");
-    let app = App::start(&paths, picks(picked)).expect("start desktop app");
+    let app = start(&paths, picks(picked)).expect("start desktop app");
 
     run_scenario(
         app,
         &runtime,
         SNAPSHOT_DEADLINE,
         |mut snapshots, driver| async move {
-            driver.click("Add…").await.expect("click Add…");
+            driver
+                .click("Add torrent file…")
+                .await
+                .expect("click Add torrent file…");
             snapshots
                 .wait_for(|torrents| {
                     torrents.len() == 2
@@ -274,14 +385,17 @@ fn toolbar_add_skips_unreadable_files() {
         root.path().join("missing.torrent"),
         write_torrent(root.path(), "a", 1),
     ];
-    let app = App::start(&paths, picks(picked)).expect("start desktop app");
+    let app = start(&paths, picks(picked)).expect("start desktop app");
 
     let rows = run_scenario(
         app,
         &runtime,
         SNAPSHOT_DEADLINE,
         |mut snapshots, driver| async move {
-            driver.click("Add…").await.expect("click Add…");
+            driver
+                .click("Add torrent file…")
+                .await
+                .expect("click Add torrent file…");
             snapshots
                 .wait_for(|torrents| {
                     matches!(torrents.as_slice(), [torrent] if torrent.status.name.as_deref() == Some("a"))
@@ -295,11 +409,45 @@ fn toolbar_add_skips_unreadable_files() {
 }
 
 #[test]
+fn corrupt_torrent_add_shows_a_status_bar_failure() {
+    init_testing();
+    let (root, paths) = portable_root(free_port(), None);
+    let runtime = Runtime::new().expect("test runtime");
+    let corrupt = root.path().join("corrupt.torrent");
+    fs::write(&corrupt, b"not a torrent").expect("write corrupt torrent file");
+    let app = start(&paths, picks(vec![corrupt])).expect("start desktop app");
+
+    run_scenario(app, &runtime, SNAPSHOT_DEADLINE, |_, driver| async move {
+        driver
+            .click("Add torrent file…")
+            .await
+            .expect("click Add torrent file…");
+        let failure = loop {
+            if let Some(text) = driver
+                .text_value("Action failure")
+                .await
+                .expect("read status bar")
+            {
+                break text;
+            }
+        };
+        assert!(
+            failure.starts_with("Could not add torrent file: "),
+            "{failure}"
+        );
+        assert!(
+            failure.contains("corrupt.torrent: the engine failed: "),
+            "{failure}"
+        );
+    });
+}
+
+#[test]
 fn toolbar_resumes_and_pauses_the_selected_torrent() {
     init_testing();
     let (root, paths) = portable_root(free_port(), None);
     let runtime = Runtime::new().expect("test runtime");
-    let app = App::start(&paths, picks(Vec::new())).expect("start desktop app");
+    let app = start(&paths, picks(Vec::new())).expect("start desktop app");
     add_paused(app.client(), &runtime, &root, "a", 1);
 
     run_scenario(
@@ -330,7 +478,7 @@ fn row_menu_resumes_and_pauses_the_torrent() {
     init_testing();
     let (root, paths) = portable_root(free_port(), None);
     let runtime = Runtime::new().expect("test runtime");
-    let app = App::start(&paths, picks(Vec::new())).expect("start desktop app");
+    let app = start(&paths, picks(Vec::new())).expect("start desktop app");
     add_paused(app.client(), &runtime, &root, "a", 1);
 
     run_scenario(
@@ -374,7 +522,7 @@ fn remove_from_toolbar(mode: RemoveMode) {
     init_testing();
     let (root, paths) = portable_root(free_port(), None);
     let runtime = Runtime::new().expect("test runtime");
-    let app = App::start(&paths, picks(Vec::new())).expect("start desktop app");
+    let app = start(&paths, picks(Vec::new())).expect("start desktop app");
     add_paused(app.client(), &runtime, &root, "a", 1);
     let payload = root.path().join("downloads").join("a");
     let before_removal = payload.clone();
@@ -417,7 +565,7 @@ fn remove_from_toolbar(mode: RemoveMode) {
         "payload after {choice}"
     );
 
-    let app = App::start(&paths, picks(Vec::new())).expect("restart desktop app");
+    let app = start(&paths, picks(Vec::new())).expect("restart desktop app");
     let rows = run_until(app, &runtime, SNAPSHOT_DEADLINE, |_| true);
     assert!(
         rows.is_empty(),
@@ -430,7 +578,7 @@ fn clicked_sort_is_saved_and_restored_after_restart() {
     init_testing();
     let (root, paths) = portable_root(free_port(), None);
     let runtime = Runtime::new().expect("test runtime");
-    let app = App::start(&paths, picks(Vec::new())).expect("start desktop app");
+    let app = start(&paths, picks(Vec::new())).expect("start desktop app");
     for (name, length) in [("a", 2), ("b", 1)] {
         add_paused(app.client(), &runtime, &root, name, length);
     }
@@ -451,7 +599,7 @@ fn clicked_sort_is_saved_and_restored_after_restart() {
         },
     );
 
-    let app = App::start(&paths, picks(Vec::new())).expect("restart desktop app");
+    let app = start(&paths, picks(Vec::new())).expect("restart desktop app");
     let rows = run_until(app, &runtime, SNAPSHOT_DEADLINE, |torrents| {
         torrents.len() == 2
     });
@@ -459,11 +607,47 @@ fn clicked_sort_is_saved_and_restored_after_restart() {
 }
 
 #[test]
+fn edited_column_layout_is_saved_and_restored_after_restart() {
+    init_testing();
+    let (root, paths) = portable_root(free_port(), None);
+    let runtime = Runtime::new().expect("test runtime");
+    let app = start(&paths, picks(Vec::new())).expect("start desktop app");
+    add_paused(app.client(), &runtime, &root, "example", 2);
+
+    let edited = run_scenario(app, &runtime, SNAPSHOT_DEADLINE, |_, driver| async move {
+        let before = shown_rows(&driver, 1).await;
+        driver
+            .open_header_menu("Name")
+            .await
+            .expect("open the column menu");
+        driver.click_menu_item("✓  Size").await.expect("hide Size");
+        let mut expected = before;
+        expected[0].remove(column(ColumnId::SIZE));
+        assert_eq!(
+            driver.cell_texts().await.expect("read edited rows"),
+            expected
+        );
+    });
+    let saved = SettingsFile::load_logged(&paths).expect("reload settings from disk");
+    let size = &saved.table.columns[column(ColumnId::SIZE)];
+    assert_eq!(size.id, "size");
+    assert!(!size.visible);
+
+    let app = start(&paths, picks(Vec::new())).expect("restart desktop app");
+    let restored = run_until(app, &runtime, SNAPSHOT_DEADLINE, |torrents| {
+        torrents.len() == 1
+    });
+    // Engine activity may differ while the restored torrent initializes.
+    assert_eq!(restored[0].len(), edited[0].len());
+    assert_eq!(restored[0][..2], edited[0][..2]);
+}
+
+#[test]
 fn selected_torrent_stays_selected_after_sorting() {
     init_testing();
     let (root, paths) = portable_root(free_port(), None);
     let runtime = Runtime::new().expect("test runtime");
-    let app = App::start(&paths, picks(Vec::new())).expect("start desktop app");
+    let app = start(&paths, picks(Vec::new())).expect("start desktop app");
     for (name, length) in [("a", 2), ("b", 1)] {
         add_paused(app.client(), &runtime, &root, name, length);
     }
@@ -496,7 +680,7 @@ fn download_from_a_peer_reaches_seeding() {
     let runtime = Runtime::new().expect("seeder runtime");
     let seed_dir = tempfile::tempdir().expect("seeder dir");
     let (content, torrent) = runtime.block_on(payload_torrent(seed_dir.path()));
-    let app = App::start(&paths, picks(Vec::new())).expect("start desktop app");
+    let app = start(&paths, picks(Vec::new())).expect("start desktop app");
     let id = runtime
         .block_on(app.client().add(
             AddSource::TorrentFile(torrent.as_bytes().expect("torrent serialises").to_vec()),
@@ -518,6 +702,55 @@ fn download_from_a_peer_reaches_seeding() {
                 && status.done >= status.size
         })
     });
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][column(ColumnId::NAME)], PAYLOAD_NAME);
+    assert_eq!(rows[0][column(ColumnId::PROGRESS)], "100.0%");
+    assert_eq!(rows[0][column(ColumnId::STATE)], "Seeding");
+    assert_eq!(
+        fs::read(root.path().join("downloads").join(PAYLOAD_NAME))
+            .expect("read downloaded payload"),
+        content
+    );
+}
+
+#[test]
+fn magnet_dialog_download_from_a_peer_reaches_seeding() {
+    init_testing();
+    let (root, paths) = portable_root(free_port(), None);
+    let runtime = Runtime::new().expect("seeder runtime");
+    let seed_dir = tempfile::tempdir().expect("seeder dir");
+    let (content, torrent) = runtime.block_on(payload_torrent(seed_dir.path()));
+    let (_seeder, peer) = runtime.block_on(listening_seed(seed_dir.path(), &torrent));
+    let id = TorrentId::from_info_hash(torrent.info_hash().0);
+    let link = format!("magnet:?xt=urn:btih:{id}&x.pe={peer}");
+    let app = start(&paths, picks(Vec::new())).expect("start desktop app");
+
+    let rows = run_scenario(
+        app,
+        &runtime,
+        DOWNLOAD_DEADLINE,
+        |mut snapshots, driver| async move {
+            driver
+                .click("Add magnet link…")
+                .await
+                .expect("open magnet dialog");
+            driver
+                .set_text("Magnet links", &link)
+                .await
+                .expect("enter magnet link");
+            driver.click("Add").await.expect("submit magnet link");
+            snapshots
+                .wait_for(|torrents| {
+                    matches!(torrents.as_slice(), [torrent] if torrent.status.id == id
+                    && torrent.status.state == TorrentState::Running
+                    && torrent.status.size > 0
+                    && torrent.status.done >= torrent.status.size)
+                })
+                .await
+                .expect("download completed");
+            wait_for_shown_state(&driver, |state| state == Activity::Seeding.label()).await;
+        },
+    );
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0][column(ColumnId::NAME)], PAYLOAD_NAME);
     assert_eq!(rows[0][column(ColumnId::PROGRESS)], "100.0%");

@@ -2,7 +2,7 @@
 
 use std::{env, process::ExitCode};
 
-use torrentide::{App, PickedFiles, StartError};
+use torrentide::{App, PickedFiles, PickedFolder, Pickers, StartError};
 use torrentide_core::logging::{self, LogError, LogGuard};
 use torrentide_core::{HomeNotFound, Paths, error_chain};
 use torrentide_gui::RunError;
@@ -20,14 +20,14 @@ enum DesktopError {
 }
 
 fn main() -> ExitCode {
-    let (paths, _log) = match startup() {
+    let (paths, log) = match startup() {
         Ok(started) => started,
         Err(error) => {
             eprintln!("torrentide: {}", error_chain(&error));
             return ExitCode::FAILURE;
         }
     };
-    run(&paths).unwrap_or_else(|error| report_error(&error))
+    run(&paths, &log).unwrap_or_else(|error| report_error(&error))
 }
 
 fn startup() -> Result<(Paths, LogGuard), DesktopError> {
@@ -36,8 +36,15 @@ fn startup() -> Result<(Paths, LogGuard), DesktopError> {
     Ok((paths, log))
 }
 
-fn run(paths: &Paths) -> Result<ExitCode, DesktopError> {
-    let app = App::start(paths, pick_torrent_files)?;
+fn run(paths: &Paths, log: &LogGuard) -> Result<ExitCode, DesktopError> {
+    let app = App::start(
+        paths,
+        Pickers {
+            files: pick_torrent_files,
+            folder: pick_folder,
+        },
+        Some(log.filter()),
+    )?;
     let exit = match app.run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => report_error(&error.into()),
@@ -58,6 +65,15 @@ fn pick_torrent_files() -> PickedFiles {
                     .map(|file| file.path().to_owned())
                     .collect()
             })
+    })
+}
+
+fn pick_folder() -> PickedFolder {
+    Box::pin(async {
+        rfd::AsyncFileDialog::new()
+            .pick_folder()
+            .await
+            .map(|folder| folder.path().to_owned())
     })
 }
 

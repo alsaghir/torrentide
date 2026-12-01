@@ -1,16 +1,45 @@
-import { Button, ListView, Palette } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, ListView, Palette, ScrollView, TextEdit } from "std-widgets.slint";
+
+export struct PreferencesDraft {
+    folder: string,
+    port: string,
+    dht: bool,
+    lsd: bool,
+    scheme: int,
+    style: int,
+    log-level: int,
+}
+
+export enum PreferencesError { folder, port, save, folder-encoding, browse }
+
+component PreferencesLabel inherits Text {
+    color: Palette.foreground;
+    wrap: word-wrap;
+}
+
+component PreferencesSection inherits PreferencesLabel {
+    font-weight: 600;
+}
 
 export enum CellAlign { start, end }
 
 export enum CellKind { text, progress }
+export enum TableMove { up, down, home, end, page-up, page-down, all }
 
 export enum ToolbarAction { pause, resume, remove-keeping-files, remove-deleting-files }
+
+export enum FailureKind { none, add-file, add-magnet, pause, resume, remove }
 
 export struct ColumnSpec {
     id: string,
     width: length,
     align: CellAlign,
     kind: CellKind,
+}
+
+export struct ColumnChoice {
+    id: string,
+    visible: bool,
 }
 
 export struct Cell {
@@ -80,13 +109,24 @@ component HeaderCell inherits Rectangle {
     in property <bool> sorted;
     in property <bool> ascending;
     private property <string> indicator: !root.sorted ? "" : root.ascending ? " ▲" : " ▼";
+    private property <length> drag-threshold: 5px;
+    private property <length> press-x;
+    private property <length> start-width;
+    private property <length> resize-start-x;
     callback sort-clicked(string);
+    callback dropped(string, length);
+    callback resize(string, length, bool);
+    callback focus-table();
+    callback menu-requested(Point);
 
     // Slint does not provide a table column header role.
     accessible-role: button;
     accessible-label: root.text;
     accessible-description: !root.sorted ? "" : root.ascending ? @tr("Sorted ascending") : @tr("Sorted descending");
-    accessible-action-default => { root.sort-clicked(root.column-id); }
+    accessible-action-default => {
+        root.focus-table();
+        root.sort-clicked(root.column-id);
+    }
 
     TableCell {
         text: root.text + root.indicator;
@@ -94,30 +134,395 @@ component HeaderCell inherits Rectangle {
     }
 
     TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.sort-clicked(root.column-id); }
+        mouse-cursor: self.pressed && abs(self.mouse-x - root.press-x) >= root.drag-threshold ? grabbing : pointer;
+        pointer-event(event) => {
+            if event.button == PointerEventButton.left {
+                if event.kind == PointerEventKind.down {
+                    root.focus-table();
+                    root.press-x = self.mouse-x;
+                } else if event.kind == PointerEventKind.up {
+                    if abs(self.mouse-x - root.press-x) >= root.drag-threshold {
+                        root.dropped(root.column-id, self.absolute-position.x + self.mouse-x);
+                    } else if self.has-hover {
+                        root.sort-clicked(root.column-id);
+                    }
+                }
+            } else if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                root.menu-requested({ x: self.absolute-position.x + self.mouse-x,
+                    y: self.absolute-position.y + self.mouse-y });
+            }
+        }
+    }
+
+    TouchArea {
+        width: 6px;
+        x: parent.width - self.width;
+        mouse-cursor: col-resize;
+        accessible-role: slider;
+        accessible-label: @tr("Resize {0} column", root.text);
+        accessible-value: "\{parent.width / 1px}";
+        pointer-event(event) => {
+            if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                root.focus-table();
+                root.resize-start-x = self.absolute-position.x + self.mouse-x;
+                root.start-width = parent.width;
+            } else if event.button == PointerEventButton.left && event.kind == PointerEventKind.up {
+                root.resize(root.column-id, root.start-width + self.absolute-position.x + self.mouse-x - root.resize-start-x, true);
+            } else if event.kind == PointerEventKind.cancel {
+                root.resize(root.column-id, parent.width, true);
+            } else if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                root.menu-requested({ x: self.absolute-position.x + self.mouse-x,
+                    y: self.absolute-position.y + self.mouse-y });
+            }
+        }
+        moved => {
+            if self.pressed {
+                root.resize(root.column-id, root.start-width + self.absolute-position.x + self.mouse-x - root.resize-start-x, false);
+            }
+        }
     }
 }
 
+component StatusText inherits Text {
+    accessible-role: text;
+    color: Palette.foreground;
+    vertical-alignment: center;
+}
+
 export component MainWindow inherits Window {
+    forward-focus: table-focus;
     in property <[ColumnSpec]> columns;
+    in property <[ColumnChoice]> column-choices;
     in property <[TorrentRow]> rows;
     in property <string> sort-column;
     in property <bool> sort-ascending;
     in property <bool> can-pause;
     in property <bool> can-resume;
     in property <int> selected-count;
+    in property <string> torrent-count;
+    in property <string> download-rate;
+    in property <string> upload-rate;
+    in-out property <FailureKind> failure-kind;
+    in-out property <string> failure-detail;
+    callback dismiss-failure();
     callback sort-clicked(string);
+    callback column-dropped(string, length);
+    callback column-resized(string, length, bool);
+    callback column-toggled(string);
+    callback columns-reset();
+    callback table-moved(TableMove, bool, int);
     callback row-clicked(int, bool, bool);
     callback row-menu-requested(int);
     callback add-clicked();
+    pure callback magnet-prefill(string) -> string;
+    callback add-magnets(string) -> string;
     callback action-clicked(ToolbarAction);
+    out property <int> palette-scheme: Palette.color-scheme == ColorScheme.dark ? 2
+        : Palette.color-scheme == ColorScheme.light ? 1 : 0;
+    in property <PreferencesDraft> running-preferences;
+    out property <bool> preferences-open: preferences-dialog.is-open;
+    out property <bool> preferences-restart: draft-port != running-preferences.port
+        || draft-dht != running-preferences.dht || draft-lsd != running-preferences.lsd;
+    in-out property <bool> preferences-browsing;
+    private property <string> draft-folder;
+    private property <string> draft-port;
+    private property <bool> draft-dht;
+    private property <bool> draft-lsd;
+    private property <int> draft-scheme;
+    private property <int> draft-style;
+    private property <int> draft-level;
+    in-out property <string> preferences-error;
+    callback open-preferences();
+    callback save-preferences(PreferencesDraft);
+    callback browse-preferences();
     private property <length> row-height: 24px;
+    private property <bool> modal-open: magnet-dialog.is-open || preferences-dialog.is-open || confirm-removal.is-open;
+
+    public function reveal-row(index: int) {
+        table-rows.ensure-row-visible(index, ScrollBehavior.instant);
+    }
+
+    function open-magnets() {
+        clipboard-reader.paste();
+        root.magnet-text = root.magnet-prefill(clipboard-reader.text);
+        clipboard-reader.text = "";
+        magnet-dialog.show();
+    }
+
+    function open-header-menu(position: Point) {
+        table-focus.focus();
+        header-menu.show({ x: position.x - header-menu.absolute-position.x,
+            y: position.y - header-menu.absolute-position.y });
+    }
+    private property <string> magnet-text;
+
+    pure function failure-title() -> string {
+        if root.failure-kind == FailureKind.add-file { return @tr("Could not add torrent file"); }
+        if root.failure-kind == FailureKind.add-magnet { return @tr("Could not add magnet link"); }
+        if root.failure-kind == FailureKind.pause { return @tr("Could not pause"); }
+        if root.failure-kind == FailureKind.resume { return @tr("Could not resume"); }
+        if root.failure-kind == FailureKind.remove { return @tr("Could not remove"); }
+        return "";
+    }
 
     title: @tr("Torrentide");
     preferred-width: 900px;
     preferred-height: 600px;
     background: Palette.background;
+
+    public function apply-color-scheme(scheme: int) {
+        Palette.color-scheme = scheme == 2 ? ColorScheme.dark
+            : scheme == 1 ? ColorScheme.light : ColorScheme.unknown;
+    }
+
+    public function preferences-draft() -> PreferencesDraft {
+        return { folder: draft-folder, port: draft-port, dht: draft-dht, lsd: draft-lsd,
+            scheme: draft-scheme, style: draft-style, log-level: draft-level };
+    }
+
+    public function show-preferences(draft: PreferencesDraft) {
+        root.draft-folder = draft.folder;
+        root.draft-port = draft.port;
+        root.draft-dht = draft.dht;
+        root.draft-lsd = draft.lsd;
+        root.draft-scheme = draft.scheme;
+        root.draft-style = draft.style;
+        root.draft-level = draft.log-level;
+        root.preferences-error = "";
+        root.preferences-browsing = false;
+        preferences-dialog.show();
+    }
+
+    public function set-preferences-folder(path: string) {
+        root.draft-folder = path;
+    }
+
+    public function close-preferences() {
+        preferences-dialog.close();
+    }
+
+    public function show-preferences-error(kind: PreferencesError, detail: string) {
+        if kind == PreferencesError.folder {
+            root.preferences-error = @tr("Enter a download folder.");
+        } else if kind == PreferencesError.port {
+            root.preferences-error = @tr("Enter a listen port from 1 to 65535.");
+        } else if kind == PreferencesError.folder-encoding {
+            root.preferences-error = @tr("The selected folder is not valid UTF-8.");
+        } else if kind == PreferencesError.browse {
+            root.preferences-error = @tr("Could not open the folder picker.");
+        } else {
+            root.preferences-error = @tr("Could not save preferences: {}", detail);
+        }
+    }
+
+    preferences-dialog := PopupWindow {
+        // The overlay blocks background clicks without disabling Escape.
+        close-policy: close-on-click-outside;
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+
+        Rectangle {
+            background: #0005;
+
+            Rectangle {
+                width: min(520px, max(0px, parent.width - 32px));
+                height: min(panel.preferred-height, max(0px, parent.height - 32px));
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                background: Palette.background;
+                border-color: Palette.foreground.with-alpha(0.35);
+                border-width: 1px;
+                border-radius: 6px;
+
+                panel := VerticalLayout {
+                    padding: 16px;
+                    spacing: 8px;
+
+                    ScrollView {
+                        preferred-height: content.preferred-height;
+                        vertical-stretch: 1;
+                        content-height: content.preferred-height;
+                        content := VerticalLayout {
+                            spacing: 8px;
+
+                            PreferencesSection { text: @tr("Preferences"); font-size: 20px; }
+                            PreferencesSection { text: @tr("Downloads"); }
+                            PreferencesLabel { text: @tr("Save folder"); }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                LineEdit {
+                                    accessible-label: @tr("Save folder");
+                                    text <=> root.draft-folder;
+                                    init => { self.focus(); }
+                                }
+                                Button {
+                                    text: @tr("Browse…");
+                                    accessible-label: self.text;
+                                    enabled: !root.preferences-browsing;
+                                    clicked => { root.browse-preferences(); }
+                                }
+                            }
+
+                            PreferencesSection { text: @tr("Connection"); }
+                            PreferencesLabel { text: @tr("Listen port"); }
+                            LineEdit { accessible-label: @tr("Listen port"); text <=> root.draft-port; }
+
+                            PreferencesSection { text: @tr("BitTorrent"); }
+                            CheckBox {
+                                text: @tr("DHT");
+                                accessible-label: self.text;
+                                checked <=> root.draft-dht;
+                            }
+                            CheckBox {
+                                text: @tr("Local Peer Discovery");
+                                accessible-label: self.text;
+                                checked <=> root.draft-lsd;
+                            }
+                            if root.preferences-restart: PreferencesLabel {
+                                text: @tr("Port, DHT and Local Peer Discovery changes apply after restart");
+                            }
+
+                            PreferencesSection { text: @tr("Appearance"); }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                PreferencesLabel { text: @tr("Colour scheme"); vertical-alignment: center; }
+                                ComboBox {
+                                    accessible-label: @tr("Colour scheme");
+                                    model: [@tr("System"), @tr("Light"), @tr("Dark")];
+                                    current-index <=> root.draft-scheme;
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                PreferencesLabel { text: @tr("Widget style"); vertical-alignment: center; }
+                                ComboBox {
+                                    accessible-label: @tr("Widget style");
+                                    model: [@tr("Fluent"), @tr("Material"), @tr("Cupertino"), @tr("COSMIC")];
+                                    current-index <=> root.draft-style;
+                                }
+                            }
+
+                            PreferencesSection { text: @tr("Logging"); }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                PreferencesLabel { text: @tr("Log level"); vertical-alignment: center; }
+                                ComboBox {
+                                    accessible-label: @tr("Log level");
+                                    model: [@tr("Error"), @tr("Warn"), @tr("Info"), @tr("Debug"), @tr("Trace")];
+                                    current-index <=> root.draft-level;
+                                }
+                            }
+                        }
+                    }
+
+                    // Validation and actions must stay reachable when the form needs to scroll.
+                    if root.preferences-error != "": PreferencesLabel {
+                        text: root.preferences-error;
+                        accessible-label: @tr("Preferences error");
+                        accessible-value: self.text;
+                    }
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 8px;
+                        Button {
+                            text: @tr("Save");
+                            accessible-label: self.text;
+                            primary: true;
+                            enabled: !root.preferences-browsing;
+                            clicked => { root.save-preferences(root.preferences-draft()); }
+                        }
+                        Button {
+                            text: @tr("Cancel");
+                            accessible-label: self.text;
+                            clicked => { root.close-preferences(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Slint exposes clipboard reads through paste(), not as a string getter.
+    clipboard-reader := TextInput {
+        single-line: false;
+        visible: false;
+        accessible-role: none;
+    }
+
+    magnet-dialog := PopupWindow {
+        // The popup covers the whole window to block background input while allowing Escape.
+        close-policy: close-on-click-outside;
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        property <string> error;
+
+        Rectangle {
+            background: #0005;
+
+            Rectangle {
+                width: min(580px, max(0px, parent.width - 32px));
+                height: dialog-content.preferred-height;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                background: Palette.background;
+                border-color: Palette.foreground.with-alpha(0.35);
+                border-width: 1px;
+                border-radius: 6px;
+
+                dialog-content := VerticalLayout {
+                    padding: 16px;
+                    spacing: 12px;
+
+                    Text {
+                        text: @tr("Add magnet links");
+                        color: Palette.foreground;
+                    }
+
+                    links := TextEdit {
+                        accessible-label: @tr("Magnet links");
+                        placeholder-text: @tr("Enter one magnet link or info hash per line");
+                        text <=> root.magnet-text;
+                        height: 160px;
+                        wrap: no-wrap;
+                        init => { self.focus(); }
+                    }
+
+                    if magnet-dialog.error != "": Text {
+                        text: magnet-dialog.error;
+                        accessible-label: @tr("Magnet link error");
+                        accessible-value: self.text;
+                        color: Palette.foreground;
+                        wrap: word-wrap;
+                    }
+
+                    HorizontalLayout {
+                        alignment: end;
+                        spacing: 8px;
+
+                        Button {
+                            text: @tr("Add");
+                            primary: true;
+                            clicked => { magnet-dialog.error = root.add-magnets(links.text); }
+                        }
+
+                        Button {
+                            text: @tr("Cancel");
+                            clicked => { magnet-dialog.close(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    public function close-magnet-dialog() {
+        magnet-dialog.close();
+        root.magnet-text = "";
+    }
 
     confirm-removal := PopupWindow {
         close-policy: no-auto-close;
@@ -170,6 +575,22 @@ export component MainWindow inherits Window {
         }
     }
 
+    FocusScope {
+        key-pressed(event) => {
+            if root.modal-open || event.modifiers.alt || event.modifiers.meta || !event.modifiers.control {
+                return reject;
+            }
+            if event.text == "o" || event.text == "O" {
+                if event.modifiers.shift {
+                    root.open-magnets();
+                } else {
+                    root.add-clicked();
+                }
+                return accept;
+            }
+            return reject;
+        }
+
     VerticalLayout {
         HorizontalLayout {
             alignment: start;
@@ -177,8 +598,16 @@ export component MainWindow inherits Window {
             spacing: 4px;
 
             Button {
-                text: @tr("Add…");
+                text: @tr("Add torrent file…");
+                accessible-description: @tr("Ctrl+O");
                 clicked => { root.add-clicked(); }
+            }
+
+            Button {
+                text: @tr("Add magnet link…");
+                accessible-description: @tr("Ctrl+Shift+O");
+                enabled: !magnet-dialog.is-open;
+                clicked => { root.open-magnets(); }
             }
 
             Button {
@@ -198,30 +627,111 @@ export component MainWindow inherits Window {
                 enabled: root.selected-count > 0;
                 clicked => { confirm-removal.show(); }
             }
-        }
 
-        HorizontalLayout {
-            height: root.row-height;
-            alignment: start;
-            spacing: 0px;
-            for column in root.columns: HeaderCell {
-                width: column.width;
-                column-id: column.id;
-                text: ColumnTitles.of(column.id);
-                sorted: column.id == root.sort-column;
-                ascending: root.sort-ascending;
-                sort-clicked(id) => { root.sort-clicked(id); }
+            Button {
+                text: @tr("Preferences…");
+                accessible-label: self.text;
+                enabled: !root.preferences-open;
+                clicked => { root.open-preferences(); }
             }
         }
 
-        ListView {
+        table-focus := FocusScope {
+            accessible-role: table;
+            accessible-label: @tr("Torrent table");
+            key-pressed(event) => {
+                if root.modal-open || event.modifiers.alt || event.modifiers.meta {
+                    return reject;
+                }
+                if event.modifiers.control {
+                    if !event.modifiers.shift && (event.text == "a" || event.text == "A") {
+                        root.table-moved(TableMove.all, false, 1);
+                        return accept;
+                    }
+                    return reject;
+                }
+                if event.text == Key.Delete && !event.modifiers.shift {
+                    if root.selected-count > 0 { confirm-removal.show(); }
+                    return accept;
+                }
+                let page = max(1, floor(table-rows.visible-height / root.row-height));
+                if event.text == Key.UpArrow {
+                    root.table-moved(TableMove.up, event.modifiers.shift, 1);
+                } else if event.text == Key.DownArrow {
+                    root.table-moved(TableMove.down, event.modifiers.shift, 1);
+                } else if event.text == Key.Home {
+                    root.table-moved(TableMove.home, event.modifiers.shift, 1);
+                } else if event.text == Key.End {
+                    root.table-moved(TableMove.end, event.modifiers.shift, 1);
+                } else if event.text == Key.PageUp {
+                    root.table-moved(TableMove.page-up, event.modifiers.shift, page);
+                } else if event.text == Key.PageDown {
+                    root.table-moved(TableMove.page-down, event.modifiers.shift, page);
+                } else {
+                    return reject;
+                }
+                return accept;
+            }
+
+          VerticalLayout {
+            header-menu := ContextMenuArea {
+                enabled: false;
+                height: root.row-height;
+
+                TouchArea {
+                    pointer-event(event) => {
+                        if event.kind == PointerEventKind.down {
+                            table-focus.focus();
+                            if event.button == PointerEventButton.right {
+                                header-menu.show({ x: self.mouse-x, y: self.mouse-y });
+                            }
+                        }
+                    }
+                }
+
+                header := HorizontalLayout {
+                    alignment: start;
+                    spacing: 0px;
+                    for column in root.columns: HeaderCell {
+                        width: column.width;
+                        column-id: column.id;
+                        text: ColumnTitles.of(column.id);
+                        sorted: column.id == root.sort-column;
+                        ascending: root.sort-ascending;
+                        sort-clicked(id) => { root.sort-clicked(id); }
+                        dropped(id, x) => { root.column-dropped(id, x - header.absolute-position.x); }
+                        resize(id, width, finished) => { root.column-resized(id, width, finished); }
+                        focus-table => { table-focus.focus(); }
+                        menu-requested(position) => { root.open-header-menu(position); }
+                    }
+                }
+
+                Menu {
+                    for column in root.column-choices: MenuItem {
+                        // Context menu entries have no native checked state in Slint.
+                        title: column.visible ? @tr("✓  {0}", ColumnTitles.of(column.id)) : ColumnTitles.of(column.id);
+                        enabled: column.id != "name";
+                        activated => { root.column-toggled(column.id); }
+                    }
+                    MenuSeparator {}
+                    MenuItem {
+                        title: @tr("Reset columns");
+                        activated => { root.columns-reset(); }
+                    }
+                }
+            }
+
+        table-rows := ListView {
             for row[index] in root.rows: Rectangle {
                 height: root.row-height;
                 background: row.selected ? Palette.selection-background : transparent;
                 accessible-role: list-item;
                 accessible-label: row.label;
                 accessible-item-selected: row.selected;
-                accessible-action-default => { root.row-clicked(index, false, false); }
+                accessible-action-default => {
+                    table-focus.focus();
+                    root.row-clicked(index, false, false);
+                }
 
                 HorizontalLayout {
                     alignment: start;
@@ -247,6 +757,7 @@ export component MainWindow inherits Window {
                         height: parent.height;
                         pointer-event(event) => {
                             if event.kind == PointerEventKind.down {
+                                table-focus.focus();
                                 if event.button == PointerEventButton.left {
                                     root.row-clicked(index, event.modifiers.control, event.modifiers.shift);
                                 } else if event.button == PointerEventButton.right {
@@ -275,6 +786,60 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+            }
+        }
+          }
+        }
+
+        Rectangle {
+            background: Palette.foreground.with-alpha(0.06);
+            vertical-stretch: 0;
+
+            HorizontalLayout {
+                padding: 6px;
+                spacing: 12px;
+
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 6px;
+
+                    if root.failure-kind != FailureKind.none: StatusText {
+                        text: @tr("{0}: {1}", root.failure-title(), root.failure-detail);
+                        accessible-label: @tr("Action failure");
+                        accessible-value: self.text;
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        overflow: elide;
+                    }
+
+                    if root.failure-kind != FailureKind.none: Button {
+                        text: @tr("Dismiss");
+                        accessible-role: button;
+                        accessible-label: self.text;
+                        clicked => {
+                            root.dismiss-failure();
+                        }
+                    }
+                }
+
+                StatusText {
+                    text: @tr("Torrents: {0}", root.torrent-count);
+                    accessible-label: @tr("Torrent count");
+                    accessible-value: root.torrent-count;
+                }
+
+                StatusText {
+                    text: @tr("↓ {0}", root.download-rate);
+                    accessible-label: @tr("Download rate");
+                    accessible-value: root.download-rate;
+                }
+
+                StatusText {
+                    text: @tr("↑ {0}", root.upload-rate);
+                    accessible-label: @tr("Upload rate");
+                    accessible-value: root.upload-rate;
+                }
+            }
             }
         }
     }

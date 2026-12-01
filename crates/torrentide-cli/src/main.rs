@@ -78,14 +78,14 @@ enum CliError {
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    let (paths, _log) = match startup(cli.portable.as_deref()) {
+    let (paths, log) = match startup(cli.portable.as_deref()) {
         Ok(started) => started,
         Err(error) => {
             eprintln!("torrentide-cli: {}", error_chain(&error));
             return ExitCode::FAILURE;
         }
     };
-    match run(&paths, cli.command).await {
+    match run(&paths, cli.command, &log).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!("{}", error_chain(&error));
@@ -100,11 +100,15 @@ fn startup(portable: Option<&Path>) -> Result<(Paths, LogGuard), CliError> {
     Ok((paths, log))
 }
 
-async fn run(paths: &Paths, command: Command) -> Result<(), CliError> {
+async fn run(paths: &Paths, command: Command, log: &LogGuard) -> Result<(), CliError> {
+    let settings = SettingsFile::load_logged(paths)?;
+    if let Err(error) = log.filter().set_level(settings.log.level) {
+        tracing::warn!(%error, "could not update the log filter");
+    }
     match command {
         Command::List => list(paths),
-        Command::Add { file, paused } => add(paths, file, paused).await,
-        Command::Run => run_client(paths).await,
+        Command::Add { file, paused } => add(paths, settings, file, paused).await,
+        Command::Run => run_client(paths, &settings).await,
     }
 }
 
@@ -123,9 +127,14 @@ fn list(paths: &Paths) -> Result<(), CliError> {
         .map_err(CliError::Output)
 }
 
-async fn add(paths: &Paths, file: PathBuf, paused: bool) -> Result<(), CliError> {
+async fn add(
+    paths: &Paths,
+    settings: Settings,
+    file: PathBuf,
+    paused: bool,
+) -> Result<(), CliError> {
     let torrent = fs::read(&file).map_err(|source| CliError::ReadTorrent { path: file, source })?;
-    let (handle, settings) = client(paths).await?;
+    let handle = client(paths, &settings).await?;
     let added = handle
         .client()
         .add(
@@ -141,20 +150,18 @@ async fn add(paths: &Paths, file: PathBuf, paused: bool) -> Result<(), CliError>
     Ok(())
 }
 
-/// Starts the client the way the GUI does: settings, database, engine.
-async fn client(paths: &Paths) -> Result<(ClientHandle<RqbitEngine>, Settings), CliError> {
-    let settings = SettingsFile::load_logged(paths)?;
+/// Starts the client with the configured listening and discovery options.
+async fn client(paths: &Paths, settings: &Settings) -> Result<ClientHandle<RqbitEngine>, CliError> {
     // Before the engine: opening fails without side effects.
     let database = Database::open(paths)?;
-    let engine = RqbitEngine::start(paths, &settings).await?;
-    let handle = ClientHandle::spawn(engine, database, TICK)?;
-    Ok((handle, settings))
+    let engine = RqbitEngine::start(paths, settings).await?;
+    Ok(ClientHandle::spawn(engine, database, TICK).await?)
 }
 
-async fn run_client(paths: &Paths) -> Result<(), CliError> {
+async fn run_client(paths: &Paths, settings: &Settings) -> Result<(), CliError> {
     // Installed before anything is printed, so a signal sent after the first output is caught.
     let stop = shutdown_signal().map_err(CliError::Signal)?;
-    let (handle, _) = client(paths).await?;
+    let handle = client(paths, settings).await?;
     let printed = print_changes(handle.client().snapshot(), stop).await;
     handle.shutdown().await.stop().await;
     printed.map_err(CliError::Output)
@@ -193,6 +200,7 @@ fn print_torrents(torrents: &[Torrent]) -> io::Result<()> {
 
 fn state(state: &TorrentState) -> Cow<'_, str> {
     match state {
+        TorrentState::FetchingMetadata => "fetching metadata".into(),
         TorrentState::Checking => "checking".into(),
         TorrentState::Paused => "paused".into(),
         TorrentState::Running => "running".into(),

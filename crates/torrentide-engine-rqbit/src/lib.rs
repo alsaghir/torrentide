@@ -1,6 +1,11 @@
 //! BitTorrent engine for Torrentide, backed by librqbit.
 
-use std::{fmt, net::Ipv6Addr, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    net::{Ipv6Addr, SocketAddr},
+    sync::{Arc, Mutex},
+};
 
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListenerOptions,
@@ -8,6 +13,7 @@ use librqbit::{
     TorrentStatsState,
     dht::{DhtPersistenceConfig, Id20},
 };
+use tokio::task::{self, JoinHandle};
 use torrentide_core::{
     AddOptions, AddSource, BoxError, Engine, EngineError, Magnet, Paths, RemoveMode, Settings,
     TorrentId, TorrentState, TorrentStatus,
@@ -22,6 +28,31 @@ const DHT_FILE_NAME: &str = "dht.json";
 /// [`Engine`] backed by a librqbit [`Session`].
 pub struct RqbitEngine {
     session: Arc<Session>,
+    pending: Arc<Mutex<HashMap<TorrentId, Pending>>>,
+}
+
+struct Pending {
+    magnet: Magnet,
+    output_folder: String,
+    state: PendingState,
+    task: Option<JoinHandle<()>>,
+}
+
+enum PendingState {
+    Fetching,
+    Adding,
+    Paused,
+    Failed(String),
+}
+
+impl Pending {
+    fn abort_fetch(&mut self) {
+        // Call only with the map locked while Fetching: the task takes the same lock
+        // to enter Adding, so abort cannot interrupt session registration.
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
 }
 
 impl RqbitEngine {
@@ -37,23 +68,128 @@ impl RqbitEngine {
         )
         .await
         .map_err(backend)?;
-        Ok(Self { session })
+        Ok(Self::new(session))
     }
 
     /// Stops the session and background tasks.
+    ///
+    /// # Panics
+    ///
+    /// If a metadata task panicked while holding the pending map or during shutdown.
     pub async fn stop(&self) {
+        let tasks = {
+            let mut pending = self.pending.lock().unwrap();
+            let mut tasks = Vec::new();
+            for entry in pending.values_mut() {
+                match entry.state {
+                    PendingState::Fetching => entry.abort_fetch(),
+                    PendingState::Adding => tasks.extend(entry.task.take()),
+                    PendingState::Paused | PendingState::Failed(_) => {}
+                }
+            }
+            tasks
+        };
+        for task in tasks {
+            wait_for_task(task).await;
+        }
+        self.pending.lock().unwrap().clear();
         self.session.stop().await;
     }
 
+    /// Wraps an existing session without any pending magnets.
     #[must_use]
-    pub const fn new(session: Arc<Session>) -> Self {
-        Self { session }
+    pub fn new(session: Arc<Session>) -> Self {
+        Self {
+            session,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     fn torrent(&self, id: TorrentId) -> Result<Arc<ManagedTorrent>, EngineError> {
         self.session
             .get(Id20::new(id.info_hash()).into())
             .ok_or(EngineError::UnknownTorrent(id))
+    }
+
+    fn spawn_fetch(&self, magnet: &Magnet, output_folder: &str) -> JoinHandle<()> {
+        let session = Arc::clone(&self.session);
+        let pending = Arc::clone(&self.pending);
+        let id = magnet.id();
+        let uri = canonical_uri(magnet);
+        let peers = magnet.peers().to_vec();
+        let trackers = (!magnet.trackers().is_empty())
+            .then(|| magnet.trackers().iter().map(ToString::to_string).collect());
+        let output_folder = output_folder.to_owned();
+        task::spawn(async move {
+            let result = session
+                .add_torrent(
+                    AddTorrent::from_url(uri),
+                    Some(AddTorrentOptions {
+                        list_only: true,
+                        output_folder: Some(output_folder.clone()),
+                        initial_peers: (!peers.is_empty()).then(|| peers.clone()),
+                        ..AddTorrentOptions::default()
+                    }),
+                )
+                .await;
+            let metadata = {
+                let mut pending = pending.lock().unwrap();
+                let Some(entry) = pending.get_mut(&id) else {
+                    return;
+                };
+                // Abort cannot stop a running poll, and a retry may already own this entry.
+                if !matches!(entry.state, PendingState::Fetching)
+                    || entry
+                        .task
+                        .as_ref()
+                        .is_none_or(|handle| handle.id() != task::id())
+                {
+                    return;
+                }
+                match result {
+                    Ok(AddTorrentResponse::ListOnly(metadata)) => {
+                        entry.state = PendingState::Adding;
+                        metadata
+                    }
+                    Ok(_) => unreachable!("`list_only` returns metadata without registration"),
+                    Err(error) => {
+                        entry.state = PendingState::Failed(format!("{error:#}"));
+                        entry.task = None;
+                        return;
+                    }
+                }
+            };
+            let mut seen = HashSet::with_capacity(metadata.seen_peers.len() + peers.len());
+            let initial_peers = metadata
+                .seen_peers
+                .into_iter()
+                .chain(peers)
+                .filter(|&peer| seen.insert(peer))
+                .collect();
+            let result = session
+                .add_torrent(
+                    AddTorrent::from_bytes(metadata.torrent_bytes),
+                    Some(AddTorrentOptions {
+                        // Resolved magnet metadata has no announce list.
+                        trackers,
+                        ..add_options(&output_folder, false, Some(initial_peers))
+                    }),
+                )
+                .await;
+            let mut pending = pending.lock().unwrap();
+            match result {
+                Ok(AddTorrentResponse::Added(..) | AddTorrentResponse::AlreadyManaged(..)) => {
+                    pending.remove(&id);
+                }
+                Ok(AddTorrentResponse::ListOnly(_)) => unreachable!("`list_only` is not set"),
+                Err(error) => {
+                    if let Some(entry) = pending.get_mut(&id) {
+                        entry.state = PendingState::Failed(format!("{error:#}"));
+                        entry.task = None;
+                    }
+                }
+            }
+        })
     }
 }
 
@@ -125,6 +261,29 @@ fn backend(error: impl Into<BoxError>) -> EngineError {
     EngineError::Backend(error.into())
 }
 
+async fn wait_for_task(task: JoinHandle<()>) {
+    if let Err(error) = task.await
+        && error.is_panic()
+    {
+        std::panic::resume_unwind(error.into_panic());
+    }
+}
+
+fn add_options(
+    output_folder: &str,
+    paused: bool,
+    initial_peers: Option<Vec<SocketAddr>>,
+) -> AddTorrentOptions {
+    AddTorrentOptions {
+        paused,
+        output_folder: Some(output_folder.to_owned()),
+        // Reuse verified files as librqbit does on restore (session_persistence/mod.rs:61).
+        overwrite: true,
+        initial_peers,
+        ..AddTorrentOptions::default()
+    }
+}
+
 // librqbit-core's magnet.rs requires a case-sensitive `urn:btih:` prefix and uppercase
 // base32, and rejects other `xt` kinds except `urn:btmh:1220`. Re-encode our parsed link
 // with a hex hash, keeping trackers in the URI because librqbit's session.rs `add_torrent`
@@ -162,26 +321,34 @@ impl Engine for RqbitEngine {
                 options.save_path.display()
             ))
         })?;
-        let (torrent, initial_peers) = match source {
-            AddSource::TorrentFile(bytes) => (AddTorrent::from_bytes(bytes), None),
-            AddSource::Magnet(magnet) => (
-                AddTorrent::from_url(canonical_uri(&magnet)),
-                (!magnet.peers().is_empty()).then(|| magnet.peers().to_vec()),
-            ),
+        let bytes = match source {
+            AddSource::TorrentFile(bytes) => bytes,
+            AddSource::Magnet(magnet) => {
+                let id = magnet.id();
+                let mut pending = self.pending.lock().unwrap();
+                if pending.contains_key(&id) || self.torrent(id).is_ok() {
+                    return Err(EngineError::AlreadyAdded(id));
+                }
+                let mut entry = Pending {
+                    magnet,
+                    output_folder: output_folder.to_owned(),
+                    // Like qBittorrent, don't contact peers until a paused magnet is resumed.
+                    state: PendingState::Paused,
+                    task: None,
+                };
+                if !options.start_paused {
+                    entry.task = Some(self.spawn_fetch(&entry.magnet, &entry.output_folder));
+                    entry.state = PendingState::Fetching;
+                }
+                pending.insert(id, entry);
+                return Ok(id);
+            }
         };
         let response = self
             .session
             .add_torrent(
-                torrent,
-                Some(AddTorrentOptions {
-                    paused: options.start_paused,
-                    output_folder: Some(output_folder.to_owned()),
-                    // Reuse files already on disk after a hash check instead of refusing them
-                    // (librqbit's default); librqbit does the same when restoring its session.
-                    overwrite: true,
-                    initial_peers,
-                    ..AddTorrentOptions::default()
-                }),
+                AddTorrent::from_bytes(bytes),
+                Some(add_options(output_folder, options.start_paused, None)),
             )
             .await
             .map_err(backend)?;
@@ -195,6 +362,25 @@ impl Engine for RqbitEngine {
     }
 
     async fn pause(&self, id: TorrentId) -> Result<(), EngineError> {
+        let adding = {
+            let mut pending = self.pending.lock().unwrap();
+            match pending.get_mut(&id) {
+                Some(entry) => match &entry.state {
+                    PendingState::Failed(error) => return Err(backend(error.clone())),
+                    PendingState::Paused => return Ok(()),
+                    PendingState::Adding => entry.task.take(),
+                    PendingState::Fetching => {
+                        entry.abort_fetch();
+                        entry.state = PendingState::Paused;
+                        return Ok(());
+                    }
+                },
+                None => None,
+            }
+        };
+        if let Some(task) = adding {
+            wait_for_task(task).await;
+        }
         let torrent = self.torrent(id)?;
         // librqbit rejects pausing twice. `is_paused` is the requested state, so it also
         // covers a check that will pause when it finishes.
@@ -205,6 +391,19 @@ impl Engine for RqbitEngine {
     }
 
     async fn resume(&self, id: TorrentId) -> Result<(), EngineError> {
+        {
+            let mut pending = self.pending.lock().unwrap();
+            if let Some(entry) = pending.get_mut(&id) {
+                match entry.state {
+                    PendingState::Paused | PendingState::Failed(_) => {
+                        entry.task = Some(self.spawn_fetch(&entry.magnet, &entry.output_folder));
+                        entry.state = PendingState::Fetching;
+                    }
+                    PendingState::Fetching | PendingState::Adding => {}
+                }
+                return Ok(());
+            }
+        }
         let torrent = self.torrent(id)?;
         // librqbit rejects resuming a live torrent.
         if matches!(torrent.stats().state, TorrentStatsState::Live) {
@@ -214,6 +413,25 @@ impl Engine for RqbitEngine {
     }
 
     async fn remove(&self, id: TorrentId, mode: RemoveMode) -> Result<(), EngineError> {
+        let adding = {
+            let mut pending = self.pending.lock().unwrap();
+            match pending.get_mut(&id) {
+                Some(entry) => match entry.state {
+                    PendingState::Adding => entry.task.take(),
+                    PendingState::Fetching | PendingState::Paused | PendingState::Failed(_) => {
+                        if matches!(entry.state, PendingState::Fetching) {
+                            entry.abort_fetch();
+                        }
+                        pending.remove(&id);
+                        return Ok(());
+                    }
+                },
+                None => None,
+            }
+        };
+        if let Some(task) = adding {
+            wait_for_task(task).await;
+        }
         // librqbit reports an unknown torrent only as an untyped error, so look it up first.
         let torrent = self.torrent(id)?;
         self.session
@@ -223,8 +441,32 @@ impl Engine for RqbitEngine {
     }
 
     fn snapshot(&self) -> Vec<TorrentStatus> {
-        self.session
-            .with_torrents(|torrents| torrents.map(|(_, torrent)| status(torrent)).collect())
+        let pending = self.pending.lock().unwrap();
+        self.session.with_torrents(|torrents| {
+            let mut unmatched: HashMap<_, _> = pending.iter().collect();
+            let mut statuses: Vec<_> = torrents
+                .map(|(_, torrent)| {
+                    let status = status(torrent);
+                    unmatched.remove(&status.id);
+                    status
+                })
+                .collect();
+            statuses.extend(unmatched.into_iter().map(|(&id, entry)| TorrentStatus {
+                id,
+                name: entry.magnet.name().map(Into::into),
+                size: 0,
+                done: 0,
+                download_rate: 0,
+                upload_rate: 0,
+                session_uploaded: 0,
+                state: match &entry.state {
+                    PendingState::Fetching | PendingState::Adding => TorrentState::FetchingMetadata,
+                    PendingState::Paused => TorrentState::Paused,
+                    PendingState::Failed(error) => TorrentState::Failed(error.clone()),
+                },
+            }));
+            statuses
+        })
     }
 }
 

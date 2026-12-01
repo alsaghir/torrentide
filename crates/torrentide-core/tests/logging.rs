@@ -5,7 +5,7 @@
 use std::{fs, thread};
 
 use torrentide_core::logging::{self, LogError};
-use torrentide_core::{APP_NAME, Paths, SettingsFile};
+use torrentide_core::{APP_NAME, LogLevel, Paths, SettingsFile};
 
 fn portable() -> (tempfile::TempDir, Paths) {
     let root = tempfile::tempdir().expect("temp dir");
@@ -86,10 +86,46 @@ fn other_crates_log_only_warnings_by_default() {
 fn directives_replace_the_default_filter() {
     let (_root, paths) = portable();
     let guard = logging::init(&paths, Some("debug")).unwrap();
+    guard.filter().set_level(LogLevel::Error).unwrap();
     tracing::debug!(target: "torrentide_core::t", "core debug event");
     drop(guard);
 
     assert!(read_logs(&paths).contains("core debug event"));
+}
+
+#[test]
+fn configured_levels_reload_the_torrentide_prefix_only() {
+    let (_root, paths) = portable();
+    let guard = logging::init(&paths, None).unwrap();
+    let filter = guard.filter();
+    for (level, threshold) in [
+        (LogLevel::Error, 0),
+        (LogLevel::Warn, 1),
+        (LogLevel::Info, 2),
+        (LogLevel::Debug, 3),
+        (LogLevel::Trace, 4),
+    ] {
+        filter.set_level(level).unwrap();
+        tracing::error!(target: "torrentide_engine_rqbit::test", "core-{threshold}-0");
+        tracing::warn!(target: "torrentide_engine_rqbit::test", "core-{threshold}-1");
+        tracing::info!(target: "torrentide_engine_rqbit::test", "core-{threshold}-2");
+        tracing::debug!(target: "torrentide_engine_rqbit::test", "core-{threshold}-3");
+        tracing::trace!(target: "torrentide_engine_rqbit::test", "core-{threshold}-4");
+        tracing::warn!(target: "librqbit::test", "dependency warning {threshold}");
+        tracing::info!(target: "librqbit::test", "dependency information");
+    }
+    drop(guard);
+    let logs = read_logs(&paths);
+    for threshold in 0..=4 {
+        for event in 0..=4 {
+            assert_eq!(
+                logs.contains(&format!("core-{threshold}-{event}")),
+                event <= threshold
+            );
+        }
+        assert!(logs.contains(&format!("dependency warning {threshold}")));
+    }
+    assert!(!logs.contains("dependency information"));
 }
 
 #[test]

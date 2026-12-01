@@ -14,6 +14,7 @@ publish.workspace = true
 [dependencies]
 librqbit.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["rt"] }
 torrentide-core.workspace = true
 url.workspace = true
 

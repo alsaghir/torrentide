@@ -1,6 +1,8 @@
 use std::cmp::Ordering;
 
-use torrentide_core::{SortDirection, TableSort, Torrent, TorrentId, TorrentState, TorrentStatus};
+use torrentide_core::{
+    ColumnLayout, SortDirection, Table, TableSort, Torrent, TorrentId, TorrentState, TorrentStatus,
+};
 use torrentide_gui::columns::{
     self, Activity, Align, CellKind, CellValue, ColumnId, Sort, TableLayout,
 };
@@ -105,6 +107,13 @@ fn missing_metadata_uses_hash_and_has_no_ratio_or_progress() {
 #[test]
 fn activity_reflects_engine_state_and_completion() {
     let cases = [
+        (
+            TorrentState::FetchingMetadata,
+            0,
+            0,
+            Activity::FetchingMetadata,
+            "Downloading metadata",
+        ),
         (TorrentState::Checking, 2, 1, Activity::Checking, "Checking"),
         (TorrentState::Paused, 2, 2, Activity::Paused, "Paused"),
         (
@@ -197,6 +206,7 @@ fn orders_numbers_activities_and_mixed_variants() {
         CellValue::Ratio(Some(0.0)),
         CellValue::Progress(0.9),
         CellValue::Progress(1.0),
+        CellValue::State(Activity::FetchingMetadata),
         CellValue::State(Activity::Checking),
         CellValue::State(Activity::Downloading),
         CellValue::State(Activity::Seeding),
@@ -220,13 +230,13 @@ fn first_run_shows_builtin_columns_at_their_default_widths() {
     assert_eq!(
         entries,
         [
-            (ColumnId::NAME, 300, true),
-            (ColumnId::SIZE, 90, true),
-            (ColumnId::PROGRESS, 160, true),
-            (ColumnId::DOWNLOAD_RATE, 90, true),
-            (ColumnId::UPLOAD_RATE, 90, true),
-            (ColumnId::RATIO, 70, true),
-            (ColumnId::STATE, 100, true),
+            (ColumnId::NAME, 300.0, true),
+            (ColumnId::SIZE, 90.0, true),
+            (ColumnId::PROGRESS, 160.0, true),
+            (ColumnId::DOWNLOAD_RATE, 90.0, true),
+            (ColumnId::UPLOAD_RATE, 90.0, true),
+            (ColumnId::RATIO, 70.0, true),
+            (ColumnId::STATE, 100.0, true),
         ]
     );
     assert_eq!(
@@ -239,14 +249,17 @@ fn first_run_shows_builtin_columns_at_their_default_widths() {
 }
 
 #[test]
-fn saved_sort_requires_a_visible_registry_column() {
+fn saved_sort_requires_a_registered_column_but_keeps_hidden_sort() {
     let mut columns = columns::builtin();
-    let mut saved = TableSort {
-        column: "size".into(),
-        direction: SortDirection::Descending,
+    let mut saved = Table {
+        sort: Some(TableSort {
+            column: "size".into(),
+            direction: SortDirection::Descending,
+        }),
+        ..Table::default()
     };
     assert_eq!(
-        TableLayout::with_saved_sort(&columns, Some(&saved)).sort,
+        TableLayout::with_saved(&columns, &saved).sort,
         Sort {
             column: ColumnId::SIZE,
             direction: SortDirection::Descending,
@@ -260,13 +273,52 @@ fn saved_sort_requires_a_visible_registry_column() {
         .default_visible = false;
     let default = TableLayout::new(&columns).sort;
     assert_eq!(
-        TableLayout::with_saved_sort(&columns, Some(&saved)).sort,
-        default
+        TableLayout::with_saved(&columns, &saved).sort.column,
+        ColumnId::SIZE
     );
 
-    saved.column = "unknown".into();
+    saved.sort.as_mut().unwrap().column = "unknown".into();
+    assert_eq!(TableLayout::with_saved(&columns, &saved).sort, default);
+}
+
+#[test]
+fn saved_columns_drop_unknowns_append_defaults_clamp_width_and_show_name() {
+    let columns = columns::builtin();
+    let saved = Table {
+        columns: vec![
+            ColumnLayout {
+                id: "size".into(),
+                width: 105.5,
+                visible: false,
+            },
+            ColumnLayout {
+                id: "retired".into(),
+                width: 90.0,
+                visible: true,
+            },
+            ColumnLayout {
+                id: "name".into(),
+                width: -1.0,
+                visible: false,
+            },
+            ColumnLayout {
+                id: "size".into(),
+                width: 500.0,
+                visible: true,
+            },
+        ],
+        ..Table::default()
+    };
+    let layout = TableLayout::with_saved(&columns, &saved);
+    assert_eq!(layout.columns.len(), columns.len());
+    assert_eq!(layout.columns[0].id, ColumnId::SIZE);
+    assert_eq!(layout.columns[0].width.to_bits(), 105.5_f32.to_bits());
+    assert!(!layout.columns[0].visible);
+    assert_eq!(layout.columns[1].id, ColumnId::NAME);
     assert_eq!(
-        TableLayout::with_saved_sort(&columns, Some(&saved)).sort,
-        default
+        layout.columns[1].width.to_bits(),
+        f32::from(columns[0].min_width).to_bits()
     );
+    assert!(layout.columns[1].visible);
+    assert_eq!(layout.columns[2..], TableLayout::new(&columns).columns[2..]);
 }

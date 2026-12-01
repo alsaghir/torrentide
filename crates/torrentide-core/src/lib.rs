@@ -11,13 +11,14 @@ mod settings;
 use std::{fmt, path::PathBuf};
 
 pub use client::{Client, ClientError, ClientHandle, Torrent};
-pub use database::{Database, DatabaseError, TorrentRecord};
-pub use magnet::{Magnet, MagnetError};
+pub use database::{Database, DatabaseError, PendingMagnet, TorrentRecord};
+pub use magnet::{LinkError, Magnet, MagnetError, parse_links, prefill_links};
 pub use paths::{APP_NAME, HomeNotFound, Paths};
 pub use reconcile::{Reconciled, reconcile};
 pub use settings::{
-    BitTorrent, Connection, Downloads, LoadedSettings, Settings, SettingsError, SettingsFile,
-    SettingsFileError, SortDirection, Table, TableSort,
+    Appearance, BitTorrent, ColorScheme, ColumnLayout, Connection, Downloads, LoadedSettings, Log,
+    LogLevel, Settings, SettingsError, SettingsFile, SettingsFileError, SortDirection, Table,
+    TableSort, WidgetStyle,
 };
 
 /// An error from a dependency, kept as the `source` of a Torrentide error.
@@ -85,6 +86,8 @@ pub enum RemoveMode {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TorrentState {
+    /// Fetching the metadata of a magnet link from peers.
+    FetchingMetadata,
     /// Verifying the files already on disk.
     Checking,
     Paused,
@@ -99,7 +102,7 @@ pub enum TorrentState {
 pub struct TorrentStatus {
     pub id: TorrentId,
     pub state: TorrentState,
-    /// The torrent's name from its metadata, or `None` until the engine knows it.
+    /// The torrent's name from its metadata or magnet link, or `None` until known.
     pub name: Option<String>,
     /// Total bytes to download.
     pub size: u64,
@@ -139,6 +142,10 @@ pub trait Engine: Send + Sync + 'static {
 
     /// Adds a torrent and starts it unless [`AddOptions::start_paused`] is set.
     ///
+    /// A magnet add returns once the engine tracks it. Its metadata is fetched in the
+    /// background ([`TorrentState::FetchingMetadata`]), or deferred until resume when
+    /// added paused. A fetch failure appears as [`TorrentState::Failed`]; resuming retries.
+    ///
     /// # Errors
     ///
     /// [`EngineError::AlreadyAdded`] if the engine has the torrent already;
@@ -149,7 +156,7 @@ pub trait Engine: Send + Sync + 'static {
         options: AddOptions,
     ) -> impl Future<Output = Result<TorrentId, EngineError>> + Send;
 
-    /// Stops downloading and seeding a torrent; does nothing if it is paused already.
+    /// Stops fetching metadata, downloading or seeding; does nothing if already paused.
     ///
     /// # Errors
     ///
@@ -157,7 +164,7 @@ pub trait Engine: Send + Sync + 'static {
     /// [`EngineError::Backend`] if the engine cannot pause it in its current state.
     fn pause(&self, id: TorrentId) -> impl Future<Output = Result<(), EngineError>> + Send;
 
-    /// Starts a paused or failed torrent; does nothing if it is running already.
+    /// Starts a paused or failed torrent; does nothing if already active.
     ///
     /// # Errors
     ///

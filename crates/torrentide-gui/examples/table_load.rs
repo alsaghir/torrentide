@@ -14,7 +14,8 @@ const ROWS: usize = 5_000;
 const TICK: Duration = Duration::from_secs(1);
 const REPORT_EVERY: Duration = Duration::from_secs(10);
 const MIB: u64 = 1 << 20;
-const STATES: [TorrentState; 3] = [
+const STATES: [TorrentState; 4] = [
+    TorrentState::FetchingMetadata,
     TorrentState::Running,
     TorrentState::Paused,
     TorrentState::Checking,
@@ -102,7 +103,11 @@ fn cpu_seconds() -> f64 {
 }
 
 fn main() -> Result<(), RunError> {
-    let window = Window::new(columns::builtin(), None)?;
+    let window = Window::new(
+        columns::builtin(),
+        None,
+        torrentide_core::WidgetStyle::Fluent,
+    )?;
     let mut seed = 0x9E37_79B9_7F4A_7C15;
     let mut torrents: Vec<_> = (0..ROWS).map(|id| torrent(id, &mut seed)).collect();
     let mut indices: Vec<_> = (0..ROWS).collect();

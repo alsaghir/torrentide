@@ -2,7 +2,7 @@
 
 use std::{borrow::Cow, cmp::Ordering, fmt};
 
-use torrentide_core::{SortDirection, TableSort, Torrent, TorrentState, TorrentStatus};
+use torrentide_core::{SortDirection, Table, TableSort, Torrent, TorrentState, TorrentStatus};
 
 /// A stable key for identifying a column in saved layouts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -65,9 +65,9 @@ pub struct Column {
     /// The cell presentation.
     pub kind: CellKind,
     /// The initial width in logical pixels.
-    pub default_width: u32,
+    pub default_width: u16,
     /// The minimum width in logical pixels.
-    pub min_width: u32,
+    pub min_width: u16,
     /// Whether the column is initially shown.
     pub default_visible: bool,
     /// Extracts the sortable cell value from a torrent.
@@ -77,6 +77,8 @@ pub struct Column {
 /// The displayed torrent activity, in ascending sort order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Activity {
+    /// Downloading magnet metadata.
+    FetchingMetadata,
     /// Verifying local data.
     Checking,
     /// Downloading an incomplete torrent or one with unknown size.
@@ -94,6 +96,8 @@ impl Activity {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            // Match the familiar wording from qBittorrent's src/gui/transferlistmodel.cpp:98.
+            Self::FetchingMetadata => "Downloading metadata",
             Self::Checking => "Checking",
             Self::Downloading => "Downloading",
             Self::Seeding => "Seeding",
@@ -106,6 +110,7 @@ impl Activity {
 impl From<&TorrentStatus> for Activity {
     fn from(status: &TorrentStatus) -> Self {
         match status.state {
+            TorrentState::FetchingMetadata => Self::FetchingMetadata,
             TorrentState::Checking => Self::Checking,
             TorrentState::Paused => Self::Paused,
             TorrentState::Failed(_) => Self::Failed,
@@ -169,10 +174,7 @@ impl fmt::Display for CellValue {
             Self::Text(text) => f.write_str(text),
             Self::Bytes(bytes) => write_bytes(f, *bytes),
             Self::Rate(0) => Ok(()),
-            Self::Rate(bytes) => {
-                write_bytes(f, *bytes)?;
-                f.write_str("/s")
-            }
+            Self::Rate(bytes) => Rate(*bytes).fmt(f),
             Self::Ratio(Some(ratio)) => write!(f, "{ratio:.2}"),
             Self::Ratio(None) => f.write_str("—"),
             Self::Progress(fraction) => {
@@ -186,6 +188,15 @@ impl fmt::Display for CellValue {
             }
             Self::State(activity) => f.write_str(activity.label()),
         }
+    }
+}
+
+pub(crate) struct Rate(pub(crate) u64);
+
+impl fmt::Display for Rate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_bytes(f, self.0)?;
+        f.write_str("/s")
     }
 }
 
@@ -314,18 +325,38 @@ impl From<Sort> for TableSort {
 }
 
 /// The width and visibility of a column in the table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColumnLayout {
     /// The column this entry applies to.
     pub id: ColumnId,
     /// The width in logical pixels.
-    pub width: u32,
+    pub width: f32,
     /// Whether the column is shown.
     pub visible: bool,
 }
 
+impl From<ColumnLayout> for torrentide_core::ColumnLayout {
+    fn from(entry: ColumnLayout) -> Self {
+        Self {
+            id: entry.id.as_str().to_owned(),
+            width: entry.width,
+            visible: entry.visible,
+        }
+    }
+}
+
+impl Column {
+    pub(crate) fn clamp_width(self, width: f32) -> f32 {
+        if width.is_finite() {
+            width.max(f32::from(self.min_width))
+        } else {
+            f32::from(self.default_width.max(self.min_width))
+        }
+    }
+}
+
 /// The table's column order, widths, visibility, and sort.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TableLayout {
     /// Layout entries in display order, including hidden columns.
     pub columns: Vec<ColumnLayout>,
@@ -338,14 +369,7 @@ impl TableLayout {
     #[must_use]
     pub fn new(columns: &[Column]) -> Self {
         Self {
-            columns: columns
-                .iter()
-                .map(|column| ColumnLayout {
-                    id: column.id,
-                    width: column.default_width,
-                    visible: column.default_visible,
-                })
-                .collect(),
+            columns: columns.iter().map(default_layout).collect(),
             sort: Sort {
                 column: ColumnId::NAME,
                 direction: SortDirection::Ascending,
@@ -353,21 +377,49 @@ impl TableLayout {
         }
     }
 
-    /// Builds the initial layout, using the saved sort only for a visible registry column.
+    /// Reconciles saved settings with the registry, retaining the sort even if its column is hidden.
     #[must_use]
-    pub fn with_saved_sort(columns: &[Column], saved: Option<&TableSort>) -> Self {
-        let mut layout = Self::new(columns);
-        if let Some(saved) = saved
-            && let Some(column) = layout
-                .columns
-                .iter()
-                .find(|entry| entry.visible && entry.id.as_str() == saved.column)
-        {
-            layout.sort = Sort {
-                column: column.id,
-                direction: saved.direction,
-            };
+    pub fn with_saved(columns: &[Column], saved: &Table) -> Self {
+        let defaults = Self::new(columns);
+        let mut entries = Vec::with_capacity(columns.len());
+        for entry in &saved.columns {
+            if let Some(column) = columns.iter().find(|column| column.id.as_str() == entry.id)
+                && !entries
+                    .iter()
+                    .any(|known: &ColumnLayout| known.id == column.id)
+            {
+                entries.push(ColumnLayout {
+                    id: column.id,
+                    width: column.clamp_width(entry.width),
+                    visible: entry.visible || column.id == ColumnId::NAME,
+                });
+            }
         }
-        layout
+        for entry in defaults.columns {
+            if !entries.iter().any(|known| known.id == entry.id) {
+                entries.push(entry);
+            }
+        }
+        let sort = saved.sort.as_ref().and_then(|saved| {
+            entries
+                .iter()
+                .find(|entry| entry.id.as_str() == saved.column)
+                .map(|entry| Sort {
+                    column: entry.id,
+                    direction: saved.direction,
+                })
+        });
+        Self {
+            columns: entries,
+            sort: sort.unwrap_or(defaults.sort),
+        }
+    }
+}
+
+fn default_layout(column: &Column) -> ColumnLayout {
+    ColumnLayout {
+        id: column.id,
+        width: f32::from(column.default_width.max(column.min_width)),
+        visible: column.default_visible || column.id == ColumnId::NAME,
     }
 }

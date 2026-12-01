@@ -25,6 +25,16 @@ impl ClickMode {
 pub(crate) struct Selection {
     selected: HashSet<TorrentId>,
     anchor: Option<TorrentId>,
+    current: Option<TorrentId>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Navigation {
+    Up(usize),
+    Down(usize),
+    Home,
+    End,
+    All,
 }
 
 impl Selection {
@@ -32,6 +42,7 @@ impl Selection {
         let Some(&id) = rows.get(index) else {
             return;
         };
+        self.current = Some(id);
         match mode {
             ClickMode::Toggle => {
                 if !self.selected.remove(&id) {
@@ -52,6 +63,43 @@ impl Selection {
         }
     }
 
+    pub(crate) fn navigate(
+        &mut self,
+        rows: &[TorrentId],
+        movement: Navigation,
+        extend: bool,
+    ) -> Option<usize> {
+        let last = rows.len().checked_sub(1)?;
+        let current = self
+            .current
+            .and_then(|id| rows.iter().position(|&row| row == id));
+        let index = match movement {
+            Navigation::Up(count) => current.map_or(last, |index| index.saturating_sub(count)),
+            Navigation::Down(count) => {
+                current.map_or(0, |index| index.saturating_add(count).min(last))
+            }
+            Navigation::Home => 0,
+            Navigation::End => last,
+            Navigation::All => {
+                if current.is_none() {
+                    self.click(rows, 0, ClickMode::Replace);
+                }
+                self.selected.extend(rows.iter().copied());
+                return current.or(Some(0));
+            }
+        };
+        self.click(
+            rows,
+            index,
+            if extend {
+                ClickMode::Extend
+            } else {
+                ClickMode::Replace
+            },
+        );
+        Some(index)
+    }
+
     fn replace(&mut self, id: TorrentId) {
         self.selected.clear();
         self.selected.insert(id);
@@ -64,13 +112,16 @@ impl Selection {
 
     pub(crate) fn retain(&mut self, rows: &[TorrentId]) {
         // Runs on every snapshot, so skip building the lookup set when there is nothing to drop.
-        if self.selected.is_empty() && self.anchor.is_none() {
+        if self.selected.is_empty() && self.anchor.is_none() && self.current.is_none() {
             return;
         }
         let present: HashSet<_> = rows.iter().copied().collect();
         self.selected.retain(|id| present.contains(id));
         if self.anchor.is_some_and(|id| !present.contains(&id)) {
             self.anchor = None;
+        }
+        if self.current.is_some_and(|id| !present.contains(&id)) {
+            self.current = None;
         }
     }
 }
@@ -183,5 +234,64 @@ mod tests {
         assert_eq!(ClickMode::from_modifiers(true, false), ClickMode::Toggle);
         assert_eq!(ClickMode::from_modifiers(false, true), ClickMode::Extend);
         assert_eq!(ClickMode::from_modifiers(true, true), ClickMode::Extend);
+    }
+
+    #[test]
+    fn arrows_replace_selection_and_move_the_anchor() {
+        let mut selection = Selection::default();
+        assert_eq!(
+            selection.navigate(&ROWS, Navigation::Down(1), false),
+            Some(0)
+        );
+        assert_eq!(
+            selection.navigate(&ROWS, Navigation::Down(1), false),
+            Some(1)
+        );
+        assert_eq!(selection.navigate(&ROWS, Navigation::Up(1), false), Some(0));
+        assert_eq!(selected(&selection), [ROWS[0]]);
+        selection.click(&ROWS, 2, ClickMode::Extend);
+        assert_eq!(selected(&selection), ROWS[..=2]);
+    }
+
+    #[test]
+    fn shifted_arrows_extend_and_contract_from_the_anchor() {
+        let mut selection = Selection::default();
+        selection.click(&ROWS, 1, ClickMode::Replace);
+        selection.navigate(&ROWS, Navigation::Down(1), true);
+        selection.navigate(&ROWS, Navigation::Down(1), true);
+        assert_eq!(selected(&selection), ROWS[1..]);
+        selection.navigate(&ROWS, Navigation::Up(1), true);
+        assert_eq!(selected(&selection), ROWS[1..=2]);
+    }
+
+    #[test]
+    fn home_and_end_select_the_first_and_last_rows() {
+        let mut selection = Selection::default();
+        selection.navigate(&ROWS, Navigation::End, false);
+        assert_eq!(selected(&selection), [ROWS[3]]);
+        selection.navigate(&ROWS, Navigation::Home, false);
+        assert_eq!(selected(&selection), [ROWS[0]]);
+    }
+
+    #[test]
+    fn select_all_includes_every_row() {
+        let mut selection = Selection::default();
+        selection.navigate(&ROWS, Navigation::All, false);
+        assert_eq!(selected(&selection), ROWS);
+    }
+
+    #[test]
+    fn navigating_an_empty_table_does_nothing() {
+        let mut selection = Selection::default();
+        for movement in [
+            Navigation::Up(1),
+            Navigation::Down(1),
+            Navigation::Home,
+            Navigation::End,
+            Navigation::All,
+        ] {
+            assert_eq!(selection.navigate(&[], movement, true), None);
+        }
+        assert_eq!(selected(&selection), []);
     }
 }

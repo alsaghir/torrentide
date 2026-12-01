@@ -3,7 +3,7 @@
 use std::fs;
 
 use rusqlite::Connection;
-use torrentide_core::{Database, DatabaseError, Paths, TorrentId, TorrentRecord};
+use torrentide_core::{Database, DatabaseError, Magnet, Paths, TorrentId, TorrentRecord};
 
 fn portable() -> (tempfile::TempDir, Paths) {
     let root = tempfile::tempdir().expect("temp dir");
@@ -24,7 +24,7 @@ fn opening_creates_the_current_schema() {
     drop(Database::open(&paths).unwrap());
 
     let connection = Connection::open(Database::file_path(&paths)).unwrap();
-    assert_eq!(user_version(&connection), 2);
+    assert_eq!(user_version(&connection), 3);
     let torrents: i64 = connection
         .query_row("SELECT count(*) FROM torrent", [], |row| row.get(0))
         .unwrap();
@@ -77,7 +77,7 @@ fn a_newer_schema_is_refused() {
     drop(Database::open(&paths).unwrap());
     Connection::open(Database::file_path(&paths))
         .unwrap()
-        .pragma_update(None, "user_version", 3)
+        .pragma_update(None, "user_version", 4)
         .unwrap();
 
     let error = Database::open(&paths).unwrap_err();
@@ -86,8 +86,8 @@ fn a_newer_schema_is_refused() {
         matches!(
             error,
             DatabaseError::TooNew {
-                found: 3,
-                supported: 2,
+                found: 4,
+                supported: 3,
                 ..
             }
         ),
@@ -172,6 +172,25 @@ fn removing_reports_whether_the_torrent_was_known() {
     assert!(db.delete_torrent(id(1)).unwrap());
     assert!(!db.delete_torrent(id(1)).unwrap());
     assert_eq!(db.torrents().unwrap(), []);
+}
+
+#[test]
+fn deleting_a_torrent_cascades_to_its_pending_magnet() {
+    let (_root, paths) = portable();
+    let mut db = Database::open(&paths).unwrap();
+    let magnet: Magnet = format!("magnet:?xt=urn:btih:{}", id(1)).parse().unwrap();
+    assert!(
+        db.insert_magnet_torrent(&magnet, 100, "downloads", true)
+            .unwrap()
+    );
+
+    assert!(db.delete_torrent(magnet.id()).unwrap());
+
+    let connection = Connection::open(Database::file_path(&paths)).unwrap();
+    let pending: i64 = connection
+        .query_row("SELECT count(*) FROM pending_magnet", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(pending, 0);
 }
 
 #[test]

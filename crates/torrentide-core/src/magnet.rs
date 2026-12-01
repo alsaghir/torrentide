@@ -1,12 +1,14 @@
 //! BitTorrent magnet links identify torrents before their metadata is available.
 
-use std::{net::SocketAddr, str::FromStr};
+use std::{collections::HashSet, net::SocketAddr, str::FromStr};
 
 use url::Url;
 
 use crate::TorrentId;
 
 const BTIH_PREFIX: &str = "urn:btih:";
+const MAGNET_SCHEME: &str = "magnet";
+const MAGNET_PREFIX: &str = "magnet:";
 
 /// A magnet link (BEP 9) to a torrent whose metadata is fetched from peers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,13 +40,88 @@ pub enum MagnetError {
     ConflictingInfoHashes,
 }
 
+/// Why a list of magnet links could not be submitted.
+#[derive(Debug, thiserror::Error)]
+pub enum LinkError {
+    /// There were no nonblank lines.
+    #[error("no links entered")]
+    Empty,
+    /// A line was neither a magnet URI nor a bare v1 info hash.
+    #[error("line {line}: expected a magnet link or v1 info hash")]
+    NotLink {
+        /// The one-based input line number.
+        line: usize,
+    },
+    /// A magnet URI failed validation.
+    #[error("line {line}: {source}")]
+    Invalid {
+        /// The one-based input line number.
+        line: usize,
+        /// The reason the link was rejected.
+        source: MagnetError,
+    },
+}
+
+/// Parses one magnet URI or bare v1 info hash per line, in first-seen order.
+///
+/// Surrounding whitespace, blank lines, and repeated trimmed lines are ignored.
+///
+/// # Errors
+///
+/// Returns [`LinkError`] for the first invalid line, or if there are no links.
+pub fn parse_links(text: &str) -> Result<Vec<Magnet>, LinkError> {
+    let mut seen = HashSet::new();
+    let mut magnets = Vec::new();
+    let lines = text.lines().map(str::trim).enumerate();
+    for (index, text) in lines {
+        if text.is_empty() || !seen.insert(text) {
+            continue;
+        }
+        let line = index + 1;
+        let magnet = if has_magnet_prefix(text) {
+            text.parse()
+        } else if decode_hash(text).is_some() {
+            format!("{MAGNET_PREFIX}?xt={BTIH_PREFIX}{text}").parse()
+        } else {
+            return Err(LinkError::NotLink { line });
+        };
+        magnets.push(magnet.map_err(|source| LinkError::Invalid { line, source })?);
+    }
+    if magnets.is_empty() {
+        return Err(LinkError::Empty);
+    }
+    Ok(magnets)
+}
+
+/// Selects magnet-looking lines and bare v1 info hashes from clipboard text.
+///
+/// Selected lines are trimmed and retained in original order, including duplicates.
+/// Each ends with a newline. Magnet URIs are validated only on submission.
+#[must_use]
+pub fn prefill_links(text: &str) -> String {
+    let mut prefill = String::new();
+    let lines = text.lines().map(str::trim);
+    for line in lines {
+        if has_magnet_prefix(line) || decode_hash(line).is_some() {
+            prefill.push_str(line);
+            prefill.push('\n');
+        }
+    }
+    prefill
+}
+
+fn has_magnet_prefix(text: &str) -> bool {
+    text.get(..MAGNET_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(MAGNET_PREFIX))
+}
+
 impl FromStr for Magnet {
     type Err = MagnetError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let uri = s.trim();
         let url = Url::parse(uri)?;
-        if url.scheme() != "magnet" {
+        if url.scheme() != MAGNET_SCHEME {
             return Err(MagnetError::NotMagnet);
         }
 
@@ -59,13 +136,9 @@ impl FromStr for Magnet {
                     .is_some_and(|prefix| prefix.eq_ignore_ascii_case(BTIH_PREFIX)) =>
                 {
                     let hash = &value[BTIH_PREFIX.len()..];
-                    let next_id = match hash.len() {
-                        40 => decode_hex(hash),
-                        32 => decode_base32(hash),
-                        _ => None,
-                    }
-                    .map(TorrentId::from_info_hash)
-                    .ok_or_else(|| MagnetError::InvalidInfoHash(value.into_owned()))?;
+                    let next_id = decode_hash(hash)
+                        .map(TorrentId::from_info_hash)
+                        .ok_or_else(|| MagnetError::InvalidInfoHash(value.into_owned()))?;
 
                     if id.is_some_and(|previous| previous != next_id) {
                         return Err(MagnetError::ConflictingInfoHashes);
@@ -132,6 +205,14 @@ impl Magnet {
     }
 }
 
+fn decode_hash(hash: &str) -> Option<[u8; 20]> {
+    match hash.len() {
+        40 => decode_hex(hash),
+        32 => decode_base32(hash),
+        _ => None,
+    }
+}
+
 fn decode_hex(hash: &str) -> Option<[u8; 20]> {
     fn nibble(byte: u8) -> Option<u8> {
         match byte.to_ascii_lowercase() {
@@ -173,6 +254,81 @@ fn decode_base32(hash: &str) -> Option<[u8; 20]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_links_accepts_both_prefix_cases_and_bare_hash_encodings() {
+        let hex = "0101010101010101010101010101010101010101";
+        let base32 = "aeaqcaibaeaqcaibaeaqcaibaeaqcaib";
+        let lower = format!("magnet:?xt=urn:btih:{hex}&dn=lower");
+        let upper = format!("MAGNET:?xt=urn:btih:{hex}&dn=upper");
+        let links = parse_links(&format!(
+            "  {lower} \r\n\n{upper}\n{hex}\n{base32}\n\t{lower}"
+        ))
+        .expect("links parse");
+        let uris: Vec<_> = links.iter().map(Magnet::uri).collect();
+        assert_eq!(
+            uris,
+            [
+                lower,
+                upper,
+                format!("magnet:?xt=urn:btih:{hex}"),
+                format!("magnet:?xt=urn:btih:{base32}"),
+            ]
+        );
+        assert!(
+            links
+                .iter()
+                .all(|link| link.id() == TorrentId::from_info_hash([1; 20]))
+        );
+    }
+
+    #[test]
+    fn parse_links_reports_first_invalid_line_counting_blanks() {
+        let error = parse_links("0101010101010101010101010101010101010101\n\nbad\nmagnet:")
+            .expect_err("invalid line");
+        assert!(matches!(error, LinkError::NotLink { line: 3 }));
+        assert_eq!(
+            error.to_string(),
+            "line 3: expected a magnet link or v1 info hash"
+        );
+    }
+
+    #[test]
+    fn parse_links_reports_the_magnet_error() {
+        let error = parse_links("\nMAGNET:?dn=missing").expect_err("missing exact topic");
+        assert!(matches!(
+            error,
+            LinkError::Invalid {
+                line: 2,
+                source: MagnetError::MissingInfoHash
+            }
+        ));
+        assert_eq!(
+            error.to_string(),
+            "line 2: a v1 info hash (btih) is required"
+        );
+    }
+
+    #[test]
+    fn parse_links_rejects_empty_input() {
+        let error = parse_links(" \n\t").expect_err("no links in whitespace");
+        assert!(matches!(error, LinkError::Empty));
+        assert_eq!(error.to_string(), "no links entered");
+    }
+
+    #[test]
+    fn prefill_links_selects_candidates_in_clipboard_order() {
+        let hex = "0101010101010101010101010101010101010101";
+        let base32 = "AEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIB";
+        let clipboard = format!(
+            " heading \n  {hex} \r\n\n MAGNET:?dn=check-me \n{base32}\n{hex}\n{hex}g\nhttps://example.com"
+        );
+        assert_eq!(
+            prefill_links(&clipboard),
+            format!("{hex}\nMAGNET:?dn=check-me\n{base32}\n{hex}\n")
+        );
+        assert_eq!(prefill_links("not a link\n\n"), "");
+    }
 
     const HEX: &str = "0123456789abcdef0123456789abcdef01234567";
     const BASE32: &str = "AERUKZ4JVPG66AJDIVTYTK6N54ASGRLH";

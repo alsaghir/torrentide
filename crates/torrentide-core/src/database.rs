@@ -7,7 +7,7 @@ use std::{
 
 use rusqlite::Connection;
 
-use crate::{Paths, TorrentId};
+use crate::{Magnet, Paths, TorrentId};
 
 const FILE_NAME: &str = "torrentide.sqlite3";
 
@@ -24,6 +24,14 @@ const MIGRATIONS: &[&str] = &[
     ) STRICT;
 ",
     "ALTER TABLE torrent ADD COLUMN uploaded INTEGER NOT NULL DEFAULT 0;",
+    "
+    CREATE TABLE pending_magnet (
+      torrent_id INTEGER PRIMARY KEY REFERENCES torrent (id) ON DELETE CASCADE,
+      uri        TEXT NOT NULL,
+      save_path  TEXT NOT NULL,
+      paused     INTEGER NOT NULL
+    ) STRICT;
+",
 ];
 
 /// Torrentide's data about one torrent.
@@ -38,6 +46,19 @@ pub struct TorrentRecord {
     pub completed_at: Option<i64>,
     /// Lifetime bytes uploaded as last saved.
     pub uploaded: u64,
+}
+
+/// The metadata request needed to restore a magnet the engine may not have saved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingMagnet {
+    /// The torrent's info hash.
+    pub id: TorrentId,
+    /// The original magnet URI.
+    pub uri: String,
+    /// Where the torrent's files will be written.
+    pub save_path: PathBuf,
+    /// Whether metadata fetching should wait for a resume.
+    pub paused: bool,
 }
 
 /// An open database with the current schema.
@@ -123,14 +144,99 @@ impl Database {
     ///
     /// [`DatabaseError::Sqlite`] if the database cannot be written.
     pub fn insert_torrent(&self, id: TorrentId, added_at: i64) -> Result<bool, DatabaseError> {
+        insert_torrent(&self.connection, id, added_at).map_err(self.sqlite())
+    }
+
+    /// Appends a magnet's torrent like [`Database::insert_torrent`] and saves its URI,
+    /// UTF-8 save path and paused state until the engine has its metadata. Returns `false`,
+    /// changing nothing, if the torrent is already stored.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError::Sqlite`] if the database cannot be written; nothing is committed.
+    pub fn insert_magnet_torrent(
+        &mut self,
+        magnet: &Magnet,
+        added_at: i64,
+        save_path: &str,
+        paused: bool,
+    ) -> Result<bool, DatabaseError> {
+        let path = &self.path;
+        let sqlite = |source| DatabaseError::Sqlite {
+            path: path.clone(),
+            source,
+        };
+        // A crash must not leave the torrent row without the URI needed to restore it.
+        let transaction = self.connection.transaction().map_err(sqlite)?;
+        let inserted = insert_torrent(&transaction, magnet.id(), added_at).map_err(sqlite)?;
+        if inserted {
+            insert_pending_magnet(&transaction, magnet, save_path, paused).map_err(sqlite)?;
+        }
+        transaction.commit().map_err(sqlite)?;
+        Ok(inserted)
+    }
+
+    /// Saves the magnet's paused state for restart, ignoring torrents without a pending magnet.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError::Sqlite`] if the database cannot be written.
+    pub fn set_pending_magnet_paused(
+        &self,
+        id: TorrentId,
+        paused: bool,
+    ) -> Result<(), DatabaseError> {
+        self.connection
+            .execute(
+                "UPDATE pending_magnet SET paused = ?2 \
+                 WHERE torrent_id = (SELECT id FROM torrent WHERE info_hash = ?1)",
+                rusqlite::params![id.info_hash(), paused],
+            )
+            .map_err(self.sqlite())?;
+        Ok(())
+    }
+
+    /// Lists the saved magnets in torrent queue order.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError::Sqlite`] if the database cannot be read.
+    pub fn pending_magnets(&self) -> Result<Vec<PendingMagnet>, DatabaseError> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT info_hash, uri, save_path, paused \
+                 FROM pending_magnet JOIN torrent ON torrent.id = pending_magnet.torrent_id \
+                 ORDER BY queue_position",
+            )
+            .map_err(self.sqlite())?;
+        let rows = statement
+            .query_map([], |row| {
+                let info_hash: [u8; 20] = row.get(0)?;
+                let save_path: String = row.get(2)?;
+                Ok(PendingMagnet {
+                    id: TorrentId::from_info_hash(info_hash),
+                    uri: row.get(1)?,
+                    save_path: PathBuf::from(save_path),
+                    paused: row.get(3)?,
+                })
+            })
+            .map_err(self.sqlite())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(self.sqlite())
+    }
+
+    /// Forgets the saved magnet without removing the torrent; returns whether it existed.
+    ///
+    /// # Errors
+    ///
+    /// [`DatabaseError::Sqlite`] if the database cannot be written.
+    pub fn delete_pending_magnet(&self, id: TorrentId) -> Result<bool, DatabaseError> {
         let changed = self
             .connection
             .execute(
-                // `WHERE true` lets SQLite parse `ON CONFLICT` after a `SELECT`.
-                "INSERT INTO torrent (info_hash, queue_position, added_at) \
-                 SELECT ?1, coalesce(max(queue_position) + 1, 0), ?2 FROM torrent WHERE true \
-                 ON CONFLICT (info_hash) DO NOTHING",
-                rusqlite::params![id.info_hash(), added_at],
+                "DELETE FROM pending_magnet \
+                 WHERE torrent_id = (SELECT id FROM torrent WHERE info_hash = ?1)",
+                [id.info_hash()],
             )
             .map_err(self.sqlite())?;
         Ok(changed > 0)
@@ -207,6 +313,32 @@ impl Database {
             .map_err(self.sqlite())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(self.sqlite())
     }
+}
+
+fn insert_torrent(connection: &Connection, id: TorrentId, added_at: i64) -> rusqlite::Result<bool> {
+    let changed = connection.execute(
+        // `WHERE true` lets SQLite parse `ON CONFLICT` after a `SELECT`.
+        "INSERT INTO torrent (info_hash, queue_position, added_at) \
+         SELECT ?1, coalesce(max(queue_position) + 1, 0), ?2 FROM torrent WHERE true \
+         ON CONFLICT (info_hash) DO NOTHING",
+        rusqlite::params![id.info_hash(), added_at],
+    )?;
+    Ok(changed > 0)
+}
+
+fn insert_pending_magnet(
+    connection: &Connection,
+    magnet: &Magnet,
+    save_path: &str,
+    paused: bool,
+) -> rusqlite::Result<bool> {
+    let changed = connection.execute(
+        "INSERT INTO pending_magnet (torrent_id, uri, save_path, paused) \
+         SELECT id, ?2, ?3, ?4 FROM torrent WHERE info_hash = ?1 \
+         ON CONFLICT (torrent_id) DO NOTHING",
+        rusqlite::params![magnet.id().info_hash(), magnet.uri(), save_path, paused],
+    )?;
+    Ok(changed > 0)
 }
 
 fn migrate(connection: &mut Connection, path: &Path) -> Result<(), DatabaseError> {

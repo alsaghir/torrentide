@@ -2,7 +2,7 @@ use std::env;
 use std::path::PathBuf;
 
 /// Each style is a compile-time choice, so the UI is compiled once per style into its own file.
-const STYLES: [&str; 1] = ["fluent"];
+const STYLES: [&str; 4] = ["fluent", "material", "cupertino", "cosmic"];
 
 fn main() {
     let ui_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("run by cargo")).join("ui");

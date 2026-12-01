@@ -17,15 +17,16 @@ impl Action {
     /// Returns whether this action can be requested for the given state.
     #[must_use]
     pub fn applies_to(self, state: &TorrentState) -> bool {
-        use TorrentState::{Checking, Failed, Paused, Running};
+        use TorrentState::{Checking, Failed, FetchingMetadata, Paused, Running};
 
         // Exhaustive so that a new action or state forces a decision here. librqbit rejects
         // pausing a torrent in an error state, but resuming re-initializes it.
         match (self, state) {
-            (Self::Pause, Checking | Running)
+            (Self::Pause, FetchingMetadata | Checking | Running)
             | (Self::Resume, Paused | Failed(_))
-            | (Self::Remove(_), Checking | Paused | Running | Failed(_)) => true,
-            (Self::Pause, Paused | Failed(_)) | (Self::Resume, Checking | Running) => false,
+            | (Self::Remove(_), FetchingMetadata | Checking | Paused | Running | Failed(_)) => true,
+            (Self::Pause, Paused | Failed(_))
+            | (Self::Resume, FetchingMetadata | Checking | Running) => false,
         }
     }
 }
@@ -37,6 +38,7 @@ mod tests {
     #[test]
     fn action_availability_depends_on_torrent_state() {
         for (state, pause, resume) in [
+            (TorrentState::FetchingMetadata, true, false),
             (TorrentState::Checking, true, false),
             (TorrentState::Paused, false, true),
             (TorrentState::Running, true, false),

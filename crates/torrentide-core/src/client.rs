@@ -161,8 +161,9 @@ impl Uploads {
 /// The actor runs the engine on its own task, keeps the database in step with it and
 /// publishes its torrents.
 ///
-/// Rows are written before an add and after a remove, so a failure or crash in between leaves
-/// at most a row without a torrent, which nothing reads and the next reconcile deletes.
+/// Magnet adds save the URI with the torrent row because the engine cannot restore magnets
+/// whose metadata has not arrived yet. Startup restores those magnets before deleting rows
+/// for torrents the engine does not have.
 #[derive(Debug)]
 pub struct ClientHandle<E> {
     client: Client,
@@ -170,17 +171,24 @@ pub struct ClientHandle<E> {
 }
 
 impl<E: Engine> ClientHandle<E> {
-    /// Reconciles the database with the engine, then starts the actor, which polls the engine
-    /// every `tick` and publishes its torrents when they change.
+    /// Restores pending magnets, reconciles the database, and starts the actor.
+    ///
+    /// The actor polls the engine every `tick` and publishes its torrents when they change.
     ///
     /// # Errors
     ///
-    /// [`DatabaseError`] if reconciling or loading upload totals fails; nothing is started.
+    /// [`DatabaseError`] if loading pending magnets or upload totals, or reconciling the
+    /// database, fails; the actor is not started.
     ///
     /// # Panics
     ///
     /// If called outside a tokio runtime.
-    pub fn spawn(engine: E, database: Database, tick: Duration) -> Result<Self, DatabaseError> {
+    pub async fn spawn(
+        engine: E,
+        mut database: Database,
+        tick: Duration,
+    ) -> Result<Self, DatabaseError> {
+        reconcile::restore_magnets(&engine, &mut database).await?;
         reconcile(&engine, &database, unix_now())?;
         let mut uploads = Uploads::load(&database)?;
         let (commands, receiver) = mpsc::channel(COMMAND_CAPACITY);
@@ -231,7 +239,7 @@ impl Client {
     /// # Errors
     ///
     /// [`ClientError::Database`] if the row cannot be written; the engine is not called.
-    /// [`ClientError::Engine`] with the engine's error, unchanged.
+    /// [`ClientError::Engine`] if a magnet's save path is not UTF-8 or the engine rejects the add.
     /// [`ClientError::Stopped`] if the actor has stopped without answering.
     pub async fn add(
         &self,
@@ -272,8 +280,8 @@ impl Client {
     /// # Errors
     ///
     /// [`ClientError::Engine`] with the engine's error, unchanged; the row is kept.
-    /// [`ClientError::Database`] if the row cannot be deleted. The torrent is removed already;
-    /// the next reconcile deletes its row.
+    /// [`ClientError::Database`] if the row cannot be deleted. The torrent is removed already,
+    /// but a saved pending magnet could still be restored at the next startup.
     /// [`ClientError::Stopped`] if the actor has stopped without answering.
     pub async fn remove(&self, id: TorrentId, mode: RemoveMode) -> Result<(), ClientError> {
         self.request(|reply| Request::Remove { id, mode, reply })
@@ -352,22 +360,18 @@ async fn execute<E: Engine>(
             add(engine, database, source, options).await,
         ),
         Request::Pause { id, reply } => {
-            respond(
-                engine,
-                snapshot,
-                uploads,
-                reply,
-                engine.pause(id).await.map_err(Into::into),
-            );
+            let result = engine.pause(id).await;
+            if result.is_ok() {
+                save_paused(database, id, true);
+            }
+            respond(engine, snapshot, uploads, reply, result.map_err(Into::into));
         }
         Request::Resume { id, reply } => {
-            respond(
-                engine,
-                snapshot,
-                uploads,
-                reply,
-                engine.resume(id).await.map_err(Into::into),
-            );
+            let result = engine.resume(id).await;
+            if result.is_ok() {
+                save_paused(database, id, false);
+            }
+            respond(engine, snapshot, uploads, reply, result.map_err(Into::into));
         }
         Request::Remove { id, mode, reply } => {
             let result = remove(engine, database, uploads, id, mode).await;
@@ -382,18 +386,49 @@ async fn add<E: Engine>(
     source: AddSource,
     options: AddOptions,
 ) -> Result<TorrentId, ClientError> {
-    let id = engine.torrent_id(&source)?;
-    let inserted = database.insert_torrent(id, unix_now())?;
+    let (id, inserted) = match &source {
+        AddSource::TorrentFile(_) => {
+            let id = engine.torrent_id(&source)?;
+            (id, database.insert_torrent(id, unix_now())?)
+        }
+        AddSource::Magnet(magnet) => {
+            let save_path = options.save_path.to_str().ok_or_else(|| {
+                EngineError::Backend(
+                    format!(
+                        "a pending magnet needs a UTF-8 save path: {}",
+                        options.save_path.display()
+                    )
+                    .into(),
+                )
+            })?;
+            let inserted = database.insert_magnet_torrent(
+                magnet,
+                unix_now(),
+                save_path,
+                options.start_paused,
+            )?;
+            (magnet.id(), inserted)
+        }
+    };
     match engine.add(source, options).await {
         Ok(id) => Ok(id),
         Err(error) => {
             // On `AlreadyAdded` the row belongs to the torrent the engine has.
-            if inserted && !matches!(error, EngineError::AlreadyAdded(_)) {
-                // A row left behind is harmless; the next reconcile deletes it.
-                let _ = database.delete_torrent(id);
+            if inserted
+                && !matches!(error, EngineError::AlreadyAdded(_))
+                && let Err(cleanup) = database.delete_torrent(id)
+            {
+                tracing::warn!(torrent = %id, error = %error_chain(&cleanup), "cannot clean up after failed add");
             }
             Err(error.into())
         }
+    }
+}
+
+fn save_paused(database: &Database, id: TorrentId, paused: bool) {
+    if let Err(error) = database.set_pending_magnet_paused(id, paused) {
+        // The engine state already changed; only the next restart is affected.
+        tracing::warn!(torrent = %id, error = %error_chain(&error), "cannot save pending magnet's paused state");
     }
 }
 

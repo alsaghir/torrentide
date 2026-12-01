@@ -2,7 +2,54 @@
 
 use std::collections::HashSet;
 
-use crate::{Database, DatabaseError, Engine, TorrentId};
+use crate::{
+    AddOptions, AddSource, Database, DatabaseError, Engine, Magnet, TorrentId, error_chain,
+};
+
+pub(crate) async fn restore_magnets(
+    engine: &impl Engine,
+    database: &mut Database,
+) -> Result<(), DatabaseError> {
+    let pending = database.pending_magnets()?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+
+    let restored: HashSet<_> = engine
+        .snapshot()
+        .into_iter()
+        .map(|status| status.id)
+        .collect();
+    for row in pending {
+        let id = row.id;
+        if restored.contains(&id) {
+            // The engine has persisted the metadata, so it no longer needs the URI.
+            database.delete_pending_magnet(id)?;
+            continue;
+        }
+
+        let magnet: Magnet = match row.uri.parse() {
+            Ok(magnet) => magnet,
+            Err(error) => {
+                tracing::warn!(torrent = %id, error = %error_chain(&error), "cannot parse saved magnet");
+                continue;
+            }
+        };
+        if magnet.id() != id {
+            tracing::warn!(torrent = %id, "saved magnet does not match the torrent's info hash");
+            continue;
+        }
+
+        let options = AddOptions {
+            save_path: row.save_path,
+            start_paused: row.paused,
+        };
+        if let Err(error) = engine.add(AddSource::Magnet(magnet), options).await {
+            tracing::warn!(torrent = %id, error = %error_chain(&error), "cannot restore saved magnet");
+        }
+    }
+    Ok(())
+}
 
 /// What [`reconcile`] changed in the database.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -15,9 +62,10 @@ pub struct Reconciled {
 
 /// Gives every engine torrent exactly one row; the engine's list is the truth.
 ///
-/// Run at startup, before any command: a crash between an engine add or remove and the
-/// matching row change leaves the two lists apart. Missing rows are queued last, added at
-/// `now` (Unix seconds), in info hash order so the result does not depend on the engine.
+/// Run at startup, after restoring pending magnets and before any command: the engine does
+/// not persist magnets without metadata, so reconciling first would delete those rows.
+/// Missing rows are queued last, added at `now` (Unix seconds), in info hash order so the
+/// result does not depend on the engine.
 ///
 /// # Errors
 ///
