@@ -104,6 +104,7 @@ pub(super) struct PeerRow {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TrackerStatus {
     NotContacted,
+    Stopped,
     Updating,
     Working,
     Rejected,

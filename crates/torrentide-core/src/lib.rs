@@ -277,6 +277,8 @@ pub struct Tracker {
 pub enum TrackerState {
     /// Never announced to, because the torrent has not run since the tracker was added.
     NotContacted,
+    /// Previously announced to, but the torrent is not currently running.
+    Stopped,
     /// An announce is due or in flight.
     Updating,
     /// The tracker answered the latest announce.
@@ -302,6 +304,7 @@ impl TrackerState {
     pub fn label(&self) -> Cow<'_, str> {
         match self {
             Self::NotContacted => "not contacted".into(),
+            Self::Stopped => "stopped".into(),
             Self::Updating => "updating".into(),
             Self::Working { .. } => "working".into(),
             Self::Rejected(reason) => format!("rejected: {reason}").into(),

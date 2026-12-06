@@ -359,8 +359,10 @@ fn tracker_state(status: Option<&TrackerStatus>, live: bool) -> TrackerState {
     match status {
         None if live => TrackerState::Updating,
         None => TrackerState::NotContacted,
+        // The announcer stops when the torrent is not live, so a prior outcome is stale.
+        Some(_) if !live => TrackerState::Stopped,
         // A due announce is in flight, so its previous outcome is stale.
-        Some(status) if live && status.next_announce <= SystemTime::now() => TrackerState::Updating,
+        Some(status) if status.next_announce <= SystemTime::now() => TrackerState::Updating,
         Some(status) => match &status.last_result {
             AnnounceResult::Ok(announced) => TrackerState::Working {
                 seeders: announced.seeders,

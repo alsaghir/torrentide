@@ -149,6 +149,7 @@ pub(super) fn tracker_rows(trackers: &[Tracker], now: SystemTime) -> Vec<Tracker
         .map(|tracker| {
             let (status, message, seeders, leechers, peers) = match &tracker.state {
                 TrackerState::NotContacted => (TrackerStatus::NotContacted, None, None, None, None),
+                TrackerState::Stopped => (TrackerStatus::Stopped, None, None, None, None),
                 TrackerState::Updating => (TrackerStatus::Updating, None, None, None, None),
                 TrackerState::Working {
                     seeders,
@@ -308,6 +309,22 @@ mod tests {
 
         assert_eq!(rows[0].status, TrackerStatus::Failed);
         assert_eq!(rows[0].message.as_str(), "connection refused");
+        assert_eq!(rows[0].peers.as_str(), "");
+        assert_eq!(rows[0].next_announce.as_str(), "");
+    }
+
+    #[test]
+    fn a_stopped_tracker_shows_stopped_and_no_counts() {
+        let tracker = Tracker {
+            url: "http://tracker.example/announce".parse().unwrap(),
+            state: TrackerState::Stopped,
+            next_announce: None,
+        };
+
+        let rows = tracker_rows(&[tracker], SystemTime::UNIX_EPOCH);
+
+        assert_eq!(rows[0].status, TrackerStatus::Stopped);
+        assert_eq!(rows[0].message.as_str(), "");
         assert_eq!(rows[0].peers.as_str(), "");
         assert_eq!(rows[0].next_announce.as_str(), "");
     }

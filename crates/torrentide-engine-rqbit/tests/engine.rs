@@ -1110,3 +1110,23 @@ async fn a_paused_torrents_new_tracker_is_not_contacted() {
     fixture.engine.set_trackers(id, &[]).await.unwrap();
     assert_eq!(fixture.engine.trackers(id).unwrap(), []);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pausing_a_torrent_marks_its_announced_tracker_stopped() {
+    let (engine, id, _tracker, url) = running_with_tracker(TrackerReply::Peers(Vec::new())).await;
+    let listed = announced(&engine, id).await;
+    assert!(matches!(listed.state, TrackerState::Working { .. }));
+
+    engine.pause(id).await.unwrap();
+    wait_for_state(&engine, id, TorrentState::Paused).await;
+
+    assert_eq!(
+        engine.trackers(id).unwrap(),
+        [Tracker {
+            url,
+            state: TrackerState::Stopped,
+            next_announce: None,
+        }]
+    );
+    engine.stop().await;
+}

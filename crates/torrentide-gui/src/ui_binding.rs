@@ -425,6 +425,7 @@ impl Ui for Binding {
             url: tracker.url.clone(),
             status: match tracker.status {
                 TrackerStatus::NotContacted => generated::TrackerStatus::NotContacted,
+                TrackerStatus::Stopped => generated::TrackerStatus::Stopped,
                 TrackerStatus::Updating => generated::TrackerStatus::Updating,
                 TrackerStatus::Working => generated::TrackerStatus::Working,
                 TrackerStatus::Rejected => generated::TrackerStatus::Rejected,
