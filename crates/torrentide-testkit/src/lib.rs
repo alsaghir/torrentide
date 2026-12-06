@@ -5,7 +5,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{self, AtomicUsize},
     },
 };
@@ -174,6 +174,7 @@ pub enum TrackerReply {
 pub struct HttpTracker {
     url: String,
     announces: Arc<AtomicUsize>,
+    queries: Arc<Mutex<Vec<String>>>,
     task: JoinHandle<()>,
 }
 
@@ -193,15 +194,23 @@ impl HttpTracker {
         );
         let body: Arc<[u8]> = bencode_reply(&reply).into();
         let announces = Arc::new(AtomicUsize::new(0));
+        let queries = Arc::new(Mutex::new(Vec::new()));
         let counter = Arc::clone(&announces);
+        let recorded = Arc::clone(&queries);
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(answer(stream, Arc::clone(&body), Arc::clone(&counter)));
+                tokio::spawn(answer(
+                    stream,
+                    Arc::clone(&body),
+                    Arc::clone(&counter),
+                    Arc::clone(&recorded),
+                ));
             }
         });
         Self {
             url,
             announces,
+            queries,
             task,
         }
     }
@@ -216,6 +225,16 @@ impl HttpTracker {
     #[must_use]
     pub fn announces(&self) -> usize {
         self.announces.load(atomic::Ordering::Relaxed)
+    }
+
+    /// The query string of every announce answered so far, in arrival order.
+    ///
+    /// # Panics
+    ///
+    /// If the internal recording mutex was poisoned.
+    #[must_use]
+    pub fn queries(&self) -> Vec<String> {
+        self.queries.lock().unwrap().clone()
     }
 }
 
@@ -247,7 +266,12 @@ fn bencode_reply(reply: &TrackerReply) -> Vec<u8> {
 }
 
 /// Answers one request; a client that hangs up early only loses its own announce.
-async fn answer(mut stream: TcpStream, body: Arc<[u8]>, announces: Arc<AtomicUsize>) {
+async fn answer(
+    mut stream: TcpStream,
+    body: Arc<[u8]>,
+    announces: Arc<AtomicUsize>,
+    queries: Arc<Mutex<Vec<String>>>,
+) {
     let mut request = Vec::new();
     let mut buffer = [0; 1024];
     while !request.ends_with(b"\r\n\r\n") {
@@ -256,14 +280,20 @@ async fn answer(mut stream: TcpStream, body: Arc<[u8]>, announces: Arc<AtomicUsi
             Ok(read) => request.extend_from_slice(&buffer[..read]),
         }
     }
-    if !request.starts_with(b"GET /announce?") {
+    let Some(query) = request
+        .strip_prefix(b"GET /announce?")
+        .and_then(|rest| rest.split(|&byte| byte == b' ').next())
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .map(str::to_owned)
+    else {
         return;
-    }
+    };
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     if stream.write_all(head.as_bytes()).await.is_ok() && stream.write_all(&body).await.is_ok() {
+        queries.lock().unwrap().push(query);
         announces.fetch_add(1, atomic::Ordering::Relaxed);
     }
 }

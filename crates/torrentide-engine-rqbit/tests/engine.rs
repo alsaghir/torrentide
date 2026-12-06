@@ -1113,7 +1113,7 @@ async fn a_paused_torrents_new_tracker_is_not_contacted() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pausing_a_torrent_marks_its_announced_tracker_stopped() {
-    let (engine, id, _tracker, url) = running_with_tracker(TrackerReply::Peers(Vec::new())).await;
+    let (engine, id, tracker, url) = running_with_tracker(TrackerReply::Peers(Vec::new())).await;
     let listed = announced(&engine, id).await;
     assert!(matches!(listed.state, TrackerState::Working { .. }));
 
@@ -1127,6 +1127,11 @@ async fn pausing_a_torrent_marks_its_announced_tracker_stopped() {
             state: TrackerState::Stopped,
             next_announce: None,
         }]
+    );
+    let queries = tracker.queries();
+    assert!(
+        queries.iter().any(|query| query.contains("event=stopped")),
+        "expected a stopped announce, got {queries:?}"
     );
     engine.stop().await;
 }
