@@ -1,4 +1,4 @@
-import { ComboBox, LineEdit, ListView, Palette, ScrollView, TextEdit } from "std-widgets.slint";
+import { ListView, Palette, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import {
     Cell, CellAlign, CellKind, ColumnChoice, ColumnSpec, ColumnTitles, FailureKind, FileRow,
@@ -7,8 +7,8 @@ import {
 } from "types.slint";
 import {
     ActionButton, DetailColHeader, DetailTab, HeaderCell, PreferenceField, PreferenceToggle,
-    PreferencesLabel, PreferencesPage, PreferencesSection, SearchBox, StatusText, TableCell,
-    ThemedCheckBox,
+    PreferencesLabel, PreferencesPage, PreferencesSection, StatusText, TableCell, TextArea,
+    TextField, ThemedCheckBox, ThemedComboBox,
 } from "widgets.slint";
 
 export {
@@ -453,7 +453,7 @@ export component MainWindow inherits Window {
                         HorizontalLayout {
                             spacing: 8px;
                             PreferencesLabel { text: @tr("Colour scheme"); vertical-alignment: center; }
-                            ComboBox {
+                            ThemedComboBox {
                                 accessible-label: @tr("Colour scheme");
                                 model: [@tr("System"), @tr("Light"), @tr("Dark")];
                                 current-index <=> root.draft-scheme;
@@ -462,7 +462,7 @@ export component MainWindow inherits Window {
                         HorizontalLayout {
                             spacing: 8px;
                             PreferencesLabel { text: @tr("Widget style"); vertical-alignment: center; }
-                            ComboBox {
+                            ThemedComboBox {
                                 accessible-label: @tr("Widget style");
                                 model: [@tr("Fluent"), @tr("Material"), @tr("Cupertino"), @tr("COSMIC")];
                                 current-index <=> root.draft-style;
@@ -471,7 +471,7 @@ export component MainWindow inherits Window {
                         HorizontalLayout {
                             spacing: 8px;
                             PreferencesLabel { text: @tr("Accent colour"); vertical-alignment: center; }
-                            ComboBox {
+                            ThemedComboBox {
                                 accessible-label: @tr("Accent colour");
                                 model: [@tr("Default"), @tr("Blue"), @tr("Teal"), @tr("Green"), @tr("Purple"), @tr("Orange"), @tr("Red")];
                                 current-index <=> root.draft-accent;
@@ -480,7 +480,7 @@ export component MainWindow inherits Window {
                         HorizontalLayout {
                             spacing: 8px;
                             PreferencesLabel { text: @tr("Density"); vertical-alignment: center; }
-                            ComboBox {
+                            ThemedComboBox {
                                 accessible-label: @tr("Density");
                                 model: [@tr("Compact"), @tr("Normal"), @tr("Comfortable")];
                                 current-index <=> root.draft-density;
@@ -490,7 +490,7 @@ export component MainWindow inherits Window {
                         HorizontalLayout {
                             spacing: 8px;
                             PreferencesLabel { text: @tr("Log level"); vertical-alignment: center; }
-                            ComboBox {
+                            ThemedComboBox {
                                 accessible-label: @tr("Log level");
                                 model: [@tr("Error"), @tr("Warn"), @tr("Info"), @tr("Debug"), @tr("Trace")];
                                 current-index <=> root.draft-level;
@@ -509,7 +509,7 @@ export component MainWindow inherits Window {
                         PreferencesLabel { text: @tr("Save folder"); }
                         HorizontalLayout {
                             spacing: 8px;
-                            LineEdit {
+                            TextField {
                                 accessible-label: @tr("Save folder");
                                 text <=> root.draft-folder;
                             }
@@ -635,14 +635,13 @@ export component MainWindow inherits Window {
                         color: Palette.foreground;
                     }
 
-                    links := TextEdit {
+                    links := TextArea {
                         accessible-label: root.entry-for-peers ? @tr("Peer addresses") : @tr("Magnet links");
                         placeholder-text: root.entry-for-peers
                             ? @tr("One IPv4:port or [IPv6]:port per line")
                             : @tr("Enter one magnet link or info hash per line");
                         text <=> root.magnet-text;
                         height: 160px;
-                        wrap: no-wrap;
                         init => { self.focus(); }
                     }
 
@@ -849,9 +848,10 @@ export component MainWindow inherits Window {
 
             Rectangle { horizontal-stretch: 1; }
 
-            search-input := SearchBox {
+            search-input := TextField {
                 placeholder-text: @tr("Filter torrents…");
                 accessible-label: @tr("Filter torrents");
+                horizontal-stretch: 0;
                 width: 200px;
                 edited(text) => { root.filter-query-changed(text); }
             }
@@ -1350,12 +1350,12 @@ export component MainWindow inherits Window {
                                 HorizontalLayout {
                                     spacing: 8px;
                                     PreferencesLabel { text: @tr("Seeding ratio goal"); vertical-alignment: center; }
-                                    ComboBox {
+                                    ThemedComboBox {
                                         accessible-label: @tr("Torrent seeding ratio goal");
                                         model: [@tr("Use global"), @tr("No goal"), @tr("Stop at ratio")];
                                         current-index <=> root.options-ratio-goal;
                                     }
-                                    LineEdit {
+                                    TextField {
                                         accessible-label: @tr("Torrent seeding ratio");
                                         text <=> root.options-ratio;
                                         enabled: root.options-ratio-goal == 2;
@@ -1364,12 +1364,12 @@ export component MainWindow inherits Window {
                                 HorizontalLayout {
                                     spacing: 8px;
                                     PreferencesLabel { text: @tr("Seeding time goal"); vertical-alignment: center; }
-                                    ComboBox {
+                                    ThemedComboBox {
                                         accessible-label: @tr("Torrent seeding time goal");
                                         model: [@tr("Use global"), @tr("No goal"), @tr("Stop after minutes")];
                                         current-index <=> root.options-minutes-goal;
                                     }
-                                    LineEdit {
+                                    TextField {
                                         accessible-label: @tr("Torrent seeding time (minutes)");
                                         text <=> root.options-minutes;
                                         enabled: root.options-minutes-goal == 2;
@@ -1378,7 +1378,7 @@ export component MainWindow inherits Window {
                                 HorizontalLayout {
                                     spacing: 8px;
                                     PreferencesLabel { text: @tr("DHT"); vertical-alignment: center; }
-                                    ComboBox {
+                                    ThemedComboBox {
                                         accessible-label: @tr("Torrent DHT");
                                         model: [@tr("Use global"), @tr("On"), @tr("Off")];
                                         current-index <=> root.options-dht;
@@ -1729,12 +1729,11 @@ export component MainWindow inherits Window {
                             padding: 4px;
                             spacing: 8px;
                             vertical-stretch: 0;
-                            TextEdit {
+                            TextArea {
                                 accessible-label: @tr("Tracker URLs");
                                 placeholder-text: @tr("Enter one tracker URL per line");
                                 text <=> root.trackers-text;
                                 height: 64px;
-                                wrap: no-wrap;
                                 horizontal-stretch: 1;
                             }
                             VerticalLayout {

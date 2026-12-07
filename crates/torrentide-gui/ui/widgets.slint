@@ -1,4 +1,4 @@
-import { LineEdit, Palette, ScrollView } from "std-widgets.slint";
+import { Palette, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { CellAlign, CellKind } from "types.slint";
 
@@ -14,11 +14,10 @@ export component ActionButton inherits Rectangle {
     border-radius: 4px;
     border-width: root.primary ? 0px : 1px;
     border-color: root.enabled && (touch.has-hover || touch.pressed) ? Theme.accent-background : Palette.border;
-    background: !root.enabled ? Palette.alternate-background
-        : root.primary ? Theme.accent-background
-        : touch.pressed ? Palette.alternate-background
-        : touch.has-hover ? Palette.alternate-background
-        : Palette.control-background;
+    background: root.primary && root.enabled ? Theme.accent-background
+        : root.enabled && touch.pressed ? Theme.control-pressed
+        : root.enabled && touch.has-hover ? Theme.control-hover
+        : Theme.control-background;
     opacity: root.enabled ? 1.0 : 0.50;
 
     accessible-role: button;
@@ -100,7 +99,7 @@ export component ThemedCheckBox inherits Rectangle {
                 border-radius: 3px;
                 border-width: root.checked ? 0px : 1px;
                 border-color: touch.has-hover && root.enabled ? Theme.accent-background : Palette.border;
-                background: root.checked ? Theme.accent-background : Palette.control-background;
+                background: root.checked ? Theme.accent-background : Theme.field-background;
                 opacity: root.enabled ? 1.0 : 0.50;
 
                 if root.checked: Text {
@@ -136,50 +135,359 @@ export component ThemedCheckBox inherits Rectangle {
 
 export component PreferenceToggle inherits ThemedCheckBox {}
 
-export component SearchBox inherits Rectangle {
-    in property <string> placeholder-text;
+// Right-click editing menu shared by the text controls; its child is the editable content.
+component EditMenuArea inherits ContextMenuArea {
+    in property <bool> has-selection;
+    in property <bool> has-text;
+    callback undo();
+    callback redo();
+    callback cut();
+    callback copy();
+    callback paste();
+    callback select-all();
+
+    Menu {
+        MenuItem { title: @tr("Undo"); activated => { root.undo(); } }
+        MenuItem { title: @tr("Redo"); activated => { root.redo(); } }
+        MenuSeparator {}
+        MenuItem { title: @tr("Cut"); enabled: root.has-selection; activated => { root.cut(); } }
+        MenuItem { title: @tr("Copy"); enabled: root.has-selection; activated => { root.copy(); } }
+        MenuItem { title: @tr("Paste"); activated => { root.paste(); } }
+        MenuItem { title: @tr("Select All"); enabled: root.has-text; activated => { root.select-all(); } }
+    }
+
+    @children
+}
+
+// Frame shared by the text controls: field background, and an accent border while focused.
+component FieldFrame inherits Rectangle {
+    in property <bool> enabled: true;
+    in property <bool> focused;
+
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: root.focused ? Theme.accent-background : Palette.border;
+    background: Theme.field-background;
+    opacity: root.enabled ? 1.0 : 0.50;
+    clip: true;
+}
+
+// Single-line text input with compact desktop metrics in every widget style.
+export component TextField inherits FieldFrame {
     in-out property <string> text <=> input.text;
+    in property <string> placeholder-text;
     callback edited(string);
     forward-focus: input;
 
     height: 28px;
-    horizontal-stretch: 0;
-    border-radius: 4px;
-    border-width: 1px;
-    border-color: input.has-focus ? Theme.accent-background : Palette.border;
-    background: Palette.control-background;
-    clip: true;
+    min-width: 80px;
+    preferred-width: 160px;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    focused: input.has-focus;
 
     accessible-role: text-input;
+    accessible-enabled: root.enabled;
     accessible-value <=> input.text;
     accessible-placeholder-text: root.placeholder-text;
-    accessible-action-set-value(val) => {
-        input.text = val;
-        root.edited(val);
+    accessible-action-set-value(value) => {
+        input.text = value;
+        root.edited(value);
+    }
+    accessible-action-set-selection-offsets(anchor, focus) => {
+        input.set-selection-offsets(anchor, focus);
     }
 
-    if root.text == "": Text {
+    EditMenuArea {
+        enabled: root.enabled;
+        has-selection: input.has-selection;
+        has-text: root.text != "";
+        undo => { input.undo(); }
+        redo => { input.redo(); }
+        cut => { input.cut(); }
+        copy => { input.copy(); }
+        paste => { input.paste(); }
+        select-all => { input.select-all(); }
+
+        viewport := Rectangle {
+            x: 8px;
+            width: max(0px, parent.width - 16px);
+            clip: true;
+
+            if root.text == "" && input.preedit-text == "": Text {
+                text: root.placeholder-text;
+                color: Palette.foreground.with-alpha(0.5);
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: none;
+            }
+
+            input := TextInput {
+                // Scrolls the text horizontally so the cursor stays visible.
+                property <length> scroll-x;
+                x: min(0px, max(parent.width - self.width, self.scroll-x));
+                width: max(parent.width, self.preferred-width + self.text-cursor-width);
+                height: parent.height;
+                enabled: root.enabled;
+                single-line: true;
+                vertical-alignment: center;
+                color: Palette.foreground;
+                selection-background-color: Theme.selection-background;
+                selection-foreground-color: Theme.selection-foreground;
+                accessible-role: none;
+                cursor-position-changed(cursor) => {
+                    if cursor.x + self.scroll-x < 0px {
+                        self.scroll-x = -cursor.x;
+                    } else if cursor.x + self.scroll-x > viewport.width - self.text-cursor-width {
+                        self.scroll-x = viewport.width - self.text-cursor-width - cursor.x;
+                    }
+                }
+                edited => { root.edited(self.text); }
+            }
+        }
+    }
+}
+
+// Multi-line, non-wrapping text input that scrolls in both directions.
+export component TextArea inherits FieldFrame {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder-text;
+    callback edited(string);
+    forward-focus: input;
+
+    min-width: 80px;
+    min-height: 48px;
+    horizontal-stretch: 1;
+    focused: input.has-focus;
+
+    accessible-role: text-input;
+    accessible-enabled: root.enabled;
+    accessible-value <=> input.text;
+    accessible-placeholder-text: root.placeholder-text;
+    accessible-action-set-value(value) => {
+        input.text = value;
+        root.edited(value);
+    }
+    accessible-action-set-selection-offsets(anchor, focus) => {
+        input.set-selection-offsets(anchor, focus);
+    }
+
+    EditMenuArea {
+        enabled: root.enabled;
+        has-selection: input.has-selection;
+        has-text: root.text != "";
+        undo => { input.undo(); }
+        redo => { input.redo(); }
+        cut => { input.cut(); }
+        copy => { input.copy(); }
+        paste => { input.paste(); }
+        select-all => { input.select-all(); }
+
+        scroll := ScrollView {
+            x: 4px;
+            y: 4px;
+            width: max(0px, parent.width - 8px);
+            height: max(0px, parent.height - 8px);
+            content-width: max(self.visible-width, input.preferred-width + input.text-cursor-width);
+            content-height: max(self.visible-height, input.preferred-height);
+
+            input := TextInput {
+                x: 4px;
+                width: max(scroll.visible-width - 8px, self.preferred-width + self.text-cursor-width);
+                height: max(scroll.visible-height, self.preferred-height);
+                enabled: root.enabled;
+                single-line: false;
+                wrap: no-wrap;
+                color: Palette.foreground;
+                selection-background-color: Theme.selection-background;
+                selection-foreground-color: Theme.selection-foreground;
+                page-height: scroll.visible-height;
+                accessible-role: none;
+                cursor-position-changed(cursor) => {
+                    if cursor.x + scroll.content-x < 0px {
+                        scroll.content-x = min(0px, -cursor.x);
+                    } else if cursor.x + scroll.content-x > scroll.visible-width - self.text-cursor-width {
+                        scroll.content-x = min(0px, scroll.visible-width - self.text-cursor-width - cursor.x);
+                    }
+                    if cursor.y + scroll.content-y < 0px {
+                        scroll.content-y = min(0px, -cursor.y);
+                    } else if cursor.y + scroll.content-y > scroll.visible-height - (self.font-metrics.ascent - self.font-metrics.descent) {
+                        scroll.content-y = min(0px, scroll.visible-height - cursor.y - (self.font-metrics.ascent - self.font-metrics.descent));
+                    }
+                }
+                edited => { root.edited(self.text); }
+            }
+        }
+    }
+
+    if root.text == "" && input.preedit-text == "": Text {
         x: 8px;
+        y: 4px;
         width: max(0px, parent.width - 16px);
-        height: parent.height;
         text: root.placeholder-text;
         color: Palette.foreground.with-alpha(0.5);
-        vertical-alignment: center;
         overflow: elide;
         accessible-role: none;
     }
+}
 
-    input := TextInput {
-        x: 8px;
-        width: max(0px, parent.width - 16px);
-        height: parent.height;
-        color: Palette.foreground;
-        selection-background-color: Theme.selection-background;
-        selection-foreground-color: Theme.selection-foreground;
-        vertical-alignment: center;
-        single-line: true;
-        accessible-role: none;
-        edited => { root.edited(self.text); }
+// Drop-down list whose button, focus border and highlighted option all follow `Theme`.
+export component ThemedComboBox inherits Rectangle {
+    in property <[string]> model;
+    in-out property <int> current-index: 0;
+    in property <bool> enabled: true;
+    out property <string> current-value: root.model[root.current-index];
+    private property <length> item-height: 26px;
+
+    function select(index: int) {
+        if root.enabled && index >= 0 && index < root.model.length {
+            root.current-index = index;
+        }
+    }
+
+    function open() {
+        if root.enabled {
+            popup.show();
+        }
+    }
+
+    height: 28px;
+    min-width: 120px;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: focus.has-focus || popup.is-open ? Theme.accent-background : Palette.border;
+    background: root.enabled && touch.pressed ? Theme.control-pressed
+        : root.enabled && touch.has-hover ? Theme.control-hover
+        : Theme.control-background;
+    opacity: root.enabled ? 1.0 : 0.50;
+    forward-focus: focus;
+
+    accessible-role: combobox;
+    accessible-enabled: root.enabled;
+    accessible-expandable: true;
+    accessible-expanded: popup.is-open;
+    accessible-value: root.current-value;
+    accessible-action-expand => { root.open(); }
+
+    focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == Key.UpArrow {
+                root.select(root.current-index - 1);
+                return accept;
+            }
+            if event.text == Key.DownArrow {
+                root.select(root.current-index + 1);
+                return accept;
+            }
+            if event.text == Key.Return || event.text == " " {
+                root.open();
+                return accept;
+            }
+            return reject;
+        }
+
+        touch := TouchArea {
+            enabled: root.enabled;
+            mouse-cursor: root.enabled ? pointer : default;
+            clicked => {
+                focus.focus();
+                root.open();
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 6px;
+        Text {
+            text: root.current-value;
+            color: Palette.foreground;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+            accessible-role: none;
+        }
+        Text {
+            text: "▾";
+            color: Palette.foreground.with-alpha(0.7);
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+
+    popup := PopupWindow {
+        x: 0px;
+        y: root.height + 2px;
+        width: root.width;
+        height: root.model.length * root.item-height + 8px;
+        close-policy: close-on-click-outside;
+        forward-focus: popup-focus;
+
+        popup-focus := FocusScope {
+            key-pressed(event) => {
+                if event.text == Key.UpArrow {
+                    root.select(root.current-index - 1);
+                    return accept;
+                }
+                if event.text == Key.DownArrow {
+                    root.select(root.current-index + 1);
+                    return accept;
+                }
+                if event.text == Key.Return || event.text == Key.Escape {
+                    popup.close();
+                    return accept;
+                }
+                return reject;
+            }
+
+            Rectangle {
+                background: Palette.background;
+                border-radius: 4px;
+                border-width: 1px;
+                border-color: Palette.border;
+                drop-shadow-blur: 8px;
+                drop-shadow-color: #0004;
+
+                VerticalLayout {
+                    padding: 4px;
+                    alignment: start;
+
+                    for value[index] in root.model: Rectangle {
+                        height: root.item-height;
+                        border-radius: 3px;
+                        background: index == root.current-index ? Theme.selection-background
+                            : item-touch.has-hover ? Theme.control-hover : transparent;
+                        accessible-role: list-item;
+                        accessible-label: value;
+                        accessible-item-selectable: true;
+                        accessible-item-selected: index == root.current-index;
+                        accessible-item-index: index;
+
+                        item-touch := TouchArea {
+                            clicked => {
+                                root.select(index);
+                                popup.close();
+                            }
+                        }
+
+                        Text {
+                            x: 8px;
+                            width: max(0px, parent.width - 16px);
+                            height: parent.height;
+                            text: value;
+                            color: index == root.current-index ? Theme.selection-foreground : Palette.foreground;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            accessible-role: none;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -190,7 +498,7 @@ export component PreferenceField inherits HorizontalLayout {
     spacing: 8px;
 
     PreferencesLabel { text: root.label; vertical-alignment: center; }
-    editor := LineEdit { accessible-label: root.label; enabled: root.enabled; }
+    editor := TextField { accessible-label: root.label; enabled: root.enabled; }
 }
 
 export component StatusText inherits Text {

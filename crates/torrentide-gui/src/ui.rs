@@ -141,6 +141,19 @@ pub(super) struct TrackerRow {
     pub next_announce: SharedString,
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ThemeColors {
+    pub accent_background: slint::Color,
+    pub accent_foreground: slint::Color,
+    pub selection_background: slint::Color,
+    pub selection_foreground: slint::Color,
+    pub control_background: slint::Color,
+    pub control_hover: slint::Color,
+    pub control_pressed: slint::Color,
+    pub field_background: slint::Color,
+}
+
 pub(super) trait Ui {
     #[cfg(test)]
     fn window(&self) -> &slint::Window;
@@ -209,6 +222,8 @@ pub(super) trait Ui {
     fn preferences_restart(&self) -> bool;
     #[cfg(test)]
     fn invoke_row_clicked(&self, index: i32, control: bool, shift: bool);
+    #[cfg(test)]
+    fn theme_colors(&self) -> ThemeColors;
 }
 
 macro_rules! styles {

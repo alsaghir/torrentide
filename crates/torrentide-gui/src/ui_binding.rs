@@ -575,6 +575,21 @@ impl Ui for Binding {
     fn invoke_row_clicked(&self, index: i32, control: bool, shift: bool) {
         self.0.invoke_row_clicked(index, control, shift);
     }
+
+    #[cfg(test)]
+    fn theme_colors(&self) -> super::ThemeColors {
+        let theme = self.0.global::<generated::Theme>();
+        super::ThemeColors {
+            accent_background: theme.get_accent_background().color(),
+            accent_foreground: theme.get_accent_foreground().color(),
+            selection_background: theme.get_selection_background().color(),
+            selection_foreground: theme.get_selection_foreground().color(),
+            control_background: theme.get_control_background().color(),
+            control_hover: theme.get_control_hover().color(),
+            control_pressed: theme.get_control_pressed().color(),
+            field_background: theme.get_field_background().color(),
+        }
+    }
 }
 
 impl Binding {

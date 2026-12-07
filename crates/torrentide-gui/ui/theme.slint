@@ -1,5 +1,8 @@
 import { Palette } from "std-widgets.slint";
 
+// Every colour the app's own controls paint comes from here. Slint's styles tint their accent
+// roles, and Material also `Palette.control-*`, with the desktop accent colour, so a chosen
+// accent only reaches every control if nothing else reads those roles.
 export global Theme {
     // 0 = style default, 1 = Blue, 2 = Teal, 3 = Green, 4 = Purple, 5 = Orange, 6 = Red.
     in-out property <int> accent-index: 0;
@@ -24,4 +27,10 @@ export global Theme {
 
     out property <brush> selection-foreground:
         accent-index == 0 ? Palette.selection-foreground : Palette.foreground;
+
+    // Neutral surfaces derived from the untinted background and foreground roles.
+    out property <brush> control-background: Palette.background.mix(Palette.foreground, 0.94);
+    out property <brush> control-hover: Palette.background.mix(Palette.foreground, 0.89);
+    out property <brush> control-pressed: Palette.background.mix(Palette.foreground, 0.84);
+    out property <brush> field-background: Palette.background;
 }

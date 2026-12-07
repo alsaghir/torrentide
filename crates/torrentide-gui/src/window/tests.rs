@@ -2641,3 +2641,129 @@ fn details_pane_lists_trackers_and_applies_a_valid_list() {
         [(TorrentId::from_info_hash([1; 20]), vec![expected])]
     );
 }
+
+#[test]
+fn theme_falls_back_to_style_default_and_overrides_system_accent_in_every_style() {
+    use torrentide_core::AccentColor;
+
+    i_slint_backend_testing::init_no_event_loop();
+    let system_green = slint::Color::from_rgb_u8(0x22, 0xc5, 0x5e);
+    let custom_blue = slint::Color::from_rgb_u8(0x00, 0x78, 0xd4);
+    let white = slint::Color::from_rgb_u8(0xff, 0xff, 0xff);
+
+    for style in [
+        WidgetStyle::Fluent,
+        WidgetStyle::Material,
+        WidgetStyle::Cupertino,
+        WidgetStyle::Cosmic,
+    ] {
+        // With no custom accent and no system accent, Theme falls back to the style's own default.
+        i_slint_backend_testing::set_system_accent_color(slint::Color::default());
+        let window = Window::new(columns::builtin(), None, style).expect("create test window");
+        let fallback_without_system = window.ui().theme_colors();
+        assert!(
+            fallback_without_system.accent_background.alpha() > 0,
+            "{style:?} default fallback accent should be opaque"
+        );
+        let neutral_surfaces = (
+            fallback_without_system.control_background,
+            fallback_without_system.control_hover,
+            fallback_without_system.control_pressed,
+            fallback_without_system.field_background,
+        );
+
+        // When the desktop reports a green accent, Default follows it for accent roles only —
+        // neutral control and field surfaces must never pick up the green tint.
+        i_slint_backend_testing::set_system_accent_color(system_green);
+        let fallback_with_system = window.ui().theme_colors();
+        assert_ne!(
+            fallback_with_system.accent_background, fallback_without_system.accent_background,
+            "{style:?} default accent should follow the desktop accent when one is present"
+        );
+        assert_eq!(
+            (
+                fallback_with_system.control_background,
+                fallback_with_system.control_hover,
+                fallback_with_system.control_pressed,
+                fallback_with_system.field_background,
+            ),
+            neutral_surfaces,
+            "{style:?} neutral button/field surfaces must not be tinted by system accent"
+        );
+
+        // Selecting a custom accent overrides the green system accent everywhere while keeping
+        // neutral button/field surfaces untouched.
+        window.apply_appearance(AccentColor::Blue, torrentide_core::Density::Normal, true);
+        let custom = window.ui().theme_colors();
+        assert_eq!(custom.accent_background, custom_blue);
+        assert_eq!(custom.accent_foreground, white);
+        assert_eq!(
+            (
+                custom.selection_background.red(),
+                custom.selection_background.green(),
+                custom.selection_background.blue(),
+            ),
+            (custom_blue.red(), custom_blue.green(), custom_blue.blue()),
+            "{style:?} selection should use the custom accent hue"
+        );
+        assert_eq!(
+            (
+                custom.control_background,
+                custom.control_hover,
+                custom.control_pressed,
+                custom.field_background,
+            ),
+            neutral_surfaces,
+            "{style:?} neutral button/field surfaces must stay neutral with custom accent"
+        );
+
+        // Switching back to Default restores fallback to the system accent, and clearing the
+        // system accent restores the built-in style default.
+        window.apply_appearance(AccentColor::Default, torrentide_core::Density::Normal, true);
+        assert_eq!(
+            window.ui().theme_colors().accent_background,
+            fallback_with_system.accent_background
+        );
+        i_slint_backend_testing::set_system_accent_color(slint::Color::default());
+        assert_eq!(
+            window.ui().theme_colors().accent_background,
+            fallback_without_system.accent_background
+        );
+    }
+}
+
+#[test]
+fn ui_files_isolate_accented_std_widgets_and_palette_roles() {
+    let sources = [
+        ("main.slint", include_str!("../../ui/main.slint")),
+        ("widgets.slint", include_str!("../../ui/widgets.slint")),
+    ];
+    let forbidden_imports = ["Button", "CheckBox", "ComboBox", "LineEdit", "TextEdit"];
+    let forbidden_palette_roles = [
+        "Palette.control-background",
+        "Palette.control-foreground",
+        "Palette.accent-background",
+        "Palette.accent-foreground",
+        "Palette.selection-background",
+        "Palette.selection-foreground",
+    ];
+
+    for (name, source) in sources {
+        for line in source.lines() {
+            if line.contains("\"std-widgets.slint\"") {
+                for widget in forbidden_imports {
+                    assert!(
+                        !line.contains(widget),
+                        "{name} imports style-accented std-widget `{widget}`: {line}"
+                    );
+                }
+            }
+            for role in forbidden_palette_roles {
+                assert!(
+                    !line.contains(role),
+                    "{name} reads style-accented `{role}` directly instead of `Theme`: {line}"
+                );
+            }
+        }
+    }
+}
