@@ -9,12 +9,14 @@ pub(crate) enum ClickMode {
     Replace,
     Toggle,
     Extend,
+    ExtendPreserve,
 }
 
 impl ClickMode {
     pub(crate) const fn from_modifiers(control: bool, shift: bool) -> Self {
         match (control, shift) {
-            (_, true) => Self::Extend,
+            (true, true) => Self::ExtendPreserve,
+            (false, true) => Self::Extend,
             (true, false) => Self::Toggle,
             (false, false) => Self::Replace,
         }
@@ -56,13 +58,18 @@ impl Selection {
                 }
                 self.anchor = Some(id);
             }
-            ClickMode::Extend => {
+            ClickMode::Extend | ClickMode::ExtendPreserve => {
                 if let Some(anchor) = rows.iter().position(|row| Some(*row) == self.anchor) {
-                    self.selected.clear();
+                    if mode == ClickMode::Extend {
+                        self.selected.clear();
+                    }
                     self.selected
                         .extend(rows[anchor.min(index)..=anchor.max(index)].iter().copied());
-                } else {
+                } else if mode == ClickMode::Extend {
                     self.replace(id);
+                } else {
+                    self.selected.insert(id);
+                    self.anchor = Some(id);
                 }
             }
             ClickMode::Replace => self.replace(id),
@@ -256,7 +263,10 @@ mod tests {
         assert_eq!(ClickMode::from_modifiers(false, false), ClickMode::Replace);
         assert_eq!(ClickMode::from_modifiers(true, false), ClickMode::Toggle);
         assert_eq!(ClickMode::from_modifiers(false, true), ClickMode::Extend);
-        assert_eq!(ClickMode::from_modifiers(true, true), ClickMode::Extend);
+        assert_eq!(
+            ClickMode::from_modifiers(true, true),
+            ClickMode::ExtendPreserve
+        );
     }
 
     #[test]
@@ -316,5 +326,14 @@ mod tests {
             assert_eq!(selection.navigate(&[], movement, true), None);
         }
         assert_eq!(selected(&selection), []);
+    }
+
+    #[test]
+    fn ctrl_shift_click_preserves_existing_disjoint_selection() {
+        let mut selection = Selection::default();
+        selection.click(&ROWS, 0, ClickMode::Replace);
+        selection.click(&ROWS, 2, ClickMode::Toggle);
+        selection.click(&ROWS, 3, ClickMode::from_modifiers(true, true));
+        assert_eq!(selected(&selection), [ROWS[0], ROWS[2], ROWS[3]]);
     }
 }

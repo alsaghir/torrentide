@@ -136,10 +136,10 @@ fn run(args: &Args, sandbox: &Sandbox) -> Result<(), Failure> {
         "torrent file forwarded to the running instance shows its row",
     );
 
-    let first = open_files(&mut aut, window)?;
-    aut.invoke_default_action(first)?;
-    wait_for_download_first(&mut aut, first)?;
-    pass(3, "Files tab lets the user mark a file to download first");
+    let priority = open_files(&mut aut, window)?;
+    aut.invoke_default_action(priority)?;
+    wait_for_high_priority(&mut aut, priority)?;
+    pass(3, "Files tab lets the user raise a file's priority");
 
     // A torrent limit keeps the download running long enough to see the seeder among the peers.
     set_download_limit(&mut aut, window, "32")?;
@@ -195,11 +195,11 @@ fn run(args: &Args, sandbox: &Sandbox) -> Result<(), Failure> {
     let mut app = sandbox.launch(&args.app, &server)?;
     let (mut aut, window) = connect(&server, &mut app)?;
     wait_for_cell(&mut aut, window, PAYLOAD_NAME, PAUSED_STATE)?;
-    let first = open_files(&mut aut, window)?;
-    wait_for_download_first(&mut aut, first)?;
+    let priority = open_files(&mut aut, window)?;
+    wait_for_high_priority(&mut aut, priority)?;
     pass(
         9,
-        "relaunched app restored the paused torrent and its download-first choice",
+        "relaunched app restored the paused torrent and its file priority choice",
     );
 
     if args.desktop {
@@ -229,8 +229,8 @@ fn open_files(aut: &mut Aut, window: Window) -> Result<Element, Failure> {
     wait_for(
         aut,
         window,
-        Role::Checkbox,
-        &format!("Download {PAYLOAD_NAME} first"),
+        Role::Button,
+        &format!("Priority for {PAYLOAD_NAME}"),
     )
 }
 
@@ -241,9 +241,10 @@ fn add_peer(aut: &mut Aut, window: Window, peer: SocketAddr) -> Result<(), Failu
     activate(aut, window, Role::Button, "Add")
 }
 
-fn wait_for_download_first(aut: &mut Aut, first: Element) -> Result<(), Failure> {
-    wait_until(deadline(), "the download-first checkbox is checked", || {
-        Ok::<_, Failure>(aut.properties(first)?.checked.then_some(()))
+fn wait_for_high_priority(aut: &mut Aut, priority: Element) -> Result<(), Failure> {
+    wait_until(deadline(), "the file priority is elevated", || {
+        let value = aut.properties(priority)?.value;
+        Ok::<_, Failure>((value == "High" || value.starts_with('+')).then_some(()))
     })
 }
 

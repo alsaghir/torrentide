@@ -35,9 +35,9 @@ pub use reconcile::{Reconciled, reconcile};
 pub use seeding::ShareRatio;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 pub use settings::{
-    Appearance, Behaviour, BitTorrent, ColorScheme, ColumnLayout, Connection, Density, Downloads,
-    Extension, ExtensionError, LoadedSettings, Log, LogLevel, Queue, Ratio, RatioError, Seeding,
-    Settings, SettingsError, SettingsFile, SettingsFileError, SortDirection, Speed, Table,
+    AccentColor, Appearance, Behaviour, BitTorrent, ColorScheme, ColumnLayout, Connection, Density,
+    Downloads, Extension, ExtensionError, LoadedSettings, Log, LogLevel, Queue, Ratio, RatioError,
+    Seeding, Settings, SettingsError, SettingsFile, SettingsFileError, SortDirection, Speed, Table,
     TableSort, WidgetStyle, WindowGeometry,
 };
 pub use tracker::{TrackerError, TrackerListError, parse_tracker, parse_trackers};

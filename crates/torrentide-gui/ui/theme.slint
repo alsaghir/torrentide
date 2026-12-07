@@ -1,0 +1,27 @@
+import { Palette } from "std-widgets.slint";
+
+export global Theme {
+    // 0 = style default, 1 = Blue, 2 = Teal, 3 = Green, 4 = Purple, 5 = Orange, 6 = Red.
+    in-out property <int> accent-index: 0;
+
+    out property <color> custom-accent:
+        accent-index == 1 ? #0078d4
+        : accent-index == 2 ? #0d9488
+        : accent-index == 3 ? #16a34a
+        : accent-index == 4 ? #7c3aed
+        : accent-index == 5 ? #ea580c
+        : accent-index == 6 ? #dc2626
+        : #0078d4;
+
+    out property <brush> accent-background:
+        accent-index == 0 ? Palette.accent-background : custom-accent;
+
+    out property <brush> accent-foreground:
+        accent-index == 0 ? Palette.accent-foreground : #ffffff;
+
+    out property <brush> selection-background:
+        accent-index == 0 ? Palette.selection-background : custom-accent.with-alpha(0.28);
+
+    out property <brush> selection-foreground:
+        accent-index == 0 ? Palette.selection-foreground : Palette.foreground;
+}

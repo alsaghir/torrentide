@@ -95,7 +95,6 @@ pub(super) struct Panel {
     pub set_overrides: Box<dyn Fn(TorrentId, TorrentOverrides)>,
     pub set_file_wanted: Box<dyn Fn(TorrentId, usize, bool)>,
     pub set_files_wanted: Box<FilesWanted>,
-    pub set_file_download_first: Box<dyn Fn(TorrentId, usize, bool)>,
     pub set_file_priorities: Box<FilePriorities>,
     pub set_trackers: Box<dyn Fn(TorrentId, Vec<Url>)>,
 }
@@ -274,7 +273,6 @@ pub(super) fn file_rows(
                 size: CellValue::Bytes(file.size).to_string().into(),
                 progress: CellValue::progress(file.done, file.size).to_string().into(),
                 wanted: file.wanted,
-                download_first: file.download_first,
                 priority: priority_label(file.priority, file.wanted).into(),
                 selected: selected.contains(&file.index),
                 pieces,

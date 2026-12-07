@@ -374,7 +374,8 @@ impl Ui for Binding {
             .set_running_preferences(Draft::from(preferences).into());
     }
 
-    fn apply_appearance(&self, density: i32, alternating_rows: bool) {
+    fn apply_appearance(&self, accent: i32, density: i32, alternating_rows: bool) {
+        self.0.invoke_apply_accent(accent);
         self.0.set_ui_density(density);
         self.0.set_alternating_rows(alternating_rows);
     }
@@ -474,7 +475,6 @@ impl Ui for Binding {
             size: file.size.clone(),
             progress: file.progress.clone(),
             wanted: file.wanted,
-            download_first: file.download_first,
             priority: file.priority.clone(),
             selected: file.selected,
             pieces: ModelRc::new(VecModel::from(file.pieces.clone())),
@@ -632,9 +632,15 @@ impl Binding {
             }
         });
         let target = Weak::clone(window);
-        self.0.on_file_first_toggled(move |index, first| {
+        self.0.on_files_select_all(move || {
             if let Some(window) = target.upgrade() {
-                window.file_first_toggled(index, first);
+                window.files_select_all();
+            }
+        });
+        let target = Weak::clone(window);
+        self.0.on_file_priority_cycle(move |index| {
+            if let Some(window) = target.upgrade() {
+                window.file_priority_cycle(index);
             }
         });
         let target = Weak::clone(window);
@@ -787,6 +793,7 @@ impl From<PreferencesDraft> for Draft {
             lsd: draft.lsd,
             scheme: draft.scheme,
             style: draft.style,
+            accent: draft.accent,
             density: draft.density,
             alternating_rows: draft.alternating_rows,
             log_level: draft.log_level,
@@ -821,6 +828,7 @@ impl From<Draft> for PreferencesDraft {
             lsd: draft.lsd,
             scheme: draft.scheme,
             style: draft.style,
+            accent: draft.accent,
             density: draft.density,
             alternating_rows: draft.alternating_rows,
             log_level: draft.log_level,

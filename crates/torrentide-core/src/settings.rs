@@ -62,6 +62,9 @@ pub struct Appearance {
     /// Widget style used by the desktop window.
     #[serde(skip_serializing_if = "WidgetStyle::is_default")]
     pub style: WidgetStyle,
+    /// Accent colour used for highlights, active tabs, and progress bars.
+    #[serde(skip_serializing_if = "AccentColor::is_default")]
+    pub accent: AccentColor,
     /// Table row height and typography density.
     #[serde(skip_serializing_if = "Density::is_default")]
     pub density: Density,
@@ -75,9 +78,41 @@ impl Default for Appearance {
         Self {
             color_scheme: ColorScheme::default(),
             style: WidgetStyle::default(),
+            accent: AccentColor::default(),
             density: Density::default(),
             alternating_rows: true,
         }
+    }
+}
+
+/// Accent colour applied to highlights, active tabs, and progress indicators.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccentColor {
+    /// Use the active widget style's default accent colour.
+    #[default]
+    Default,
+    /// Classic desktop blue.
+    Blue,
+    /// Cool teal.
+    Teal,
+    /// Emerald green.
+    Green,
+    /// Violet purple.
+    Purple,
+    /// Warm amber-orange.
+    Orange,
+    /// Crimson red.
+    Red,
+}
+
+impl AccentColor {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "Serde passes a reference to the predicate"
+    )]
+    fn is_default(&self) -> bool {
+        *self == Self::default()
     }
 }
 
@@ -587,6 +622,7 @@ impl Settings {
             appearance: Appearance {
                 color_scheme: ColorScheme::System,
                 style: WidgetStyle::Fluent,
+                accent: AccentColor::Default,
                 density: Density::Normal,
                 alternating_rows: true,
             },

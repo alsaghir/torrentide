@@ -1,0 +1,176 @@
+export struct PreferencesDraft {
+    folder: string,
+    port: string,
+    dht: bool,
+    lsd: bool,
+    scheme: int,
+    style: int,
+    accent: int,
+    density: int,
+    alternating-rows: bool,
+    log-level: int,
+    create-subfolder: bool,
+    start-paused: bool,
+    download-first: string,
+    port-forwarding: bool,
+    download-limit: string,
+    upload-limit: string,
+    queue-enabled: bool,
+    max-downloads: string,
+    max-seeds: string,
+    max-active: string,
+    ratio-enabled: bool,
+    ratio: string,
+    minutes-enabled: bool,
+    minutes: string,
+    notify-on-finish: bool,
+    confirm-remove: bool,
+    close-to-tray: bool,
+    start-minimized: bool,
+}
+
+export enum PreferencesError {
+    folder, port, save, folder-encoding, browse, download-limit, upload-limit, queue-maximum, ratio, minutes, download-first
+}
+
+export global InputErrors {
+    public pure function text(kind: PreferencesError, detail: string) -> string {
+        if kind == PreferencesError.folder { return @tr("Enter a download folder."); }
+        if kind == PreferencesError.port { return @tr("Enter a listen port from 1 to 65535."); }
+        if kind == PreferencesError.folder-encoding { return @tr("The selected folder is not valid UTF-8."); }
+        if kind == PreferencesError.browse { return @tr("Could not open the folder picker."); }
+        if kind == PreferencesError.download-limit {
+            return @tr("Enter a download limit from 0 to 4294967295 KiB/s, or leave it empty.");
+        }
+        if kind == PreferencesError.upload-limit {
+            return @tr("Enter an upload limit from 0 to 4294967295 KiB/s, or leave it empty.");
+        }
+        if kind == PreferencesError.queue-maximum { return @tr("Enter queue maxima from 1 to 65535."); }
+        if kind == PreferencesError.ratio {
+            return @tr("Enter a seeding ratio from 0.01 to 42949672.95, with at most two decimal places.");
+        }
+        if kind == PreferencesError.minutes { return @tr("Enter a seeding time from 1 to 4294967295 minutes."); }
+        if kind == PreferencesError.download-first {
+            return @tr("Enter file extensions such as .mkv;.mp4, separated by semicolons, commas or spaces.");
+        }
+        return @tr("Could not save preferences: {}", detail);
+    }
+}
+
+// Goal and DHT choices are combo box indexes; the order matches the Rust side.
+export struct TorrentOptionsDraft {
+    download-limit: string,
+    upload-limit: string,
+    ratio-goal: int,
+    ratio: string,
+    minutes-goal: int,
+    minutes: string,
+    dht: int,
+}
+
+export struct FileRow {
+    index: int,
+    path: string,
+    size: string,
+    progress: string,
+    wanted: bool,
+    priority: string,
+    selected: bool,
+    pieces: [int],
+}
+
+export struct PeerRow {
+    address: string,
+    client: string,
+    transport: string,
+    downloaded: string,
+    uploaded: string,
+}
+
+export enum TrackerStatus { not-contacted, stopped, updating, working, rejected, failed }
+
+export struct TrackerRow {
+    url: string,
+    status: TrackerStatus,
+    message: string,
+    seeders: string,
+    leechers: string,
+    peers: string,
+    next-announce: string,
+}
+
+export struct GeneralInfo {
+    name: string,
+    info-hash: string,
+    save-path: string,
+    visibility: string,
+    size: string,
+    downloaded: string,
+    uploaded: string,
+    ratio: string,
+    added-on: string,
+    completed-on: string,
+    pieces: string,
+    comment: string,
+}
+
+export struct FilterCounts {
+    all: int,
+    downloading: int,
+    seeding: int,
+    active: int,
+    paused: int,
+    queued: int,
+    failed: int,
+}
+
+export enum CellAlign { start, end }
+export enum CellKind { text, progress }
+export enum TableMove { up, down, home, end, page-up, page-down, all }
+
+export enum ToolbarAction { pause, resume, force-start, recheck, queue-top, queue-up, queue-down, queue-bottom, remove-keeping-files, remove-deleting-files }
+
+export enum FailureKind { none, add-file, add-magnet, add-peers, pause, resume, force-start, recheck, queue-move, remove, engine-settings, torrent-options, files, file-order, trackers, reannounce, move-data, open-folder }
+
+export struct ColumnSpec {
+    id: string,
+    width: length,
+    align: CellAlign,
+    kind: CellKind,
+}
+
+export struct ColumnChoice {
+    id: string,
+    visible: bool,
+}
+
+export struct Cell {
+    text: string,
+    fraction: float,
+    queued: bool,
+}
+
+export struct TorrentRow {
+    cells: [Cell],
+    label: string,
+    selected: bool,
+}
+
+export global ColumnTitles {
+    pure public function of(id: string) -> string {
+        if id == "queue_position" { return @tr("#"); }
+        if id == "name" { return @tr("Name"); }
+        if id == "size" { return @tr("Size"); }
+        if id == "progress" { return @tr("Progress"); }
+        if id == "download_rate" { return @tr("Down"); }
+        if id == "upload_rate" { return @tr("Up"); }
+        if id == "ratio" { return @tr("Ratio"); }
+        if id == "seeding_time" { return @tr("Seeding time"); }
+        if id == "state" { return @tr("State"); }
+        if id == "eta" { return @tr("ETA"); }
+        if id == "seeds" { return @tr("Seeds"); }
+        if id == "peers" { return @tr("Peers"); }
+        if id == "added_on" { return @tr("Added On"); }
+        return id;
+    }
+}

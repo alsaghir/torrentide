@@ -1340,16 +1340,18 @@ fn download_first_rules_and_file_edits_survive_restart() {
             .unwrap();
         assert!(mkv.download_first);
         assert_eq!(files.iter().filter(|file| file.download_first).count(), 1);
-        let label = format!("Download {} first", mkv.path.display());
+        let label = format!("Priority for {}", mkv.path.display());
         open_details(&driver, "source").await;
         driver.select_tab("Files").await.unwrap();
+        // Cycle from positive priority (+1 from extension rule) -> Low (-10) -> Normal (0).
         loop {
-            match driver.toggle(&label).await {
+            match driver.click(&label).await {
                 Ok(()) => break,
                 Err(torrentide_gui::DriveError::NotFound(_)) => {}
                 Err(error) => panic!("{error}"),
             }
         }
+        driver.click(&label).await.unwrap();
         while client
             .details(id)
             .await
@@ -1367,6 +1369,25 @@ fn download_first_rules_and_file_edits_survive_restart() {
         assert_eq!(files.len(), MULTI_FILE_NAMES.len());
         assert!(files.iter().all(|file| !file.download_first));
     });
+}
+
+#[test]
+fn preferences_accent_color_persists_to_settings() {
+    init_testing();
+    let (_root, paths) = portable_root(free_port(), None);
+    let app = start(&paths, picks(Vec::new())).unwrap();
+    let runtime = Runtime::new().unwrap();
+    run_scenario(app, &runtime, SNAPSHOT_DEADLINE, |_, driver| async move {
+        driver.click("Preferences…").await.unwrap();
+        driver.choose("Accent colour", "Purple").await.unwrap();
+        driver.click("Apply").await.unwrap();
+        driver.click("Close").await.unwrap();
+    });
+    let saved = SettingsFile::load_logged(&paths).unwrap();
+    assert_eq!(
+        saved.appearance.accent,
+        torrentide_core::AccentColor::Purple
+    );
 }
 
 #[test]

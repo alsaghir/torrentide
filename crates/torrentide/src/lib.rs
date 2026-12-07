@@ -451,7 +451,6 @@ fn bind_details(window: &Window, client: &Client, runtime: &Runtime) {
     let overrides = changes.clone();
     let files = changes.clone();
     let files_batch = changes.clone();
-    let file_order = changes.clone();
     let file_priorities = changes.clone();
     let peers = changes.clone();
     let reannounce = changes.clone();
@@ -497,11 +496,6 @@ fn bind_details(window: &Window, client: &Client, runtime: &Runtime) {
         move |id, updates| {
             files_batch.spawn(id, Failure::Files, move |client| async move {
                 client.set_files_wanted(id, updates).await
-            });
-        },
-        move |id, index, first| {
-            file_order.spawn(id, Failure::FileOrder, move |client| async move {
-                client.set_file_download_first(id, index, first).await
             });
         },
         move |id, priorities| {
@@ -588,10 +582,13 @@ impl Changes {
         let change = change(self.client.clone());
         let notifier = self.notifier.clone();
         self.executor.spawn(async move {
-            if let Err(error) = change.await {
-                let error = error_chain(&error);
-                tracing::warn!(torrent = %id, %error, ?failure, "could not change a torrent");
-                notifier.report_failure(failure, format!("{id}: {error}"));
+            match change.await {
+                Ok(()) => notifier.refresh_details(),
+                Err(error) => {
+                    let error = error_chain(&error);
+                    tracing::warn!(torrent = %id, %error, ?failure, "could not change a torrent");
+                    notifier.report_failure(failure, format!("{id}: {error}"));
+                }
             }
         });
     }
@@ -613,6 +610,7 @@ fn save_preferences(
     updated.bittorrent = preferences.bittorrent;
     updated.appearance.color_scheme = preferences.color_scheme;
     updated.appearance.style = preferences.style;
+    updated.appearance.accent = preferences.accent;
     updated.appearance.density = preferences.density;
     updated.appearance.alternating_rows = preferences.alternating_rows;
     updated.log.level = preferences.log_level;

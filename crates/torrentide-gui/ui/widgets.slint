@@ -1,0 +1,342 @@
+import { CheckBox, LineEdit, Palette, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { CellAlign, CellKind } from "types.slint";
+
+// Compact desktop button that stays consistent across Fluent, Material, Cupertino and COSMIC.
+export component ActionButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> primary: false;
+    callback clicked();
+
+    height: 28px;
+    border-radius: 4px;
+    border-width: root.primary ? 0px : 1px;
+    border-color: Palette.border;
+    background: !root.enabled ? Palette.alternate-background
+        : root.primary ? Theme.accent-background
+        : touch.pressed ? Palette.alternate-background
+        : touch.has-hover ? Palette.alternate-background
+        : Palette.control-background;
+    opacity: root.enabled ? 1.0 : 0.50;
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        alignment: center;
+        Text {
+            text: root.text;
+            vertical-alignment: center;
+            color: root.primary && root.enabled ? Theme.accent-foreground : Palette.foreground;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component PreferencesLabel inherits Text {
+    color: Palette.foreground;
+    wrap: word-wrap;
+}
+
+export component PreferencesSection inherits PreferencesLabel {
+    font-weight: 600;
+}
+
+export component PreferencesPage inherits ScrollView {
+    content-height: fields.preferred-height;
+    fields := VerticalLayout {
+        padding: 8px;
+        spacing: 8px;
+        alignment: start;
+        @children
+    }
+}
+
+export component PreferenceToggle inherits CheckBox {
+    accessible-label: self.text;
+}
+
+export component PreferenceField inherits HorizontalLayout {
+    in property <string> label;
+    in property <bool> enabled: true;
+    in-out property <string> value <=> editor.text;
+    spacing: 8px;
+
+    PreferencesLabel { text: root.label; vertical-alignment: center; }
+    editor := LineEdit { accessible-label: root.label; enabled: root.enabled; }
+}
+
+export component StatusText inherits Text {
+    accessible-role: text;
+    color: Palette.foreground;
+    vertical-alignment: center;
+}
+
+export component TableCell inherits Rectangle {
+    in property <string> text;
+    in property <CellAlign> align;
+    in property <CellKind> kind;
+    in property <float> fraction;
+    in property <bool> selected;
+    clip: true;
+
+    if root.kind == CellKind.progress: Rectangle {
+        x: 6px;
+        y: (parent.height - self.height) / 2;
+        width: max(0px, parent.width - 12px);
+        height: 16px;
+        border-radius: 3px;
+        background: Palette.foreground.with-alpha(0.10);
+
+        Rectangle {
+            x: 0px;
+            width: parent.width * root.fraction;
+            height: parent.height;
+            border-radius: parent.border-radius;
+            background: Theme.accent-background;
+            opacity: 0.45;
+        }
+    }
+
+    Text {
+        x: 6px;
+        width: max(0px, parent.width - 12px);
+        height: parent.height;
+        text: root.text;
+        color: root.selected ? Theme.selection-foreground : Palette.foreground;
+        horizontal-alignment: root.align == CellAlign.end ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+export component DetailTab inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected;
+    callback picked();
+
+    horizontal-stretch: 0;
+    height: 28px;
+    border-top-left-radius: 4px;
+    border-top-right-radius: 4px;
+    background: root.selected ? Palette.background
+        : tab-touch.has-hover ? Palette.alternate-background : transparent;
+
+    accessible-role: tab;
+    accessible-label: root.label;
+    accessible-action-default => { root.picked(); }
+
+    tab-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.picked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 12px;
+        alignment: center;
+        Text {
+            text: root.label;
+            font-weight: root.selected ? 700 : 400;
+            vertical-alignment: center;
+            color: root.selected ? Palette.foreground : Palette.foreground.mix(Palette.background, 0.80);
+        }
+    }
+
+    if root.selected: Rectangle {
+        y: parent.height - 2px;
+        height: 2px;
+        background: Theme.accent-background;
+    }
+}
+
+export component DetailColHeader inherits Rectangle {
+    in property <string> text;
+    in property <bool> align-end: false;
+    in property <bool> sortable: false;
+    in property <bool> sorted: false;
+    in property <bool> ascending: true;
+    private property <string> indicator: !root.sorted ? "" : root.ascending ? " ▲" : " ▼";
+    private property <length> start-width;
+    private property <length> resize-start-x;
+    private property <length> press-x;
+    callback clicked();
+    callback resized(length);
+    callback dropped(length);
+
+    clip: true;
+
+    Text {
+        x: 6px;
+        width: max(0px, parent.width - 14px);
+        height: parent.height;
+        text: root.text + root.indicator;
+        font-weight: 600;
+        color: Palette.foreground;
+        horizontal-alignment: root.align-end ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    TouchArea {
+        width: max(0px, parent.width - 8px);
+        mouse-cursor: self.pressed && abs(self.mouse-x - root.press-x) >= 5px ? grabbing
+            : root.sortable ? pointer : default;
+        pointer-event(event) => {
+            if event.button == PointerEventButton.left {
+                if event.kind == PointerEventKind.down {
+                    root.press-x = self.mouse-x;
+                } else if event.kind == PointerEventKind.up {
+                    if abs(self.mouse-x - root.press-x) >= 5px {
+                        root.dropped(self.absolute-position.x + self.mouse-x);
+                    } else if self.has-hover && root.sortable {
+                        root.clicked();
+                    }
+                }
+            }
+        }
+    }
+
+    resize-touch := TouchArea {
+        width: 8px;
+        x: parent.width - self.width;
+        mouse-cursor: col-resize;
+        pointer-event(event) => {
+            if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                root.resize-start-x = self.absolute-position.x + self.mouse-x;
+                root.start-width = parent.width;
+            }
+        }
+        moved => {
+            if self.pressed {
+                root.resized(max(44px, root.start-width + (self.absolute-position.x + self.mouse-x - root.resize-start-x)));
+            }
+        }
+    }
+
+    Rectangle {
+        x: parent.width - 1px;
+        width: 1px;
+        height: parent.height;
+        background: resize-touch.has-hover || resize-touch.pressed ? Theme.accent-background : Palette.border;
+    }
+}
+
+export component HeaderCell inherits Rectangle {
+    in property <string> column-id;
+    in property <string> text;
+    in property <bool> sorted;
+    in property <bool> ascending;
+    private property <string> indicator: !root.sorted ? "" : root.ascending ? " ▲" : " ▼";
+    private property <length> drag-threshold: 5px;
+    private property <length> press-x;
+    private property <length> start-width;
+    private property <length> resize-start-x;
+    callback sort-clicked(string);
+    callback dragging(length);
+    callback drag-ended();
+    callback dropped(string, length);
+    callback resize(string, length, bool);
+    callback focus-table();
+    callback menu-requested(Point);
+
+    // Slint does not provide a table column header role.
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-description: !root.sorted ? "" : root.ascending ? @tr("Sorted ascending") : @tr("Sorted descending");
+    accessible-action-default => {
+        root.focus-table();
+        root.sort-clicked(root.column-id);
+    }
+
+    Text {
+        x: 6px;
+        width: max(0px, parent.width - 14px);
+        height: parent.height;
+        text: root.text + root.indicator;
+        font-weight: 600;
+        color: Palette.foreground;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+
+    TouchArea {
+        width: max(0px, parent.width - 8px);
+        mouse-cursor: self.pressed && abs(self.mouse-x - root.press-x) >= root.drag-threshold ? grabbing : pointer;
+        pointer-event(event) => {
+            if event.button == PointerEventButton.left {
+                if event.kind == PointerEventKind.down {
+                    root.focus-table();
+                    root.press-x = self.mouse-x;
+                } else if event.kind == PointerEventKind.up {
+                    root.drag-ended();
+                    if abs(self.mouse-x - root.press-x) >= root.drag-threshold {
+                        root.dropped(root.column-id, self.absolute-position.x + self.mouse-x);
+                    } else if self.has-hover {
+                        root.sort-clicked(root.column-id);
+                    }
+                } else if event.kind == PointerEventKind.cancel {
+                    root.drag-ended();
+                }
+            } else if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                root.menu-requested({ x: self.absolute-position.x + self.mouse-x,
+                    y: self.absolute-position.y + self.mouse-y });
+            }
+        }
+        moved => {
+            if self.pressed && abs(self.mouse-x - root.press-x) >= root.drag-threshold {
+                root.dragging(self.absolute-position.x + self.mouse-x);
+            }
+        }
+    }
+
+    resize-touch := TouchArea {
+        width: 8px;
+        x: parent.width - self.width;
+        mouse-cursor: col-resize;
+        accessible-role: slider;
+        accessible-label: @tr("Resize {0} column", root.text);
+        accessible-value: "\{parent.width / 1px}";
+        pointer-event(event) => {
+            if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                root.focus-table();
+                root.resize-start-x = self.absolute-position.x + self.mouse-x;
+                root.start-width = parent.width;
+            } else if event.button == PointerEventButton.left && event.kind == PointerEventKind.up {
+                root.resize(root.column-id, root.start-width + self.absolute-position.x + self.mouse-x - root.resize-start-x, true);
+            } else if event.kind == PointerEventKind.cancel {
+                root.resize(root.column-id, parent.width, true);
+            } else if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                root.menu-requested({ x: self.absolute-position.x + self.mouse-x,
+                    y: self.absolute-position.y + self.mouse-y });
+            }
+        }
+        moved => {
+            if self.pressed {
+                root.resize(root.column-id, root.start-width + self.absolute-position.x + self.mouse-x - root.resize-start-x, false);
+            }
+        }
+    }
+
+    Rectangle {
+        x: parent.width - 1px;
+        width: 1px;
+        height: parent.height;
+        background: resize-touch.has-hover || resize-touch.pressed ? Theme.accent-background : Palette.border;
+    }
+}

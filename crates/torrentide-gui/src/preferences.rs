@@ -7,8 +7,8 @@ use std::{
 };
 
 use torrentide_core::{
-    Behaviour, BitTorrent, ColorScheme, Density, Extension, LogLevel, Queue, Seeding, Settings,
-    Speed, WidgetStyle,
+    AccentColor, Behaviour, BitTorrent, ColorScheme, Density, Extension, LogLevel, Queue, Seeding,
+    Settings, Speed, WidgetStyle,
 };
 
 const SCHEMES: [ColorScheme; 3] = [ColorScheme::System, ColorScheme::Light, ColorScheme::Dark];
@@ -17,6 +17,15 @@ const STYLES: [WidgetStyle; 4] = [
     WidgetStyle::Material,
     WidgetStyle::Cupertino,
     WidgetStyle::Cosmic,
+];
+const ACCENTS: [AccentColor; 7] = [
+    AccentColor::Default,
+    AccentColor::Blue,
+    AccentColor::Teal,
+    AccentColor::Green,
+    AccentColor::Purple,
+    AccentColor::Orange,
+    AccentColor::Red,
 ];
 const DENSITIES: [Density; 3] = [Density::Compact, Density::Normal, Density::Comfortable];
 const LEVELS: [LogLevel; 5] = [
@@ -44,6 +53,8 @@ pub struct Preferences {
     pub color_scheme: ColorScheme,
     /// Widget style applied to the window.
     pub style: WidgetStyle,
+    /// Accent colour used for highlights, active tabs, and progress bars.
+    pub accent: AccentColor,
     /// Table row spacing and font density.
     pub density: Density,
     /// Subtle alternating row shading in tables.
@@ -76,6 +87,7 @@ impl From<&Settings> for Preferences {
             bittorrent: settings.bittorrent.clone(),
             color_scheme: settings.appearance.color_scheme,
             style: settings.appearance.style,
+            accent: settings.appearance.accent,
             density: settings.appearance.density,
             alternating_rows: settings.appearance.alternating_rows,
             log_level: settings.log.level,
@@ -103,6 +115,7 @@ pub(super) struct Draft {
     pub lsd: bool,
     pub scheme: i32,
     pub style: i32,
+    pub accent: i32,
     pub density: i32,
     pub alternating_rows: bool,
     pub log_level: i32,
@@ -182,6 +195,7 @@ impl From<&Preferences> for Draft {
             lsd: preferences.bittorrent.lsd,
             scheme: scheme_index(preferences.color_scheme),
             style: choice_index(&STYLES, &preferences.style),
+            accent: accent_index(preferences.accent),
             density: choice_index(&DENSITIES, &preferences.density),
             alternating_rows: preferences.alternating_rows,
             log_level: choice_index(&LEVELS, &preferences.log_level),
@@ -214,6 +228,10 @@ impl From<&Preferences> for Draft {
 
 pub(super) fn scheme_index(scheme: ColorScheme) -> i32 {
     choice_index(&SCHEMES, &scheme)
+}
+
+pub(super) fn accent_index(accent: AccentColor) -> i32 {
+    choice_index(&ACCENTS, &accent)
 }
 
 pub(super) fn density_index(density: Density) -> i32 {
@@ -277,6 +295,7 @@ impl Draft {
             },
             color_scheme: scheme(draft.scheme),
             style: choice(&STYLES, draft.style),
+            accent: choice(&ACCENTS, draft.accent),
             density: choice(&DENSITIES, draft.density),
             alternating_rows: draft.alternating_rows,
             log_level: choice(&LEVELS, draft.log_level),
