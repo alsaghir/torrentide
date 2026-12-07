@@ -6888,7 +6888,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "torrentide"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "notify-rust",
  "rfd",
@@ -6905,7 +6905,7 @@ dependencies = [
 
 [[package]]
 name = "torrentide-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "nix 0.30.1",
@@ -6920,7 +6920,7 @@ dependencies = [
 
 [[package]]
 name = "torrentide-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "directories",
  "rand 0.10.4",
@@ -6939,7 +6939,7 @@ dependencies = [
 
 [[package]]
 name = "torrentide-engine-rqbit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "librqbit",
  "tempfile",
@@ -6952,7 +6952,7 @@ dependencies = [
 
 [[package]]
 name = "torrentide-gui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "i-slint-backend-testing",
  "slint",
@@ -6964,7 +6964,7 @@ dependencies = [
 
 [[package]]
 name = "torrentide-systest"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "nix 0.30.1",
@@ -6980,7 +6980,7 @@ dependencies = [
 
 [[package]]
 name = "torrentide-testkit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "librqbit",
  "tokio",
