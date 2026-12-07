@@ -1,4 +1,4 @@
-import { CheckBox, ComboBox, LineEdit, ListView, Palette, ScrollView, TextEdit } from "std-widgets.slint";
+import { ComboBox, LineEdit, ListView, Palette, ScrollView, TextEdit } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import {
     Cell, CellAlign, CellKind, ColumnChoice, ColumnSpec, ColumnTitles, FailureKind, FileRow,
@@ -7,7 +7,8 @@ import {
 } from "types.slint";
 import {
     ActionButton, DetailColHeader, DetailTab, HeaderCell, PreferenceField, PreferenceToggle,
-    PreferencesLabel, PreferencesPage, PreferencesSection, StatusText, TableCell,
+    PreferencesLabel, PreferencesPage, PreferencesSection, SearchBox, StatusText, TableCell,
+    ThemedCheckBox,
 } from "widgets.slint";
 
 export {
@@ -424,7 +425,7 @@ export component MainWindow inherits Window {
 
             Rectangle {
                 width: min(520px, max(0px, parent.width - 32px));
-                height: min(460px, max(0px, parent.height - 32px));
+                height: min(520px, max(0px, parent.height - 32px));
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 background: Palette.background;
@@ -789,7 +790,6 @@ export component MainWindow inherits Window {
 
     VerticalLayout {
         HorizontalLayout {
-            alignment: start;
             padding: 4px;
             spacing: 4px;
 
@@ -847,10 +847,12 @@ export component MainWindow inherits Window {
                 clicked => { root.toggle-sidebar(); }
             }
 
-            search-input := LineEdit {
+            Rectangle { horizontal-stretch: 1; }
+
+            search-input := SearchBox {
                 placeholder-text: @tr("Filter torrents…");
                 accessible-label: @tr("Filter torrents");
-                width: 180px;
+                width: 200px;
                 edited(text) => { root.filter-query-changed(text); }
             }
         }
@@ -881,7 +883,7 @@ export component MainWindow inherits Window {
                     ]: Rectangle {
                         height: 28px;
                         border-radius: 4px;
-                        background: root.filter-state == idx ? Palette.selection-background : transparent;
+                        background: root.filter-state == idx ? Theme.selection-background : transparent;
                         accessible-role: button;
                         accessible-label: item.label;
                         accessible-action-default => { root.filter-state-selected(idx); }
@@ -895,13 +897,13 @@ export component MainWindow inherits Window {
                             padding-right: 8px;
                             Text {
                                 text: item.label;
-                                color: root.filter-state == idx ? Palette.selection-foreground : Palette.foreground;
+                                color: root.filter-state == idx ? Theme.selection-foreground : Palette.foreground;
                                 vertical-alignment: center;
                                 horizontal-stretch: 1;
                             }
                             Text {
                                 text: item.count;
-                                color: root.filter-state == idx ? Palette.selection-foreground : Palette.foreground.with-alpha(0.7);
+                                color: root.filter-state == idx ? Theme.selection-foreground : Palette.foreground.with-alpha(0.7);
                                 vertical-alignment: center;
                             }
                         }
@@ -1548,7 +1550,8 @@ export component MainWindow inherits Window {
                                             HorizontalLayout {
                                                 width: 30px;
                                                 alignment: center;
-                                                CheckBox {
+                                                ThemedCheckBox {
+                                                    width: 16px;
                                                     accessible-label: file.path;
                                                     checked <=> file.wanted;
                                                     toggled => { root.file-toggled(file.index, self.checked); }

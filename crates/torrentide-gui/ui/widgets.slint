@@ -1,4 +1,4 @@
-import { CheckBox, LineEdit, Palette, ScrollView } from "std-widgets.slint";
+import { LineEdit, Palette, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { CellAlign, CellKind } from "types.slint";
 
@@ -10,9 +10,10 @@ export component ActionButton inherits Rectangle {
     callback clicked();
 
     height: 28px;
+    horizontal-stretch: 0;
     border-radius: 4px;
     border-width: root.primary ? 0px : 1px;
-    border-color: Palette.border;
+    border-color: root.enabled && (touch.has-hover || touch.pressed) ? Theme.accent-background : Palette.border;
     background: !root.enabled ? Palette.alternate-background
         : root.primary ? Theme.accent-background
         : touch.pressed ? Palette.alternate-background
@@ -66,8 +67,120 @@ export component PreferencesPage inherits ScrollView {
     }
 }
 
-export component PreferenceToggle inherits CheckBox {
-    accessible-label: self.text;
+export component ThemedCheckBox inherits Rectangle {
+    in property <string> text;
+    in-out property <bool> checked;
+    in property <bool> enabled: true;
+    callback toggled();
+
+    height: 20px;
+    accessible-role: checkbox;
+    accessible-label: root.text;
+    accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.checked = !root.checked;
+            root.toggled();
+        }
+    }
+
+    HorizontalLayout {
+        spacing: root.text == "" ? 0px : 8px;
+        alignment: start;
+
+        Rectangle {
+            width: 16px;
+            height: root.height;
+
+            Rectangle {
+                width: 16px;
+                height: 16px;
+                y: (parent.height - self.height) / 2;
+                border-radius: 3px;
+                border-width: root.checked ? 0px : 1px;
+                border-color: touch.has-hover && root.enabled ? Theme.accent-background : Palette.border;
+                background: root.checked ? Theme.accent-background : Palette.control-background;
+                opacity: root.enabled ? 1.0 : 0.50;
+
+                if root.checked: Text {
+                    text: "✓";
+                    font-size: 11px;
+                    font-weight: 700;
+                    color: Theme.accent-foreground;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+        }
+
+        if root.text != "": Text {
+            text: root.text;
+            color: Palette.foreground;
+            vertical-alignment: center;
+            opacity: root.enabled ? 1.0 : 0.50;
+            accessible-role: none;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled();
+        }
+    }
+}
+
+export component PreferenceToggle inherits ThemedCheckBox {}
+
+export component SearchBox inherits Rectangle {
+    in property <string> placeholder-text;
+    in-out property <string> text <=> input.text;
+    callback edited(string);
+    forward-focus: input;
+
+    height: 28px;
+    horizontal-stretch: 0;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent-background : Palette.border;
+    background: Palette.control-background;
+    clip: true;
+
+    accessible-role: text-input;
+    accessible-value <=> input.text;
+    accessible-placeholder-text: root.placeholder-text;
+    accessible-action-set-value(val) => {
+        input.text = val;
+        root.edited(val);
+    }
+
+    if root.text == "": Text {
+        x: 8px;
+        width: max(0px, parent.width - 16px);
+        height: parent.height;
+        text: root.placeholder-text;
+        color: Palette.foreground.with-alpha(0.5);
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+
+    input := TextInput {
+        x: 8px;
+        width: max(0px, parent.width - 16px);
+        height: parent.height;
+        color: Palette.foreground;
+        selection-background-color: Theme.selection-background;
+        selection-foreground-color: Theme.selection-foreground;
+        vertical-alignment: center;
+        single-line: true;
+        accessible-role: none;
+        edited => { root.edited(self.text); }
+    }
 }
 
 export component PreferenceField inherits HorizontalLayout {
