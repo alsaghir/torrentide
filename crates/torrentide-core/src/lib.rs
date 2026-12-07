@@ -35,10 +35,10 @@ pub use reconcile::{Reconciled, reconcile};
 pub use seeding::ShareRatio;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 pub use settings::{
-    Appearance, Behaviour, BitTorrent, ColorScheme, ColumnLayout, Connection, Downloads, Extension,
-    ExtensionError, LoadedSettings, Log, LogLevel, Queue, Ratio, RatioError, Seeding, Settings,
-    SettingsError, SettingsFile, SettingsFileError, SortDirection, Speed, Table, TableSort,
-    WidgetStyle, WindowGeometry,
+    Appearance, Behaviour, BitTorrent, ColorScheme, ColumnLayout, Connection, Density, Downloads,
+    Extension, ExtensionError, LoadedSettings, Log, LogLevel, Queue, Ratio, RatioError, Seeding,
+    Settings, SettingsError, SettingsFile, SettingsFileError, SortDirection, Speed, Table,
+    TableSort, WidgetStyle, WindowGeometry,
 };
 pub use tracker::{TrackerError, TrackerListError, parse_tracker, parse_trackers};
 pub use url::Url;
@@ -127,6 +127,8 @@ pub enum AddSource {
 pub struct AddOptions {
     /// Directory the torrent's files are written to.
     pub save_path: PathBuf,
+    /// Put multi-file torrents inside a subfolder named after the torrent.
+    pub create_subfolder: bool,
     /// Whether the torrent starts immediately.
     pub start_mode: StartMode,
 }
@@ -144,6 +146,7 @@ impl From<&Downloads> for AddOptions {
     fn from(downloads: &Downloads) -> Self {
         Self {
             save_path: downloads.dir.clone(),
+            create_subfolder: downloads.create_subfolder,
             start_mode: if downloads.start_paused {
                 StartMode::Paused
             } else {
@@ -238,6 +241,17 @@ pub struct TorrentInfo {
     pub comment: Option<String>,
 }
 
+/// Download progress state of a piece or sampled piece bucket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PieceState {
+    /// Not downloaded and not currently requested.
+    Missing,
+    /// Currently being downloaded from a peer.
+    Downloading,
+    /// Downloaded and hash-verified.
+    Have,
+}
+
 /// One file of a torrent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TorrentFile {
@@ -253,6 +267,10 @@ pub struct TorrentFile {
     pub wanted: bool,
     /// Whether the file is downloaded before the files that are not.
     pub download_first: bool,
+    /// Numeric priority (`0` = normal, positive = higher, negative = lower).
+    pub priority: i32,
+    /// Downsampled piece progress across the file's piece range.
+    pub piece_map: Vec<PieceState>,
 }
 
 /// How a peer connection is carried.
@@ -512,6 +530,18 @@ pub trait Engine: Send + Sync + 'static {
     /// [`EngineError::Backend`] if an index is out of range.
     fn set_download_first(&self, id: TorrentId, files: &BTreeSet<usize>)
     -> Result<(), EngineError>;
+
+    /// Downloads these files in the exact given priority order before the others.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::UnknownTorrent`] if the engine does not have the torrent;
+    /// [`EngineError::MetadataPending`] until it has its metadata;
+    /// [`EngineError::Backend`] if an index is out of range.
+    fn set_file_order(&self, id: TorrentId, ordered: &[usize]) -> Result<(), EngineError> {
+        let files: BTreeSet<usize> = ordered.iter().copied().collect();
+        self.set_download_first(id, &files)
+    }
 
     /// The peers the torrent is connected to; empty unless it is running.
     ///

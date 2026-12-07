@@ -50,6 +50,7 @@ fn add_paused(fixture: &Fixture) -> impl Future<Output = Result<TorrentId, Engin
         AddSource::TorrentFile(fixture.torrent_file.clone()),
         AddOptions {
             save_path: fixture.dir.path().to_owned(),
+            create_subfolder: false,
             start_mode: StartMode::Paused,
         },
     )
@@ -183,6 +184,7 @@ async fn add_magnet(
             source,
             AddOptions {
                 save_path: path.to_owned(),
+                create_subfolder: false,
                 start_mode,
             },
         ),
@@ -458,6 +460,7 @@ async fn add_seed(engine: &RqbitEngine, settings: &Settings) -> TorrentId {
             AddSource::TorrentFile(torrent.as_bytes().unwrap().to_vec()),
             AddOptions {
                 save_path: settings.downloads.dir.clone(),
+                create_subfolder: false,
                 start_mode: StartMode::Paused,
             },
         )
@@ -559,6 +562,7 @@ async fn restart_restores_the_torrents() {
             AddSource::TorrentFile(torrent_file),
             AddOptions {
                 save_path: settings.downloads.dir.clone(),
+                create_subfolder: false,
                 start_mode: StartMode::Paused,
             },
         )
@@ -618,6 +622,7 @@ async fn restart_restores_a_paused_pending_magnet() {
             AddSource::Magnet(magnet),
             AddOptions {
                 save_path: settings.downloads.dir.clone(),
+                create_subfolder: false,
                 start_mode: StartMode::Paused,
             },
         )
@@ -660,6 +665,7 @@ async fn removed_torrent_stays_removed_after_restart() {
             AddSource::TorrentFile(torrent_file),
             AddOptions {
                 save_path: settings.downloads.dir.clone(),
+                create_subfolder: false,
                 start_mode: StartMode::Paused,
             },
         )
@@ -727,6 +733,7 @@ async fn add_in(
             AddSource::TorrentFile(torrent.as_bytes().unwrap().to_vec()),
             AddOptions {
                 save_path: dir.to_owned(),
+                create_subfolder: false,
                 start_mode,
             },
         )
@@ -1201,6 +1208,7 @@ async fn move_data_relocates_files_updates_save_path_and_preserves_running_state
             AddSource::TorrentFile(fixture.torrent_file.clone()),
             AddOptions {
                 save_path: fixture.dir.path().to_owned(),
+                create_subfolder: false,
                 start_mode: StartMode::Running,
             },
         )
@@ -1223,4 +1231,39 @@ async fn move_data_relocates_files_updates_save_path_and_preserves_running_state
         fixture.payload_size
     );
     fixture.engine.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_file_torrent_creates_named_subfolder_and_reports_piece_map() {
+    let source = tempfile::tempdir().unwrap();
+    let torrent = multi_file_torrent(source.path()).await;
+    let torrent_name =
+        std::str::from_utf8(torrent.as_info().info.data.name.as_ref().unwrap().as_ref())
+            .unwrap()
+            .to_owned();
+    let dest = tempfile::tempdir().unwrap();
+    let engine = RqbitEngine::new(isolated_session(dest.path(), None).await);
+
+    let id = engine
+        .add(
+            AddSource::TorrentFile(torrent.as_bytes().unwrap().to_vec()),
+            AddOptions {
+                save_path: dest.path().to_owned(),
+                create_subfolder: true,
+                start_mode: StartMode::Paused,
+            },
+        )
+        .await
+        .unwrap();
+    wait_for_state(&engine, id, TorrentState::Paused).await;
+
+    let expected_folder = dest.path().join(&torrent_name);
+    assert_eq!(
+        engine.info(id).unwrap().save_path.as_deref(),
+        Some(expected_folder.as_path())
+    );
+    let files = engine.files(id).unwrap();
+    assert_eq!(files.len(), MULTI_FILE_NAMES.len());
+    assert!(files.iter().all(|file| !file.piece_map.is_empty()));
+    engine.stop().await;
 }

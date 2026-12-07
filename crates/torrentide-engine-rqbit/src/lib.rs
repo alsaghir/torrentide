@@ -5,23 +5,24 @@ use std::{
     fmt, fs, io,
     net::{Ipv6Addr, SocketAddr},
     num::NonZeroU32,
-    path::{Path, PathBuf},
+    ops::Range,
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
     time::SystemTime,
 };
 
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, AnnounceResult, DhtSessionConfig,
-    ListenerOptions, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig,
-    TorrentStats, TorrentStatsState, TrackerStatus,
+    ListenerOptions, ManagedTorrent, PieceState as RqbitPieceState, Session, SessionOptions,
+    SessionPersistenceConfig, TorrentStats, TorrentStatsState, TrackerStatus,
     dht::{DhtPersistenceConfig, Id20},
     limits::{Limits, LimitsConfig},
 };
 use tokio::task::{self, JoinHandle};
 use torrentide_core::{
     AddOptions, AddSource, BoxError, Engine, EngineError, Magnet, Paths, Peer, PeerAddr,
-    RemoveMode, Settings, Speed, StartMode, TorrentFile, TorrentId, TorrentInfo, TorrentState,
-    TorrentStatus, Tracker, TrackerState, Transport,
+    PieceState, RemoveMode, Settings, Speed, StartMode, TorrentFile, TorrentId, TorrentInfo,
+    TorrentState, TorrentStatus, Tracker, TrackerState, Transport,
 };
 use url::Url;
 
@@ -37,9 +38,13 @@ pub struct RqbitEngine {
     pending: Arc<Mutex<HashMap<TorrentId, Pending>>>,
 }
 
+/// Maximum segments in a per-file piece progress bar.
+const MAX_PIECE_BUCKETS: usize = 32;
+
 struct Pending {
     magnet: Magnet,
     output_folder: String,
+    create_subfolder: bool,
     state: PendingState,
     task: Option<JoinHandle<()>>,
 }
@@ -148,6 +153,7 @@ impl RqbitEngine {
         session: &Arc<Session>,
         magnet: &Magnet,
         output_folder: &str,
+        create_subfolder: bool,
     ) -> JoinHandle<()> {
         let session = Arc::clone(session);
         let pending = Arc::clone(&self.pending);
@@ -157,6 +163,7 @@ impl RqbitEngine {
         let trackers = (!magnet.trackers().is_empty())
             .then(|| magnet.trackers().iter().map(ToString::to_string).collect());
         let output_folder = output_folder.to_owned();
+        let magnet_name = magnet.name().map(str::to_owned);
         task::spawn(async move {
             let result = session
                 .add_torrent(
@@ -203,13 +210,22 @@ impl RqbitEngine {
                 .chain(peers)
                 .filter(|&peer| seen.insert(peer))
                 .collect();
+            let resolved_folder = subfolder_for_info(
+                Path::new(&output_folder),
+                create_subfolder,
+                &metadata.info,
+                magnet_name.as_deref(),
+            );
+            let final_folder = resolved_folder
+                .to_str()
+                .map_or(output_folder.as_str(), |s| s);
             let result = session
                 .add_torrent(
                     AddTorrent::from_bytes(metadata.torrent_bytes),
                     Some(AddTorrentOptions {
                         // Resolved magnet metadata has no announce list.
                         trackers,
-                        ..add_options(&output_folder, StartMode::Running, Some(initial_peers))
+                        ..add_options(final_folder, StartMode::Running, Some(initial_peers))
                     }),
                 )
                 .await;
@@ -491,23 +507,36 @@ impl Engine for RqbitEngine {
                 let mut entry = Pending {
                     magnet,
                     output_folder: output_folder.to_owned(),
+                    create_subfolder: options.create_subfolder,
                     // Like qBittorrent, don't contact peers until a paused magnet is resumed.
                     state: PendingState::Paused,
                     task: None,
                 };
                 if options.start_mode == StartMode::Running {
-                    entry.task =
-                        Some(self.spawn_fetch(session, &entry.magnet, &entry.output_folder));
+                    entry.task = Some(self.spawn_fetch(
+                        session,
+                        &entry.magnet,
+                        &entry.output_folder,
+                        entry.create_subfolder,
+                    ));
                     entry.state = PendingState::Fetching;
                 }
                 pending.insert(id, entry);
                 return Ok(id);
             }
         };
+        let target_folder = if options.create_subfolder {
+            let parsed = librqbit::torrent_from_bytes(&bytes).map_err(backend)?;
+            let info = parsed.info.data.validate().map_err(backend)?;
+            subfolder_for_info(&options.save_path, true, &info, None)
+        } else {
+            options.save_path.clone()
+        };
+        let target_str = utf8_folder(&target_folder)?;
         let response = session
             .add_torrent(
                 AddTorrent::from_bytes(bytes),
-                Some(add_options(output_folder, options.start_mode, None)),
+                Some(add_options(&target_str, options.start_mode, None)),
             )
             .await
             .map_err(backend)?;
@@ -557,8 +586,12 @@ impl Engine for RqbitEngine {
             if let Some(entry) = pending.get_mut(&id) {
                 match entry.state {
                     PendingState::Paused | PendingState::Failed(_) => {
-                        entry.task =
-                            Some(self.spawn_fetch(session, &entry.magnet, &entry.output_folder));
+                        entry.task = Some(self.spawn_fetch(
+                            session,
+                            &entry.magnet,
+                            &entry.output_folder,
+                            entry.create_subfolder,
+                        ));
                         entry.state = PendingState::Fetching;
                     }
                     PendingState::Fetching | PendingState::Adding => {}
@@ -671,6 +704,7 @@ impl Engine for RqbitEngine {
         let progress = torrent.stats().file_progress;
         let wanted = torrent.only_files();
         let first = torrent.preferred_files();
+        let pieces = torrent.piece_states();
         torrent
             .with_metadata(|metadata| {
                 metadata
@@ -685,6 +719,12 @@ impl Engine for RqbitEngine {
                         done: progress.get(index).copied().unwrap_or(0),
                         wanted: wanted.as_ref().is_none_or(|wanted| wanted.contains(&index)),
                         download_first: first.contains(&index),
+                        priority: 0,
+                        piece_map: downsample_pieces(
+                            pieces.as_deref(),
+                            file.piece_range.clone(),
+                            MAX_PIECE_BUCKETS,
+                        ),
                     })
                     .collect()
             })
@@ -710,8 +750,12 @@ impl Engine for RqbitEngine {
         files: &BTreeSet<usize>,
     ) -> Result<(), EngineError> {
         let files: Vec<_> = files.iter().copied().collect();
+        self.set_file_order(id, &files)
+    }
+
+    fn set_file_order(&self, id: TorrentId, ordered: &[usize]) -> Result<(), EngineError> {
         self.with_metadata(id)?
-            .set_preferred_files(&files)
+            .set_preferred_files(ordered)
             .map_err(backend)
     }
 
@@ -955,6 +999,80 @@ fn same_directory(first: &Path, second: &Path) -> bool {
         (fs::canonicalize(first), fs::canonicalize(second)),
         (Ok(a), Ok(b)) if a == b
     )
+}
+
+fn subfolder_for_info<B: AsRef<[u8]>>(
+    base: &Path,
+    create_subfolder: bool,
+    info: &librqbit::ValidatedTorrentMetaV1Info<B>,
+    fallback_name: Option<&str>,
+) -> PathBuf {
+    if !create_subfolder || info.iter_file_details().take(2).count() < 2 {
+        return base.to_path_buf();
+    }
+    let name = info
+        .name()
+        .map(std::borrow::Cow::into_owned)
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            fallback_name
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+        });
+    let Some(name) = name else {
+        return base.to_path_buf();
+    };
+    let candidate = Path::new(&name);
+    let valid = !candidate.as_os_str().is_empty()
+        && candidate
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)));
+    if valid {
+        base.join(candidate)
+    } else {
+        base.to_path_buf()
+    }
+}
+
+fn downsample_pieces(
+    pieces: Option<&[RqbitPieceState]>,
+    range: Range<u32>,
+    max_buckets: usize,
+) -> Vec<PieceState> {
+    let Some(pieces) = pieces else {
+        return Vec::new();
+    };
+    let start = range.start as usize;
+    let end = (range.end as usize).min(pieces.len());
+    if start >= end || max_buckets == 0 {
+        return Vec::new();
+    }
+    let slice = &pieces[start..end];
+    let buckets = slice.len().min(max_buckets);
+    let mut result = Vec::with_capacity(buckets);
+    for bucket in 0..buckets {
+        let from = bucket * slice.len() / buckets;
+        let to = ((bucket + 1) * slice.len() / buckets).max(from + 1);
+        let window = &slice[from..to];
+        let mut have = 0usize;
+        let mut downloading = false;
+        for &state in window {
+            match state {
+                RqbitPieceState::Have => have += 1,
+                RqbitPieceState::Downloading => downloading = true,
+                RqbitPieceState::Missing => {}
+            }
+        }
+        let state = if downloading {
+            PieceState::Downloading
+        } else if have * 2 >= window.len() {
+            PieceState::Have
+        } else {
+            PieceState::Missing
+        };
+        result.push(state);
+    }
+    result
 }
 
 fn move_torrent_files(

@@ -374,6 +374,19 @@ impl Ui for Binding {
             .set_running_preferences(Draft::from(preferences).into());
     }
 
+    fn apply_appearance(&self, density: i32, alternating_rows: bool) {
+        self.0.set_ui_density(density);
+        self.0.set_alternating_rows(alternating_rows);
+    }
+
+    fn mark_preferences_clean(&self) {
+        self.0.invoke_mark_preferences_clean();
+    }
+
+    fn mark_options_clean(&self) {
+        self.0.invoke_mark_options_clean();
+    }
+
     fn set_remove_confirmation(&self, confirmation: RemoveConfirmation) {
         self.0
             .set_confirm_remove(matches!(confirmation, RemoveConfirmation::Prompt));
@@ -462,6 +475,9 @@ impl Ui for Binding {
             progress: file.progress.clone(),
             wanted: file.wanted,
             download_first: file.download_first,
+            priority: file.priority.clone(),
+            selected: file.selected,
+            pieces: ModelRc::new(VecModel::from(file.pieces.clone())),
         }).collect();
         sync_model(&self.0.get_files(), files, |model| self.0.set_files(model));
         let peers = peers.iter().map(|peer| generated::PeerRow {
@@ -505,6 +521,11 @@ impl Ui for Binding {
             Some(error) => self.0.invoke_show_torrent_options_error(input_error(error)),
             None => self.0.set_torrent_options_error(SharedString::default()),
         }
+    }
+
+    fn set_file_sort(&self, column: &str, ascending: bool) {
+        self.0.set_file_sort_column(column.into());
+        self.0.set_file_sort_ascending(ascending);
     }
 
     fn show_trackers_input(&self, text: &str) {
@@ -603,6 +624,57 @@ impl Binding {
         });
     }
 
+    fn bind_files(&self, window: &Weak<Window>) {
+        let target = Weak::clone(window);
+        self.0.on_file_toggled(move |index, wanted| {
+            if let Some(window) = target.upgrade() {
+                window.file_toggled(index, wanted);
+            }
+        });
+        let target = Weak::clone(window);
+        self.0.on_file_first_toggled(move |index, first| {
+            if let Some(window) = target.upgrade() {
+                window.file_first_toggled(index, first);
+            }
+        });
+        let target = Weak::clone(window);
+        self.0.on_file_row_clicked(move |index, control, shift| {
+            if let Some(window) = target.upgrade() {
+                window.file_row_clicked(index, ClickMode::from_modifiers(control, shift));
+            }
+        });
+        let target = Weak::clone(window);
+        self.0.on_file_sort_clicked(move |column| {
+            if let Some(window) = target.upgrade() {
+                window.file_sort_clicked(column.as_str());
+            }
+        });
+        let target = Weak::clone(window);
+        self.0.on_files_wanted_requested(move |wanted| {
+            if let Some(window) = target.upgrade() {
+                window.files_wanted_requested(wanted);
+            }
+        });
+        let target = Weak::clone(window);
+        self.0.on_files_priority_requested(move |priority| {
+            if let Some(window) = target.upgrade() {
+                window.files_priority_requested(priority);
+            }
+        });
+        let target = Weak::clone(window);
+        self.0.on_files_priority_delta_requested(move |delta| {
+            if let Some(window) = target.upgrade() {
+                window.files_priority_delta_requested(delta);
+            }
+        });
+        let target = Weak::clone(window);
+        self.0.on_files_auto_decreasing_requested(move || {
+            if let Some(window) = target.upgrade() {
+                window.files_auto_decreasing_requested();
+            }
+        });
+    }
+
     fn bind_details(&self, window: &Weak<Window>) {
         let target = Weak::clone(window);
         self.0.on_toggle_details(move || {
@@ -616,18 +688,7 @@ impl Binding {
                 window.apply_torrent_options(&draft.into());
             }
         });
-        let target = Weak::clone(window);
-        self.0.on_file_toggled(move |index, wanted| {
-            if let Some(window) = target.upgrade() {
-                window.file_toggled(index, wanted);
-            }
-        });
-        let target = Weak::clone(window);
-        self.0.on_file_first_toggled(move |index, first| {
-            if let Some(window) = target.upgrade() {
-                window.file_first_toggled(index, first);
-            }
-        });
+        self.bind_files(window);
         let target = Weak::clone(window);
         self.0.on_apply_trackers(move |text| {
             target.upgrade().map_or_else(Default::default, |window| {
@@ -726,7 +787,10 @@ impl From<PreferencesDraft> for Draft {
             lsd: draft.lsd,
             scheme: draft.scheme,
             style: draft.style,
+            density: draft.density,
+            alternating_rows: draft.alternating_rows,
             log_level: draft.log_level,
+            create_subfolder: draft.create_subfolder,
             start_paused: draft.start_paused,
             download_first: draft.download_first.into(),
             port_forwarding: draft.port_forwarding,
@@ -757,7 +821,10 @@ impl From<Draft> for PreferencesDraft {
             lsd: draft.lsd,
             scheme: draft.scheme,
             style: draft.style,
+            density: draft.density,
+            alternating_rows: draft.alternating_rows,
             log_level: draft.log_level,
+            create_subfolder: draft.create_subfolder,
             start_paused: draft.start_paused,
             download_first: draft.download_first.into(),
             port_forwarding: draft.port_forwarding,

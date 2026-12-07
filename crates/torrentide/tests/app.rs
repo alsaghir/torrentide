@@ -108,6 +108,7 @@ fn add_paused(
             AddSource::TorrentFile(small_torrent(name, length)),
             AddOptions {
                 save_path: root.path().join("downloads"),
+                create_subfolder: false,
                 start_mode: StartMode::Paused,
             },
         ))
@@ -342,6 +343,7 @@ fn tray_close_keeps_the_app_running_and_saves_geometry() {
                     AddSource::TorrentFile(small_torrent("Added while hidden", 1)),
                     AddOptions {
                         save_path: settings.downloads.dir,
+                        create_subfolder: false,
                         start_mode: StartMode::Paused,
                     },
                 )
@@ -410,7 +412,7 @@ fn widget_style_applies_on_save_and_survives_restart() {
         assert_eq!(driver.style().await.unwrap(), WidgetStyle::Fluent);
         driver.click("Preferences…").await.unwrap();
         driver.choose("Widget style", "Cupertino").await.unwrap();
-        driver.click("Save").await.unwrap();
+        driver.click("Apply").await.unwrap();
         assert_eq!(driver.style().await.unwrap(), WidgetStyle::Cupertino);
     });
     let saved = SettingsFile::load_logged(&paths).expect("load saved preferences");
@@ -464,7 +466,7 @@ fn preferences_persist_and_redirect_subsequent_downloads() {
             }
             driver.select_tab("General").await.unwrap();
             driver.choose("Colour scheme", "Dark").await.unwrap();
-            driver.click("Save").await.unwrap();
+            driver.click("Apply").await.unwrap();
             assert_eq!(driver.color_scheme().await.unwrap(), ColorScheme::Dark);
             driver.click("Size").await.unwrap();
             let saved = SettingsFile::load_logged(&settings_paths).expect("load saved preferences");
@@ -526,7 +528,7 @@ fn saving_a_listen_port_restarts_the_engine_in_place() {
                 .set_text("Listen port", &new.to_string())
                 .await
                 .unwrap();
-            driver.click("Save").await.unwrap();
+            driver.click("Apply").await.unwrap();
 
             // The pause reply comes after the queued save and restart on the same actor.
             client.pause(id).await.unwrap();
@@ -565,7 +567,7 @@ fn saving_only_a_speed_limit_keeps_the_existing_peer_connection() {
                 .set_text("Download limit (KiB/s)", "256")
                 .await
                 .unwrap();
-            driver.click("Save").await.unwrap();
+            driver.click("Apply").await.unwrap();
             client.pause(id).await.unwrap();
             assert_eq!(
                 peer.peek(&mut [0])
@@ -638,7 +640,7 @@ fn start_paused_preference_applies_to_torrent_files() {
         driver.click("Preferences…").await.unwrap();
         driver.select_tab("Downloads").await.unwrap();
         driver.toggle("Start torrents paused").await.unwrap();
-        driver.click("Save").await.unwrap();
+        driver.click("Apply").await.unwrap();
         driver.click("Add torrent file…").await.unwrap();
         wait_for_shown_state(&driver, |state| state == Activity::Paused.label()).await;
     });
@@ -982,6 +984,7 @@ fn queue_shows_the_second_running_add_as_queued() {
                 AddSource::TorrentFile(small_torrent(name, length)),
                 AddOptions {
                     save_path: root.path().join("downloads"),
+                    create_subfolder: false,
                     start_mode: StartMode::Running,
                 },
             ))
@@ -1026,6 +1029,7 @@ fn download_from_a_peer_reaches_seeding() {
             AddSource::TorrentFile(torrent.as_bytes().expect("torrent serialises").to_vec()),
             AddOptions {
                 save_path: root.path().join("downloads"),
+                create_subfolder: false,
                 start_mode: StartMode::Running,
             },
         ))
@@ -1068,6 +1072,7 @@ fn add_peers_dialog_connects_only_after_valid_submission() {
             AddSource::TorrentFile(torrent.as_bytes().unwrap().to_vec()),
             AddOptions {
                 save_path: root.path().join("downloads"),
+                create_subfolder: false,
                 start_mode: StartMode::Running,
             },
         ))
@@ -1150,6 +1155,7 @@ fn seeding_ratio_goal_pauses_after_uploading_to_a_loopback_peer() {
             AddSource::TorrentFile(torrent.as_bytes().expect("torrent serialises").to_vec()),
             AddOptions {
                 save_path: settings.downloads.dir,
+                create_subfolder: false,
                 start_mode: StartMode::Running,
             },
         ))
@@ -1268,7 +1274,7 @@ fn completion_notification(enabled: bool) {
                 .toggle("Notify when a download finishes")
                 .await
                 .unwrap();
-            driver.click("Save").await.unwrap();
+            driver.click("Apply").await.unwrap();
             driver.click("Add magnet link…").await.unwrap();
             driver.set_text("Magnet links", &link).await.unwrap();
             driver.click("Add").await.unwrap();
@@ -1321,6 +1327,7 @@ fn download_first_rules_and_file_edits_survive_restart() {
             AddSource::TorrentFile(torrent.as_bytes().unwrap().to_vec()),
             AddOptions {
                 save_path: settings.downloads.dir,
+                create_subfolder: false,
                 start_mode: StartMode::Paused,
             },
         ))

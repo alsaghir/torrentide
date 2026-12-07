@@ -450,7 +450,9 @@ fn bind_details(window: &Window, client: &Client, runtime: &Runtime) {
     };
     let overrides = changes.clone();
     let files = changes.clone();
+    let files_batch = changes.clone();
     let file_order = changes.clone();
+    let file_priorities = changes.clone();
     let peers = changes.clone();
     let reannounce = changes.clone();
     window.on_add_peers(move |id, addresses| {
@@ -492,9 +494,19 @@ fn bind_details(window: &Window, client: &Client, runtime: &Runtime) {
                 client.set_file_wanted(id, index, wanted).await
             });
         },
+        move |id, updates| {
+            files_batch.spawn(id, Failure::Files, move |client| async move {
+                client.set_files_wanted(id, updates).await
+            });
+        },
         move |id, index, first| {
             file_order.spawn(id, Failure::FileOrder, move |client| async move {
                 client.set_file_download_first(id, index, first).await
+            });
+        },
+        move |id, priorities| {
+            file_priorities.spawn(id, Failure::FileOrder, move |client| async move {
+                client.set_file_priorities(id, priorities).await
             });
         },
         move |id, trackers| {
@@ -593,6 +605,7 @@ fn save_preferences(
 ) -> Result<Settings, String> {
     let mut updated = settings.borrow().clone();
     updated.downloads.dir = preferences.folder;
+    updated.downloads.create_subfolder = preferences.create_subfolder;
     updated.downloads.start_paused = preferences.start_paused;
     updated.downloads.download_first = preferences.download_first;
     updated.connection.listen_port = preferences.port;
@@ -600,6 +613,8 @@ fn save_preferences(
     updated.bittorrent = preferences.bittorrent;
     updated.appearance.color_scheme = preferences.color_scheme;
     updated.appearance.style = preferences.style;
+    updated.appearance.density = preferences.density;
+    updated.appearance.alternating_rows = preferences.alternating_rows;
     updated.log.level = preferences.log_level;
     updated.speed = preferences.speed;
     updated.queue = preferences.queue;

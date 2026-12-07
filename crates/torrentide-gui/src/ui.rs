@@ -90,6 +90,9 @@ pub(super) struct FileRow {
     pub progress: SharedString,
     pub wanted: bool,
     pub download_first: bool,
+    pub priority: SharedString,
+    pub selected: bool,
+    pub pieces: Vec<i32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -164,6 +167,9 @@ pub(super) trait Ui {
     fn close_magnet_dialog(&self);
     fn apply_scheme(&self, scheme: ColorScheme);
     fn set_running_preferences(&self, preferences: &Preferences);
+    fn apply_appearance(&self, density: i32, alternating_rows: bool);
+    fn mark_preferences_clean(&self);
+    fn mark_options_clean(&self);
     fn set_remove_confirmation(&self, confirmation: RemoveConfirmation);
     fn preferences_dialog(&self) -> Option<Dialog>;
     fn show_preferences(&self, dialog: Dialog);
@@ -180,6 +186,7 @@ pub(super) trait Ui {
         trackers: &[TrackerRow],
         private: bool,
     );
+    fn set_file_sort(&self, column: &str, ascending: bool);
     fn copy_to_clipboard(&self, text: &str);
     fn set_sidebar_visible(&self, visible: bool);
     fn set_filter_counts(&self, counts: crate::filter::StateCounts);

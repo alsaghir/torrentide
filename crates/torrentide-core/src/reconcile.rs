@@ -43,6 +43,7 @@ pub(crate) async fn restore_magnets(
 
         let options = AddOptions {
             save_path: row.save_path,
+            create_subfolder: true,
             start_mode: if row.paused {
                 StartMode::Paused
             } else {

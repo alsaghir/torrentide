@@ -408,6 +408,8 @@ impl Engine for SharedEngine {
                 done: 0,
                 wanted: wanted.is_none_or(|wanted| wanted.contains(&index)),
                 download_first: first.is_some_and(|first| first.contains(&index)),
+                priority: 0,
+                piece_map: Vec::new(),
             })
             .collect())
     }
@@ -526,6 +528,7 @@ fn magnet() -> Magnet {
 fn options(save_path: &str) -> AddOptions {
     AddOptions {
         save_path: PathBuf::from(save_path),
+        create_subfolder: true,
         start_mode: StartMode::Paused,
     }
 }
@@ -715,6 +718,7 @@ async fn magnet_add_rejects_non_utf8_paths_before_calling_the_engine() {
             AddSource::Magnet(magnet()),
             AddOptions {
                 save_path: OsString::from_vec(vec![0xff]).into(),
+                create_subfolder: true,
                 start_mode: StartMode::Paused,
             },
         )

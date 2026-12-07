@@ -7,8 +7,8 @@ use std::{
 };
 
 use torrentide_core::{
-    Behaviour, BitTorrent, ColorScheme, Extension, LogLevel, Queue, Seeding, Settings, Speed,
-    WidgetStyle,
+    Behaviour, BitTorrent, ColorScheme, Density, Extension, LogLevel, Queue, Seeding, Settings,
+    Speed, WidgetStyle,
 };
 
 const SCHEMES: [ColorScheme; 3] = [ColorScheme::System, ColorScheme::Light, ColorScheme::Dark];
@@ -18,6 +18,7 @@ const STYLES: [WidgetStyle; 4] = [
     WidgetStyle::Cupertino,
     WidgetStyle::Cosmic,
 ];
+const DENSITIES: [Density; 3] = [Density::Compact, Density::Normal, Density::Comfortable];
 const LEVELS: [LogLevel; 5] = [
     LogLevel::Error,
     LogLevel::Warn,
@@ -27,6 +28,10 @@ const LEVELS: [LogLevel; 5] = [
 ];
 
 /// Validated values editable from the Preferences dialog.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent preference toggles"
+)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preferences {
     /// Where subsequent torrents download their files.
@@ -39,8 +44,14 @@ pub struct Preferences {
     pub color_scheme: ColorScheme,
     /// Widget style applied to the window.
     pub style: WidgetStyle,
+    /// Table row spacing and font density.
+    pub density: Density,
+    /// Subtle alternating row shading in tables.
+    pub alternating_rows: bool,
     /// Diagnostic logging threshold.
     pub log_level: LogLevel,
+    /// Put multi-file torrents inside a subfolder named after the torrent.
+    pub create_subfolder: bool,
     /// Add new torrents without starting them.
     pub start_paused: bool,
     /// Extensions of the files new torrents download before their others.
@@ -65,7 +76,10 @@ impl From<&Settings> for Preferences {
             bittorrent: settings.bittorrent.clone(),
             color_scheme: settings.appearance.color_scheme,
             style: settings.appearance.style,
+            density: settings.appearance.density,
+            alternating_rows: settings.appearance.alternating_rows,
             log_level: settings.log.level,
+            create_subfolder: settings.downloads.create_subfolder,
             start_paused: settings.downloads.start_paused,
             download_first: settings.downloads.download_first.clone(),
             port_forwarding: settings.connection.port_forwarding,
@@ -81,7 +95,7 @@ impl From<&Settings> for Preferences {
     clippy::struct_excessive_bools,
     reason = "Independent dialog checkboxes"
 )]
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Draft {
     pub folder: String,
     pub port: String,
@@ -89,7 +103,10 @@ pub(super) struct Draft {
     pub lsd: bool,
     pub scheme: i32,
     pub style: i32,
+    pub density: i32,
+    pub alternating_rows: bool,
     pub log_level: i32,
+    pub create_subfolder: bool,
     pub start_paused: bool,
     pub download_first: String,
     pub port_forwarding: bool,
@@ -165,7 +182,10 @@ impl From<&Preferences> for Draft {
             lsd: preferences.bittorrent.lsd,
             scheme: scheme_index(preferences.color_scheme),
             style: choice_index(&STYLES, &preferences.style),
+            density: choice_index(&DENSITIES, &preferences.density),
+            alternating_rows: preferences.alternating_rows,
             log_level: choice_index(&LEVELS, &preferences.log_level),
+            create_subfolder: preferences.create_subfolder,
             start_paused: preferences.start_paused,
             download_first: preferences
                 .download_first
@@ -194,6 +214,10 @@ impl From<&Preferences> for Draft {
 
 pub(super) fn scheme_index(scheme: ColorScheme) -> i32 {
     choice_index(&SCHEMES, &scheme)
+}
+
+pub(super) fn density_index(density: Density) -> i32 {
+    choice_index(&DENSITIES, &density)
 }
 
 pub(super) fn choice_index<T: PartialEq>(choices: &[T], value: &T) -> i32 {
@@ -253,11 +277,16 @@ impl Draft {
             },
             color_scheme: scheme(draft.scheme),
             style: choice(&STYLES, draft.style),
+            density: choice(&DENSITIES, draft.density),
+            alternating_rows: draft.alternating_rows,
             log_level: choice(&LEVELS, draft.log_level),
+            create_subfolder: draft.create_subfolder,
             start_paused: draft.start_paused,
             download_first: draft
                 .download_first
-                .split(|character: char| character == ',' || character.is_whitespace())
+                .split(|character: char| {
+                    matches!(character, ';' | ',') || character.is_whitespace()
+                })
                 .filter(|extension| !extension.is_empty())
                 .map(str::parse)
                 .collect::<Result<_, _>>()

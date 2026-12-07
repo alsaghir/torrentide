@@ -54,7 +54,7 @@ pub struct Settings {
 }
 
 /// Window appearance preferences.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Appearance {
     /// Colour scheme used by the desktop window.
@@ -62,9 +62,49 @@ pub struct Appearance {
     /// Widget style used by the desktop window.
     #[serde(skip_serializing_if = "WidgetStyle::is_default")]
     pub style: WidgetStyle,
+    /// Table row height and typography density.
+    #[serde(skip_serializing_if = "Density::is_default")]
+    pub density: Density,
+    /// Subtle alternating row shading in tables.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub alternating_rows: bool,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            color_scheme: ColorScheme::default(),
+            style: WidgetStyle::default(),
+            density: Density::default(),
+            alternating_rows: true,
+        }
+    }
 }
 
 impl Appearance {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Table row spacing and font density.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Density {
+    /// Tighter rows and smaller text for showing more torrents at once.
+    Compact,
+    /// Balanced default row height and font size.
+    #[default]
+    Normal,
+    /// Roomier rows and slightly larger text.
+    Comfortable,
+}
+
+impl Density {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "Serde passes a reference to the predicate"
+    )]
     fn is_default(&self) -> bool {
         *self == Self::default()
     }
@@ -145,6 +185,9 @@ pub enum LogLevel {
 pub struct Downloads {
     /// Default destination for files from newly added torrents.
     pub dir: PathBuf,
+    /// Put multi-file torrents inside a subfolder named after the torrent.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub create_subfolder: bool,
     /// Add new torrents paused instead of starting them immediately.
     #[serde(default, skip_serializing_if = "is_false")]
     pub start_paused: bool,
@@ -525,6 +568,7 @@ impl Settings {
         Self {
             downloads: Downloads {
                 dir: download_dir,
+                create_subfolder: true,
                 start_paused: false,
                 download_first: Vec::new(),
             },
@@ -543,6 +587,8 @@ impl Settings {
             appearance: Appearance {
                 color_scheme: ColorScheme::System,
                 style: WidgetStyle::Fluent,
+                density: Density::Normal,
+                alternating_rows: true,
             },
             log: Log {
                 level: LogLevel::Info,

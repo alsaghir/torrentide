@@ -100,10 +100,20 @@ enum Request {
         wanted: bool,
         reply: Reply<()>,
     },
+    SetFilesWanted {
+        id: TorrentId,
+        updates: Vec<(usize, bool)>,
+        reply: Reply<()>,
+    },
     SetFileDownloadFirst {
         id: TorrentId,
         index: usize,
         first: bool,
+        reply: Reply<()>,
+    },
+    SetFilePriorities {
+        id: TorrentId,
+        priorities: Vec<(usize, i32)>,
         reply: Reply<()>,
     },
     SetTrackers {
@@ -335,6 +345,7 @@ impl<E: Engine> ClientHandle<E> {
             overrides,
             applied: HashMap::new(),
             download_first,
+            file_priorities: HashMap::new(),
             new_torrents,
             retries: HashSet::new(),
             finished,
@@ -592,6 +603,41 @@ impl Client {
         .await
     }
 
+    /// Starts or stops downloading multiple files of a torrent in one update.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Engine`] with the engine's error, unchanged.
+    /// [`ClientError::Stopped`] if the actor has stopped without answering.
+    pub async fn set_files_wanted(
+        &self,
+        id: TorrentId,
+        updates: Vec<(usize, bool)>,
+    ) -> Result<(), ClientError> {
+        self.request(|reply| Request::SetFilesWanted { id, updates, reply })
+            .await
+    }
+
+    /// Updates numeric priorities for selected files of a torrent, ordering engine piece selection
+    /// from highest priority to lowest.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Engine`] with the engine's error, unchanged.
+    /// [`ClientError::Stopped`] if the actor has stopped without answering.
+    pub async fn set_file_priorities(
+        &self,
+        id: TorrentId,
+        priorities: Vec<(usize, i32)>,
+    ) -> Result<(), ClientError> {
+        self.request(|reply| Request::SetFilePriorities {
+            id,
+            priorities,
+            reply,
+        })
+        .await
+    }
+
     /// Puts one file of a torrent before or among its other files in download order, keeping
     /// the other files' choice; the choice lasts until the torrent is removed.
     ///
@@ -704,6 +750,7 @@ struct Actor<E> {
     /// What the engine last accepted for each torrent, so unchanged values are not resent.
     applied: HashMap<TorrentId, Effective>,
     download_first: HashMap<TorrentId, BTreeSet<usize>>,
+    file_priorities: HashMap<TorrentId, HashMap<usize, i32>>,
     /// Torrents added in this run whose download-first files come from the extension setting
     /// once their metadata is known.
     new_torrents: HashSet<TorrentId>,
@@ -764,22 +811,7 @@ impl<E: Engine> Actor<E> {
                     .map_err(Into::into),
             ),
             Request::Remove { id, mode, reply } => (reply, self.remove(id, mode).await),
-            Request::Apply { settings, reply } => {
-                self.settings = *settings;
-                // A restarted session forgets per-torrent limits, and global changes can
-                // change every torrent's effective settings.
-                self.applied.clear();
-                (
-                    reply,
-                    apply(
-                        &mut self.engine,
-                        &mut self.database,
-                        &mut self.totals,
-                        &self.settings,
-                    )
-                    .await,
-                )
-            }
+            Request::Apply { settings, reply } => (reply, self.apply_settings(*settings).await),
             Request::Details { id, reply } => {
                 // Reading details changes nothing to publish; the caller may have stopped waiting.
                 let _ = reply.send(self.details(id).map_err(Into::into));
@@ -801,12 +833,23 @@ impl<E: Engine> Actor<E> {
                     .await
                     .map_err(Into::into),
             ),
+            Request::SetFilesWanted { id, updates, reply } => (
+                reply,
+                set_files_wanted(&self.engine, id, &updates)
+                    .await
+                    .map_err(Into::into),
+            ),
             Request::SetFileDownloadFirst {
                 id,
                 index,
                 first,
                 reply,
             } => (reply, self.set_file_download_first(id, index, first)),
+            Request::SetFilePriorities {
+                id,
+                priorities,
+                reply,
+            } => (reply, self.set_file_priorities(id, &priorities)),
             Request::SetTrackers {
                 id,
                 trackers,
@@ -840,6 +883,20 @@ impl<E: Engine> Actor<E> {
             }
         };
         respond(reply, result, self.refresh(snapshot).await);
+    }
+
+    async fn apply_settings(&mut self, settings: Settings) -> Result<(), ClientError> {
+        self.settings = settings;
+        // A restarted session forgets per-torrent limits, and global changes can
+        // change every torrent's effective settings.
+        self.applied.clear();
+        apply(
+            &mut self.engine,
+            &mut self.database,
+            &mut self.totals,
+            &self.settings,
+        )
+        .await
     }
 
     async fn recheck(&mut self, id: TorrentId) -> Result<(), ClientError> {
@@ -937,6 +994,7 @@ impl<E: Engine> Actor<E> {
         self.overrides.remove(&id);
         self.applied.remove(&id);
         self.download_first.remove(&id);
+        self.file_priorities.remove(&id);
         self.new_torrents.remove(&id);
         // A missing row is fine: the row is gone either way, and its overrides with it.
         self.database.delete_torrent(id)?;
@@ -949,13 +1007,22 @@ impl<E: Engine> Actor<E> {
             .torrents()
             .ok()
             .and_then(|rows| rows.into_iter().find(|row| row.id == id));
+        let priorities = self.file_priorities.get(&id);
+        let mut files = self.engine.files(id)?;
+        for file in &mut files {
+            if let Some(&priority) = priorities.and_then(|map| map.get(&file.index)) {
+                file.priority = priority;
+            } else if file.download_first {
+                file.priority = 1;
+            }
+        }
         Ok(TorrentDetails {
             overrides: self.overrides.get(&id).cloned().unwrap_or_default(),
             info: self.engine.info(id)?,
             added_at: record.as_ref().map_or(0, |row| row.added_at),
             completed_at: record.and_then(|row| row.completed_at),
             private: self.engine.is_private(id)?,
-            files: self.engine.files(id)?,
+            files,
             peers: self.engine.peers(id)?,
             trackers: self.engine.trackers(id)?,
         })
@@ -1002,6 +1069,53 @@ impl<E: Engine> Actor<E> {
             files.remove(&index);
         }
         self.choose_download_first(id, files)
+    }
+
+    fn set_file_priorities(
+        &mut self,
+        id: TorrentId,
+        updates: &[(usize, i32)],
+    ) -> Result<(), ClientError> {
+        let status = self.status(id).ok_or(EngineError::UnknownTorrent(id))?;
+        self.ensure_row(&status)?;
+        let existing = self.engine.files(id)?;
+        let entry = self.file_priorities.entry(id).or_default();
+        for &(index, priority) in updates {
+            if priority == 0 {
+                entry.remove(&index);
+            } else {
+                entry.insert(index, priority);
+            }
+        }
+        let mut ranked: Vec<(usize, i32)> = existing
+            .iter()
+            .map(|file| (file.index, entry.get(&file.index).copied().unwrap_or(0)))
+            .collect();
+        // Sort highest priority first, preserving file index order on ties.
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let has_nonzero = ranked.iter().any(|&(_, p)| p != 0);
+        let ordered: Vec<usize> = if has_nonzero {
+            ranked
+                .iter()
+                .filter(|&&(_, p)| p >= 0)
+                .map(|&(index, _)| index)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.engine.set_file_order(id, &ordered)?;
+        let preferred: BTreeSet<usize> = entry
+            .iter()
+            .filter_map(|(&index, &priority)| (priority > 0).then_some(index))
+            .collect();
+        self.database.set_download_first(id, &preferred)?;
+        self.new_torrents.remove(&id);
+        if preferred.is_empty() {
+            self.download_first.remove(&id);
+        } else {
+            self.download_first.insert(id, preferred);
+        }
+        Ok(())
     }
 
     fn choose_download_first(
@@ -1274,16 +1388,26 @@ async fn set_file_wanted(
     index: usize,
     wanted: bool,
 ) -> Result<(), EngineError> {
+    set_files_wanted(engine, id, &[(index, wanted)]).await
+}
+
+async fn set_files_wanted(
+    engine: &impl Engine,
+    id: TorrentId,
+    updates: &[(usize, bool)],
+) -> Result<(), EngineError> {
     let mut selection: HashSet<_> = engine
         .files(id)?
         .into_iter()
         .filter(|file| file.wanted)
         .map(|file| file.index)
         .collect();
-    if wanted {
-        selection.insert(index);
-    } else {
-        selection.remove(&index);
+    for &(index, wanted) in updates {
+        if wanted {
+            selection.insert(index);
+        } else {
+            selection.remove(&index);
+        }
     }
     engine.set_wanted_files(id, &selection).await
 }

@@ -1,4 +1,4 @@
-import { Button, CheckBox, ComboBox, LineEdit, ListView, Palette, ScrollView, TabWidget, TextEdit } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, ListView, Palette, ScrollView, TextEdit } from "std-widgets.slint";
 
 export component Tray inherits SystemTrayIcon {
     in property <bool> window-visible: false;
@@ -32,7 +32,10 @@ export struct PreferencesDraft {
     lsd: bool,
     scheme: int,
     style: int,
+    density: int,
+    alternating-rows: bool,
     log-level: int,
+    create-subfolder: bool,
     start-paused: bool,
     download-first: string,
     port-forwarding: bool,
@@ -74,7 +77,7 @@ global InputErrors {
         }
         if kind == PreferencesError.minutes { return @tr("Enter a seeding time from 1 to 4294967295 minutes."); }
         if kind == PreferencesError.download-first {
-            return @tr("Enter file extensions such as mkv, separated by spaces or commas.");
+            return @tr("Enter file extensions such as .mkv;.mp4, separated by semicolons, commas or spaces.");
         }
         return @tr("Could not save preferences: {}", detail);
     }
@@ -98,6 +101,9 @@ export struct FileRow {
     progress: string,
     wanted: bool,
     download-first: bool,
+    priority: string,
+    selected: bool,
+    pieces: [int],
 }
 
 export struct PeerRow {
@@ -267,6 +273,118 @@ component TableCell inherits Rectangle {
     }
 }
 
+component DetailTab inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected;
+    callback picked();
+
+    horizontal-stretch: 0;
+    height: 28px;
+    border-top-left-radius: 4px;
+    border-top-right-radius: 4px;
+    background: root.selected ? Palette.background
+        : tab-touch.has-hover ? Palette.alternate-background : transparent;
+
+    accessible-role: tab;
+    accessible-label: root.label;
+    accessible-action-default => { root.picked(); }
+
+    tab-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.picked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 12px;
+        alignment: center;
+        Text {
+            text: root.label;
+            font-weight: root.selected ? 700 : 400;
+            vertical-alignment: center;
+            color: root.selected ? Palette.foreground : Palette.foreground.mix(Palette.background, 0.80);
+        }
+    }
+
+    if root.selected: Rectangle {
+        y: parent.height - 2px;
+        height: 2px;
+        background: Palette.accent-background;
+    }
+}
+
+component DetailColHeader inherits Rectangle {
+    in property <string> text;
+    in property <bool> align-end: false;
+    in property <bool> sortable: false;
+    in property <bool> sorted: false;
+    in property <bool> ascending: true;
+    private property <string> indicator: !root.sorted ? "" : root.ascending ? " ▲" : " ▼";
+    private property <length> start-width;
+    private property <length> resize-start-x;
+    private property <length> press-x;
+    callback clicked();
+    callback resized(length);
+    callback dropped(length);
+
+    clip: true;
+
+    Text {
+        x: 6px;
+        width: max(0px, parent.width - 14px);
+        height: parent.height;
+        text: root.text + root.indicator;
+        font-weight: 600;
+        color: Palette.foreground;
+        horizontal-alignment: root.align-end ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    TouchArea {
+        width: max(0px, parent.width - 8px);
+        mouse-cursor: self.pressed && abs(self.mouse-x - root.press-x) >= 5px ? grabbing
+            : root.sortable ? pointer : default;
+        pointer-event(event) => {
+            if event.button == PointerEventButton.left {
+                if event.kind == PointerEventKind.down {
+                    root.press-x = self.mouse-x;
+                } else if event.kind == PointerEventKind.up {
+                    if abs(self.mouse-x - root.press-x) >= 5px {
+                        root.dropped(self.absolute-position.x + self.mouse-x);
+                    } else if self.has-hover && root.sortable {
+                        root.clicked();
+                    }
+                }
+            }
+        }
+    }
+
+    resize-touch := TouchArea {
+        width: 8px;
+        x: parent.width - self.width;
+        mouse-cursor: col-resize;
+        pointer-event(event) => {
+            if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                root.resize-start-x = self.absolute-position.x + self.mouse-x;
+                root.start-width = parent.width;
+            }
+        }
+        moved => {
+            if self.pressed {
+                root.resized(max(44px, root.start-width + (self.absolute-position.x + self.mouse-x - root.resize-start-x)));
+            }
+        }
+    }
+
+    Rectangle {
+        x: parent.width - 1px;
+        width: 1px;
+        height: parent.height;
+        background: resize-touch.has-hover || resize-touch.pressed ? Palette.accent-background : Palette.border;
+    }
+}
+
 component HeaderCell inherits Rectangle {
     in property <string> column-id;
     in property <string> text;
@@ -278,6 +396,8 @@ component HeaderCell inherits Rectangle {
     private property <length> start-width;
     private property <length> resize-start-x;
     callback sort-clicked(string);
+    callback dragging(length);
+    callback drag-ended();
     callback dropped(string, length);
     callback resize(string, length, bool);
     callback focus-table();
@@ -292,12 +412,20 @@ component HeaderCell inherits Rectangle {
         root.sort-clicked(root.column-id);
     }
 
-    TableCell {
+    Text {
+        x: 6px;
+        width: max(0px, parent.width - 14px);
+        height: parent.height;
         text: root.text + root.indicator;
+        font-weight: 600;
+        color: Palette.foreground;
+        vertical-alignment: center;
+        overflow: elide;
         accessible-role: none;
     }
 
     TouchArea {
+        width: max(0px, parent.width - 8px);
         mouse-cursor: self.pressed && abs(self.mouse-x - root.press-x) >= root.drag-threshold ? grabbing : pointer;
         pointer-event(event) => {
             if event.button == PointerEventButton.left {
@@ -305,21 +433,29 @@ component HeaderCell inherits Rectangle {
                     root.focus-table();
                     root.press-x = self.mouse-x;
                 } else if event.kind == PointerEventKind.up {
+                    root.drag-ended();
                     if abs(self.mouse-x - root.press-x) >= root.drag-threshold {
                         root.dropped(root.column-id, self.absolute-position.x + self.mouse-x);
                     } else if self.has-hover {
                         root.sort-clicked(root.column-id);
                     }
+                } else if event.kind == PointerEventKind.cancel {
+                    root.drag-ended();
                 }
             } else if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
                 root.menu-requested({ x: self.absolute-position.x + self.mouse-x,
                     y: self.absolute-position.y + self.mouse-y });
             }
         }
+        moved => {
+            if self.pressed && abs(self.mouse-x - root.press-x) >= root.drag-threshold {
+                root.dragging(self.absolute-position.x + self.mouse-x);
+            }
+        }
     }
 
-    TouchArea {
-        width: 6px;
+    resize-touch := TouchArea {
+        width: 8px;
         x: parent.width - self.width;
         mouse-cursor: col-resize;
         accessible-role: slider;
@@ -344,6 +480,13 @@ component HeaderCell inherits Rectangle {
                 root.resize(root.column-id, root.start-width + self.absolute-position.x + self.mouse-x - root.resize-start-x, false);
             }
         }
+    }
+
+    Rectangle {
+        x: parent.width - 1px;
+        width: 1px;
+        height: parent.height;
+        background: resize-touch.has-hover || resize-touch.pressed ? Palette.accent-background : Palette.border;
     }
 }
 
@@ -400,7 +543,10 @@ export component MainWindow inherits Window {
     private property <bool> draft-lsd;
     private property <int> draft-scheme;
     private property <int> draft-style;
+    private property <int> draft-density;
+    private property <bool> draft-alternating-rows;
     private property <int> draft-level;
+    private property <bool> draft-create-subfolder;
     private property <bool> draft-start-paused;
     private property <string> draft-download-first;
     private property <bool> draft-port-forwarding;
@@ -418,6 +564,44 @@ export component MainWindow inherits Window {
     private property <bool> draft-confirm-remove;
     private property <bool> draft-close-to-tray;
     private property <bool> draft-start-minimized;
+    private property <PreferencesDraft> preferences-baseline;
+    private property <bool> preferences-dirty:
+        draft-folder != preferences-baseline.folder
+        || draft-port != preferences-baseline.port
+        || draft-dht != preferences-baseline.dht
+        || draft-lsd != preferences-baseline.lsd
+        || draft-scheme != preferences-baseline.scheme
+        || draft-style != preferences-baseline.style
+        || draft-density != preferences-baseline.density
+        || draft-alternating-rows != preferences-baseline.alternating-rows
+        || draft-level != preferences-baseline.log-level
+        || draft-create-subfolder != preferences-baseline.create-subfolder
+        || draft-start-paused != preferences-baseline.start-paused
+        || draft-download-first != preferences-baseline.download-first
+        || draft-port-forwarding != preferences-baseline.port-forwarding
+        || draft-download-limit != preferences-baseline.download-limit
+        || draft-upload-limit != preferences-baseline.upload-limit
+        || draft-queue-enabled != preferences-baseline.queue-enabled
+        || draft-max-downloads != preferences-baseline.max-downloads
+        || draft-max-seeds != preferences-baseline.max-seeds
+        || draft-max-active != preferences-baseline.max-active
+        || draft-ratio-enabled != preferences-baseline.ratio-enabled
+        || draft-ratio != preferences-baseline.ratio
+        || draft-minutes-enabled != preferences-baseline.minutes-enabled
+        || draft-minutes != preferences-baseline.minutes
+        || draft-notify-on-finish != preferences-baseline.notify-on-finish
+        || draft-confirm-remove != preferences-baseline.confirm-remove
+        || draft-close-to-tray != preferences-baseline.close-to-tray
+        || draft-start-minimized != preferences-baseline.start-minimized;
+    private property <int> prefs-tab: 0;
+    private property <int> details-tab: 0;
+    private property <length> details-height: 280px;
+    private property <length> split-start-y;
+    private property <length> split-start-height;
+    private property <bool> col-dragging: false;
+    private property <length> col-drag-x: 0px;
+    in property <int> ui-density: 1;
+    in property <bool> alternating-rows: true;
     in-out property <string> preferences-error;
     callback open-preferences();
     callback save-preferences(PreferencesDraft);
@@ -426,6 +610,8 @@ export component MainWindow inherits Window {
     in property <GeneralInfo> general;
     in property <bool> torrent-private;
     in property <[FileRow]> files;
+    in property <string> file-sort-column: "name";
+    in property <bool> file-sort-ascending: true;
     in property <[PeerRow]> peers;
     in property <[TrackerRow]> trackers;
     in property <bool> sidebar-visible: false;
@@ -441,6 +627,32 @@ export component MainWindow inherits Window {
     private property <int> options-minutes-goal;
     private property <string> options-minutes;
     private property <int> options-dht;
+    private property <TorrentOptionsDraft> options-baseline;
+    private property <bool> options-dirty:
+        options-download-limit != options-baseline.download-limit
+        || options-upload-limit != options-baseline.upload-limit
+        || options-ratio-goal != options-baseline.ratio-goal
+        || options-ratio != options-baseline.ratio
+        || options-minutes-goal != options-baseline.minutes-goal
+        || options-minutes != options-baseline.minutes
+        || options-dht != options-baseline.dht;
+    // Resizable column widths for detail tables.
+    private property <length> file-col-name: 260px;
+    private property <length> file-col-size: 85px;
+    private property <length> file-col-progress: 160px;
+    private property <length> file-col-priority: 85px;
+    private property <length> file-col-first: 95px;
+    private property <length> peer-col-addr: 180px;
+    private property <length> peer-col-client: 220px;
+    private property <length> peer-col-conn: 90px;
+    private property <length> peer-col-down: 95px;
+    private property <length> peer-col-up: 95px;
+    private property <length> tracker-col-url: 240px;
+    private property <length> tracker-col-status: 200px;
+    private property <length> tracker-col-seeds: 60px;
+    private property <length> tracker-col-leechers: 70px;
+    private property <length> tracker-col-peers: 60px;
+    private property <length> tracker-col-next: 110px;
     in-out property <string> torrent-options-error;
     callback toggle-details();
     callback toggle-sidebar();
@@ -453,9 +665,16 @@ export component MainWindow inherits Window {
     callback apply-torrent-options(TorrentOptionsDraft);
     callback file-toggled(int, bool);
     callback file-first-toggled(int, bool);
+    callback file-row-clicked(int, bool, bool);
+    callback file-sort-clicked(string);
+    callback files-wanted-requested(bool);
+    callback files-priority-requested(int);
+    callback files-priority-delta-requested(int);
+    callback files-auto-decreasing-requested();
     callback apply-trackers(string) -> string;
     callback reannounce-requested(string);
-    private property <length> row-height: 24px;
+    private property <length> row-height: root.ui-density == 0 ? 22px : root.ui-density == 2 ? 30px : 26px;
+    default-font-size: root.ui-density == 0 ? 12px : root.ui-density == 2 ? 14px : 13px;
     private property <bool> modal-open: magnet-dialog.is-open || preferences-dialog.is-open || confirm-removal.is-open;
 
     public function copy-to-clipboard(text: string) {
@@ -531,8 +750,10 @@ export component MainWindow inherits Window {
 
     public function preferences-draft() -> PreferencesDraft {
         return { folder: draft-folder, port: draft-port, dht: draft-dht, lsd: draft-lsd,
-            scheme: draft-scheme, style: draft-style, log-level: draft-level,
-            start-paused: draft-start-paused, download-first: draft-download-first,
+            scheme: draft-scheme, style: draft-style, density: draft-density,
+            alternating-rows: draft-alternating-rows, log-level: draft-level,
+            create-subfolder: draft-create-subfolder, start-paused: draft-start-paused,
+            download-first: draft-download-first,
             port-forwarding: draft-port-forwarding,
             download-limit: draft-download-limit, upload-limit: draft-upload-limit,
             queue-enabled: draft-queue-enabled,
@@ -550,7 +771,10 @@ export component MainWindow inherits Window {
         root.draft-lsd = draft.lsd;
         root.draft-scheme = draft.scheme;
         root.draft-style = draft.style;
+        root.draft-density = draft.density;
+        root.draft-alternating-rows = draft.alternating-rows;
         root.draft-level = draft.log-level;
+        root.draft-create-subfolder = draft.create-subfolder;
         root.draft-start-paused = draft.start-paused;
         root.draft-download-first = draft.download-first;
         root.draft-port-forwarding = draft.port-forwarding;
@@ -568,9 +792,15 @@ export component MainWindow inherits Window {
         root.draft-confirm-remove = draft.confirm-remove;
         root.draft-close-to-tray = draft.close-to-tray;
         root.draft-start-minimized = draft.start-minimized;
+        root.preferences-baseline = draft;
         root.preferences-error = "";
         root.preferences-browsing = false;
         preferences-dialog.show();
+    }
+
+    public function mark-preferences-clean() {
+        root.preferences-baseline = root.preferences-draft();
+        root.preferences-error = "";
     }
 
     public function set-preferences-folder(path: string) {
@@ -599,6 +829,12 @@ export component MainWindow inherits Window {
         root.options-minutes-goal = draft.minutes-goal;
         root.options-minutes = draft.minutes;
         root.options-dht = draft.dht;
+        root.options-baseline = draft;
+        root.torrent-options-error = "";
+    }
+
+    public function mark-options-clean() {
+        root.options-baseline = root.torrent-options();
         root.torrent-options-error = "";
     }
 
@@ -649,118 +885,127 @@ export component MainWindow inherits Window {
                     spacing: 8px;
 
                     PreferencesSection { text: @tr("Preferences"); font-size: 20px; }
-                    TabWidget {
+                    HorizontalLayout {
+                        spacing: 2px;
+                        alignment: start;
+                        DetailTab { label: @tr("General"); selected: root.prefs-tab == 0; picked => { root.prefs-tab = 0; } }
+                        DetailTab { label: @tr("Downloads"); selected: root.prefs-tab == 1; picked => { root.prefs-tab = 1; } }
+                        DetailTab { label: @tr("Connection"); selected: root.prefs-tab == 2; picked => { root.prefs-tab = 2; } }
+                        DetailTab { label: @tr("Speed"); selected: root.prefs-tab == 3; picked => { root.prefs-tab = 3; } }
+                        DetailTab { label: @tr("Queue"); selected: root.prefs-tab == 4; picked => { root.prefs-tab = 4; } }
+                    }
+                    Rectangle { height: 1px; background: Palette.border; }
+                    if root.prefs-tab == 0: PreferencesPage {
                         vertical-stretch: 1;
-                        Tab {
-                            title: @tr("General");
-                            PreferencesPage {
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    PreferencesLabel { text: @tr("Colour scheme"); vertical-alignment: center; }
-                                    ComboBox {
-                                        accessible-label: @tr("Colour scheme");
-                                        model: [@tr("System"), @tr("Light"), @tr("Dark")];
-                                        current-index <=> root.draft-scheme;
-                                    }
-                                }
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    PreferencesLabel { text: @tr("Widget style"); vertical-alignment: center; }
-                                    ComboBox {
-                                        accessible-label: @tr("Widget style");
-                                        model: [@tr("Fluent"), @tr("Material"), @tr("Cupertino"), @tr("COSMIC")];
-                                        current-index <=> root.draft-style;
-                                    }
-                                }
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    PreferencesLabel { text: @tr("Log level"); vertical-alignment: center; }
-                                    ComboBox {
-                                        accessible-label: @tr("Log level");
-                                        model: [@tr("Error"), @tr("Warn"), @tr("Info"), @tr("Debug"), @tr("Trace")];
-                                        current-index <=> root.draft-level;
-                                    }
-                                }
-                                PreferenceToggle { text: @tr("Notify when a download finishes"); checked <=> root.draft-notify-on-finish; }
-                                PreferenceToggle { text: @tr("Confirm torrent removal"); checked <=> root.draft-confirm-remove; }
-                                PreferenceToggle { text: @tr("Close to tray"); checked <=> root.draft-close-to-tray; }
-                                PreferenceToggle { text: @tr("Start minimized"); checked <=> root.draft-start-minimized; }
-                                if !root.tray-available: PreferencesLabel {
-                                    text: @tr("No system tray found; needs a StatusNotifierItem host");
-                                }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            PreferencesLabel { text: @tr("Colour scheme"); vertical-alignment: center; }
+                            ComboBox {
+                                accessible-label: @tr("Colour scheme");
+                                model: [@tr("System"), @tr("Light"), @tr("Dark")];
+                                current-index <=> root.draft-scheme;
                             }
                         }
-                        Tab {
-                            title: @tr("Downloads");
-                            PreferencesPage {
-                                PreferencesLabel { text: @tr("Save folder"); }
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    LineEdit {
-                                        accessible-label: @tr("Save folder");
-                                        text <=> root.draft-folder;
-                                    }
-                                    Button {
-                                        text: @tr("Browse…");
-                                        accessible-label: self.text;
-                                        enabled: !root.preferences-browsing;
-                                        clicked => { root.browse-preferences(); }
-                                    }
-                                }
-                                PreferenceToggle { text: @tr("Start torrents paused"); checked <=> root.draft-start-paused; }
-                                PreferenceField { label: @tr("Download first (extensions)"); value <=> root.draft-download-first; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            PreferencesLabel { text: @tr("Widget style"); vertical-alignment: center; }
+                            ComboBox {
+                                accessible-label: @tr("Widget style");
+                                model: [@tr("Fluent"), @tr("Material"), @tr("Cupertino"), @tr("COSMIC")];
+                                current-index <=> root.draft-style;
                             }
                         }
-                        Tab {
-                            title: @tr("Connection");
-                            PreferencesPage {
-                                PreferenceField { label: @tr("Listen port"); value <=> root.draft-port; }
-                                PreferenceToggle { text: @tr("Port forwarding (UPnP)"); checked <=> root.draft-port-forwarding; }
-                                PreferenceToggle { text: @tr("DHT"); checked <=> root.draft-dht; }
-                                PreferenceToggle { text: @tr("Local Peer Discovery"); checked <=> root.draft-lsd; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            PreferencesLabel { text: @tr("Density"); vertical-alignment: center; }
+                            ComboBox {
+                                accessible-label: @tr("Density");
+                                model: [@tr("Compact"), @tr("Normal"), @tr("Comfortable")];
+                                current-index <=> root.draft-density;
                             }
                         }
-                        Tab {
-                            title: @tr("Speed");
-                            PreferencesPage {
-                                PreferencesLabel { text: @tr("Leave a limit empty or enter 0 for unlimited."); }
-                                PreferenceField { label: @tr("Download limit (KiB/s)"); value <=> root.draft-download-limit; }
-                                PreferenceField { label: @tr("Upload limit (KiB/s)"); value <=> root.draft-upload-limit; }
+                        PreferenceToggle { text: @tr("Alternating row shading"); checked <=> root.draft-alternating-rows; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            PreferencesLabel { text: @tr("Log level"); vertical-alignment: center; }
+                            ComboBox {
+                                accessible-label: @tr("Log level");
+                                model: [@tr("Error"), @tr("Warn"), @tr("Info"), @tr("Debug"), @tr("Trace")];
+                                current-index <=> root.draft-level;
                             }
                         }
-                        Tab {
-                            title: @tr("Queue");
-                            PreferencesPage {
-                                PreferenceToggle { text: @tr("Enable torrent queue"); checked <=> root.draft-queue-enabled; }
-                                PreferenceField {
-                                    label: @tr("Maximum downloads");
-                                    value <=> root.draft-max-downloads;
-                                    enabled: root.draft-queue-enabled;
-                                }
-                                PreferenceField {
-                                    label: @tr("Maximum seeds");
-                                    value <=> root.draft-max-seeds;
-                                    enabled: root.draft-queue-enabled;
-                                }
-                                PreferenceField {
-                                    label: @tr("Maximum active (downloads and seeds)");
-                                    value <=> root.draft-max-active;
-                                    enabled: root.draft-queue-enabled;
-                                }
-                                PreferencesSection { text: @tr("Seeding goals"); }
-                                PreferenceToggle { text: @tr("Pause at a seeding ratio"); checked <=> root.draft-ratio-enabled; }
-                                PreferenceField {
-                                    label: @tr("Seeding ratio");
-                                    value <=> root.draft-ratio;
-                                    enabled: root.draft-ratio-enabled;
-                                }
-                                PreferenceToggle { text: @tr("Pause after a seeding time"); checked <=> root.draft-minutes-enabled; }
-                                PreferenceField {
-                                    label: @tr("Seeding time (minutes)");
-                                    value <=> root.draft-minutes;
-                                    enabled: root.draft-minutes-enabled;
-                                }
+                        PreferenceToggle { text: @tr("Notify when a download finishes"); checked <=> root.draft-notify-on-finish; }
+                        PreferenceToggle { text: @tr("Confirm torrent removal"); checked <=> root.draft-confirm-remove; }
+                        PreferenceToggle { text: @tr("Close to tray"); checked <=> root.draft-close-to-tray; }
+                        PreferenceToggle { text: @tr("Start minimized"); checked <=> root.draft-start-minimized; }
+                        if !root.tray-available: PreferencesLabel {
+                            text: @tr("No system tray found; needs a StatusNotifierItem host");
+                        }
+                    }
+                    if root.prefs-tab == 1: PreferencesPage {
+                        vertical-stretch: 1;
+                        PreferencesLabel { text: @tr("Save folder"); }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit {
+                                accessible-label: @tr("Save folder");
+                                text <=> root.draft-folder;
                             }
+                            Button {
+                                text: @tr("Browse…");
+                                accessible-label: self.text;
+                                enabled: !root.preferences-browsing;
+                                clicked => { root.browse-preferences(); }
+                            }
+                        }
+                        PreferenceToggle { text: @tr("Create subfolder for multi-file torrents"); checked <=> root.draft-create-subfolder; }
+                        PreferenceToggle { text: @tr("Start torrents paused"); checked <=> root.draft-start-paused; }
+                        PreferenceField { label: @tr("Download first (extensions)"); value <=> root.draft-download-first; }
+                        PreferencesLabel { text: @tr("Matching files (e.g. .mkv;.mp4) download sequentially first."); }
+                    }
+                    if root.prefs-tab == 2: PreferencesPage {
+                        vertical-stretch: 1;
+                        PreferenceField { label: @tr("Listen port"); value <=> root.draft-port; }
+                        PreferenceToggle { text: @tr("Port forwarding (UPnP)"); checked <=> root.draft-port-forwarding; }
+                        PreferenceToggle { text: @tr("DHT"); checked <=> root.draft-dht; }
+                        PreferenceToggle { text: @tr("Local Peer Discovery"); checked <=> root.draft-lsd; }
+                    }
+                    if root.prefs-tab == 3: PreferencesPage {
+                        vertical-stretch: 1;
+                        PreferencesLabel { text: @tr("Leave a limit empty or enter 0 for unlimited."); }
+                        PreferenceField { label: @tr("Download limit (KiB/s)"); value <=> root.draft-download-limit; }
+                        PreferenceField { label: @tr("Upload limit (KiB/s)"); value <=> root.draft-upload-limit; }
+                    }
+                    if root.prefs-tab == 4: PreferencesPage {
+                        vertical-stretch: 1;
+                        PreferenceToggle { text: @tr("Enable torrent queue"); checked <=> root.draft-queue-enabled; }
+                        PreferenceField {
+                            label: @tr("Maximum downloads");
+                            value <=> root.draft-max-downloads;
+                            enabled: root.draft-queue-enabled;
+                        }
+                        PreferenceField {
+                            label: @tr("Maximum seeds");
+                            value <=> root.draft-max-seeds;
+                            enabled: root.draft-queue-enabled;
+                        }
+                        PreferenceField {
+                            label: @tr("Maximum active (downloads and seeds)");
+                            value <=> root.draft-max-active;
+                            enabled: root.draft-queue-enabled;
+                        }
+                        PreferencesSection { text: @tr("Seeding goals"); }
+                        PreferenceToggle { text: @tr("Pause at a seeding ratio"); checked <=> root.draft-ratio-enabled; }
+                        PreferenceField {
+                            label: @tr("Seeding ratio");
+                            value <=> root.draft-ratio;
+                            enabled: root.draft-ratio-enabled;
+                        }
+                        PreferenceToggle { text: @tr("Pause after a seeding time"); checked <=> root.draft-minutes-enabled; }
+                        PreferenceField {
+                            label: @tr("Seeding time (minutes)");
+                            value <=> root.draft-minutes;
+                            enabled: root.draft-minutes-enabled;
                         }
                     }
 
@@ -777,14 +1022,14 @@ export component MainWindow inherits Window {
                         alignment: end;
                         spacing: 8px;
                         Button {
-                            text: @tr("Save");
+                            text: @tr("Apply");
                             accessible-label: self.text;
                             primary: true;
-                            enabled: !root.preferences-browsing;
+                            enabled: root.preferences-dirty && !root.preferences-browsing;
                             clicked => { root.save-preferences(root.preferences-draft()); }
                         }
                         Button {
-                            text: @tr("Cancel");
+                            text: @tr("Close");
                             accessible-label: self.text;
                             clicked => { root.close-preferences(); }
                         }
@@ -1041,7 +1286,7 @@ export component MainWindow inherits Window {
             Button {
                 text: @tr("Add peers…");
                 accessible-label: self.text;
-                enabled: root.selected-count == 1;
+                enabled: root.selected-count >= 1;
                 clicked => { root.open-peers(); }
             }
 
@@ -1167,6 +1412,10 @@ export component MainWindow inherits Window {
                 enabled: false;
                 height: root.row-height;
 
+                Rectangle {
+                    background: Palette.alternate-background;
+                }
+
                 TouchArea {
                     pointer-event(event) => {
                         if event.kind == PointerEventKind.down {
@@ -1188,11 +1437,33 @@ export component MainWindow inherits Window {
                         sorted: column.id == root.sort-column;
                         ascending: root.sort-ascending;
                         sort-clicked(id) => { root.sort-clicked(id); }
-                        dropped(id, x) => { root.column-dropped(id, x - header.absolute-position.x); }
+                        dragging(x) => {
+                            root.col-dragging = true;
+                            root.col-drag-x = clamp(x - header.absolute-position.x, 0px, header.width - 2px);
+                        }
+                        drag-ended => { root.col-dragging = false; }
+                        dropped(id, x) => {
+                            root.col-dragging = false;
+                            root.column-dropped(id, x - header.absolute-position.x);
+                        }
                         resize(id, width, finished) => { root.column-resized(id, width, finished); }
                         focus-table => { table-focus.focus(); }
                         menu-requested(position) => { root.open-header-menu(position); }
                     }
+                }
+
+                if root.col-dragging: Rectangle {
+                    x: root.col-drag-x;
+                    y: 0px;
+                    width: 2px;
+                    height: parent.height;
+                    background: Palette.accent-background;
+                }
+
+                Rectangle {
+                    y: parent.height - 1px;
+                    height: 1px;
+                    background: Palette.border;
                 }
 
                 Menu {
@@ -1240,7 +1511,8 @@ export component MainWindow inherits Window {
             table-rows := ListView {
                 for row[index] in root.rows: Rectangle {
                     height: root.row-height;
-                    background: row.selected ? Palette.selection-background : transparent;
+                    background: row.selected ? Palette.selection-background
+                        : (root.alternating-rows && mod(index, 2) == 1 ? Palette.alternate-background : transparent);
                     accessible-role: list-item;
                     accessible-label: row.label;
                     accessible-item-selected: row.selected;
@@ -1305,7 +1577,7 @@ export component MainWindow inherits Window {
                             }
                             MenuItem {
                                 title: @tr("Add peers…");
-                                enabled: root.selected-count == 1;
+                                enabled: root.selected-count >= 1;
                                 activated => { root.open-peers(); }
                             }
                             MenuSeparator {}
@@ -1365,13 +1637,41 @@ export component MainWindow inherits Window {
         }
 
         if root.details-visible: Rectangle {
-            height: 280px;
+            height: 6px;
             vertical-stretch: 0;
-            border-color: Palette.foreground.with-alpha(0.2);
-            border-width: 1px;
+            background: transparent;
+
+            Rectangle {
+                y: 2px;
+                height: 1px;
+                background: split-touch.has-hover || split-touch.pressed ? Palette.accent-background : Palette.border;
+            }
+
+            split-touch := TouchArea {
+                mouse-cursor: row-resize;
+                pointer-event(event) => {
+                    if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                        root.split-start-y = self.absolute-position.y + self.mouse-y;
+                        root.split-start-height = root.details-height;
+                    }
+                }
+                moved => {
+                    if self.pressed {
+                        let dy = (self.absolute-position.y + self.mouse-y) - root.split-start-y;
+                        root.details-height = clamp(root.split-start-height - dy, 140px, max(140px, root.height - 180px));
+                    }
+                }
+            }
+        }
+
+        if root.details-visible: Rectangle {
+            height: root.details-height;
+            vertical-stretch: 0;
+            background: Palette.background;
 
             VerticalLayout {
                 padding: 4px;
+                spacing: 0px;
 
                 if root.selected-count != 1: Text {
                     text: @tr("Select one torrent to see its details.");
@@ -1382,10 +1682,21 @@ export component MainWindow inherits Window {
                     vertical-alignment: center;
                 }
 
-                if root.selected-count == 1: TabWidget {
-                    Tab {
-                        title: @tr("General");
-                        PreferencesPage {
+                if root.selected-count == 1: VerticalLayout {
+                    spacing: 0px;
+                    HorizontalLayout {
+                        spacing: 2px;
+                        alignment: start;
+                        DetailTab { label: @tr("General"); selected: root.details-tab == 0; picked => { root.details-tab = 0; } }
+                        DetailTab { label: @tr("Options"); selected: root.details-tab == 1; picked => { root.details-tab = 1; } }
+                        DetailTab { label: @tr("Files"); selected: root.details-tab == 2; picked => { root.details-tab = 2; } }
+                        DetailTab { label: @tr("Peers"); selected: root.details-tab == 3; picked => { root.details-tab = 3; } }
+                        DetailTab { label: @tr("Trackers"); selected: root.details-tab == 4; picked => { root.details-tab = 4; } }
+                    }
+                    Rectangle { height: 1px; background: Palette.border; }
+
+                    if root.details-tab == 0: PreferencesPage {
+                        vertical-stretch: 1;
                             HorizontalLayout {
                                 spacing: 8px;
                                 PreferencesSection { text: @tr("Name:"); width: 110px; }
@@ -1467,12 +1778,10 @@ export component MainWindow inherits Window {
                                 PreferencesSection { text: @tr("Comment:"); width: 110px; }
                                 PreferencesLabel { text: root.general.comment; horizontal-stretch: 1; }
                             }
-                        }
                     }
 
-                    Tab {
-                        title: @tr("Options");
-                        VerticalLayout {
+                    if root.details-tab == 1: VerticalLayout {
+                        vertical-stretch: 1;
                             PreferencesPage {
                                 HorizontalLayout {
                                     spacing: 16px;
@@ -1547,162 +1856,350 @@ export component MainWindow inherits Window {
                                 Button {
                                     text: @tr("Apply");
                                     accessible-label: @tr("Apply torrent options");
+                                    enabled: root.options-dirty;
                                     clicked => { root.apply-torrent-options(root.torrent-options()); }
                                 }
                             }
-                        }
                     }
-                    Tab {
-                        title: @tr("Files");
-                        VerticalLayout {
-                            HorizontalLayout {
-                                padding-left: 4px;
-                                padding-right: 4px;
-                                spacing: 8px;
-                                StatusText { text: @tr("Name"); horizontal-stretch: 1; }
-                                StatusText { text: @tr("Size"); width: 90px; horizontal-alignment: right; }
-                                StatusText { text: @tr("Progress"); width: 70px; horizontal-alignment: right; }
-                                StatusText { text: @tr("Download first"); width: 110px; }
-                            }
-                            ListView {
-                                for file in root.files: HorizontalLayout {
-                                    padding-left: 4px;
-                                    padding-right: 4px;
-                                    spacing: 8px;
-                                    CheckBox {
-                                        text: file.path;
-                                        accessible-label: file.path;
-                                        horizontal-stretch: 1;
-                                        // Two-way, so the model and the box agree after the box toggles itself.
-                                        checked <=> file.wanted;
-                                        toggled => { root.file-toggled(file.index, self.checked); }
-                                    }
-                                    StatusText { text: file.size; width: 90px; horizontal-alignment: right; }
-                                    StatusText { text: file.progress; width: 70px; horizontal-alignment: right; }
-                                    CheckBox {
-                                        width: 110px;
-                                        accessible-label: @tr("Download {0} first", file.path);
-                                        checked <=> file.download-first;
-                                        toggled => { root.file-first-toggled(file.index, self.checked); }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Tab {
-                        title: @tr("Peers");
-                        VerticalLayout {
-                            HorizontalLayout {
-                                padding-left: 4px;
-                                padding-right: 4px;
-                                spacing: 8px;
-                                StatusText { text: @tr("Address"); width: 180px; }
-                                StatusText { text: @tr("Client"); horizontal-stretch: 1; }
-                                StatusText { text: @tr("Connection"); width: 80px; }
-                                StatusText { text: @tr("Downloaded"); width: 90px; horizontal-alignment: right; }
-                                StatusText { text: @tr("Uploaded"); width: 90px; horizontal-alignment: right; }
-                            }
-                            ListView {
-                                for peer in root.peers: Rectangle {
-                                    height: root.row-height;
-                                    accessible-role: list-item;
-                                    accessible-label: peer.address;
 
+                    if root.details-tab == 2: VerticalLayout {
+                        vertical-stretch: 1;
+                        files-scroll := ScrollView {
+                            property <length> total-w: 30px + root.file-col-name + root.file-col-size + root.file-col-progress + root.file-col-priority + root.file-col-first;
+                            content-width: max(self.visible-width, self.total-w);
+                            content-height: self.visible-height;
+                            vertical-scrollbar-policy: always-off;
+
+                            VerticalLayout {
+                                width: max(files-scroll.visible-width, files-scroll.total-w);
+                                height: files-scroll.visible-height;
+                                Rectangle {
+                                    height: root.row-height;
+                                    background: Palette.alternate-background;
                                     HorizontalLayout {
-                                        padding-left: 4px;
-                                        padding-right: 4px;
-                                        spacing: 8px;
-                                        StatusText { text: peer.address; width: 180px; }
-                                        StatusText { text: peer.client; horizontal-stretch: 1; overflow: elide; }
-                                        StatusText { text: peer.transport; width: 80px; }
-                                        StatusText { text: peer.downloaded; width: 90px; horizontal-alignment: right; }
-                                        StatusText { text: peer.uploaded; width: 90px; horizontal-alignment: right; }
+                                        spacing: 0px;
+                                        Rectangle { width: 30px; }
+                                        DetailColHeader {
+                                            text: @tr("Name");
+                                            width: root.file-col-name;
+                                            sortable: true;
+                                            sorted: root.file-sort-column == "name";
+                                            ascending: root.file-sort-ascending;
+                                            clicked => { root.file-sort-clicked("name"); }
+                                            resized(w) => { root.file-col-name = w; }
+                                        }
+                                        DetailColHeader {
+                                            text: @tr("Size");
+                                            width: root.file-col-size;
+                                            align-end: true;
+                                            sortable: true;
+                                            sorted: root.file-sort-column == "size";
+                                            ascending: root.file-sort-ascending;
+                                            clicked => { root.file-sort-clicked("size"); }
+                                            resized(w) => { root.file-col-size = w; }
+                                        }
+                                        DetailColHeader {
+                                            text: @tr("Progress");
+                                            width: root.file-col-progress;
+                                            sortable: true;
+                                            sorted: root.file-sort-column == "progress";
+                                            ascending: root.file-sort-ascending;
+                                            clicked => { root.file-sort-clicked("progress"); }
+                                            resized(w) => { root.file-col-progress = w; }
+                                        }
+                                        DetailColHeader {
+                                            text: @tr("Priority");
+                                            width: root.file-col-priority;
+                                            sortable: true;
+                                            sorted: root.file-sort-column == "priority";
+                                            ascending: root.file-sort-ascending;
+                                            clicked => { root.file-sort-clicked("priority"); }
+                                            resized(w) => { root.file-col-priority = w; }
+                                        }
+                                        DetailColHeader {
+                                            text: @tr("Download first");
+                                            width: root.file-col-first;
+                                            resized(w) => { root.file-col-first = w; }
+                                        }
                                     }
+                                    Rectangle { y: parent.height - 1px; height: 1px; background: Palette.border; }
                                 }
-                            }
-                        }
-                    }
-                    Tab {
-                        title: @tr("Trackers");
-                        VerticalLayout {
-                            HorizontalLayout {
-                                padding-left: 4px;
-                                padding-right: 4px;
-                                spacing: 8px;
-                                StatusText { text: @tr("URL"); width: 220px; }
-                                StatusText { text: @tr("Status"); horizontal-stretch: 1; }
-                                StatusText { text: @tr("Seeds"); width: 50px; horizontal-alignment: right; }
-                                StatusText { text: @tr("Leechers"); width: 60px; horizontal-alignment: right; }
-                                StatusText { text: @tr("Peers"); width: 50px; horizontal-alignment: right; }
-                                StatusText { text: @tr("Next announce"); width: 100px; horizontal-alignment: right; }
-                            }
-                            ListView {
-                                for tracker in root.trackers: Rectangle {
-                                    height: root.row-height;
-                                    accessible-role: list-item;
-                                    accessible-label: tracker.url;
-                                    accessible-value: root.tracker-status(tracker);
+                                ListView {
+                                    for file[idx] in root.files: Rectangle {
+                                        height: root.row-height;
+                                        background: file.selected ? Palette.selection-background
+                                            : (root.alternating-rows && mod(idx, 2) == 1 ? Palette.alternate-background : transparent);
+                                        accessible-role: list-item;
+                                        accessible-label: file.path;
+                                        accessible-item-selected: file.selected;
 
-                                    ContextMenuArea {
-                                        Menu {
-                                            MenuItem {
-                                                title: @tr("Update Tracker");
-                                                activated => { root.reannounce-requested(tracker.url); }
+                                        file-menu := ContextMenuArea {
+                                            enabled: false;
+                                            Menu {
+                                                MenuItem {
+                                                    title: @tr("Download (Mark)");
+                                                    activated => { root.files-wanted-requested(true); }
+                                                }
+                                                MenuItem {
+                                                    title: @tr("Skip (Unmark)");
+                                                    activated => { root.files-wanted-requested(false); }
+                                                }
+                                                MenuSeparator {}
+                                                MenuItem {
+                                                    title: @tr("Priority: High (+10)");
+                                                    activated => { root.files-priority-requested(10); }
+                                                }
+                                                MenuItem {
+                                                    title: @tr("Priority: Normal (0)");
+                                                    activated => { root.files-priority-requested(0); }
+                                                }
+                                                MenuItem {
+                                                    title: @tr("Priority: Low (-10)");
+                                                    activated => { root.files-priority-requested(-10); }
+                                                }
+                                                MenuItem {
+                                                    title: @tr("Increase Priority (+1)");
+                                                    activated => { root.files-priority-delta-requested(1); }
+                                                }
+                                                MenuItem {
+                                                    title: @tr("Decrease Priority (-1)");
+                                                    activated => { root.files-priority-delta-requested(-1); }
+                                                }
+                                                MenuItem {
+                                                    title: @tr("Auto Decreasing");
+                                                    activated => { root.files-auto-decreasing-requested(); }
+                                                }
                                             }
-                                            MenuItem {
-                                                title: @tr("Update All Trackers");
-                                                activated => { root.reannounce-requested(""); }
+                                        }
+
+                                        TouchArea {
+                                            pointer-event(event) => {
+                                                if event.kind == PointerEventKind.down {
+                                                    if event.button == PointerEventButton.left {
+                                                        root.file-row-clicked(file.index, event.modifiers.control, event.modifiers.shift);
+                                                    } else if event.button == PointerEventButton.right {
+                                                        if !file.selected {
+                                                            root.file-row-clicked(file.index, false, false);
+                                                        }
+                                                        file-menu.show({ x: self.mouse-x, y: self.mouse-y });
+                                                    }
+                                                }
                                             }
                                         }
 
                                         HorizontalLayout {
-                                            padding-left: 4px;
-                                            padding-right: 4px;
-                                            spacing: 8px;
-                                            StatusText { text: tracker.url; width: 220px; overflow: elide; }
-                                            StatusText { text: root.tracker-status(tracker); horizontal-stretch: 1; overflow: elide; }
-                                            StatusText { text: tracker.seeders; width: 50px; horizontal-alignment: right; }
-                                            StatusText { text: tracker.leechers; width: 60px; horizontal-alignment: right; }
-                                            StatusText { text: tracker.peers; width: 50px; horizontal-alignment: right; }
-                                            StatusText { text: tracker.next-announce; width: 100px; horizontal-alignment: right; }
+                                            spacing: 0px;
+                                            HorizontalLayout {
+                                                width: 30px;
+                                                alignment: center;
+                                                CheckBox {
+                                                    accessible-label: file.path;
+                                                    checked <=> file.wanted;
+                                                    toggled => { root.file-toggled(file.index, self.checked); }
+                                                }
+                                            }
+                                            StatusText {
+                                                text: file.path;
+                                                width: root.file-col-name;
+                                                color: file.selected ? Palette.selection-foreground : Palette.foreground;
+                                                overflow: elide;
+                                            }
+                                            StatusText {
+                                                text: file.size;
+                                                width: root.file-col-size;
+                                                color: file.selected ? Palette.selection-foreground : Palette.foreground;
+                                                horizontal-alignment: right;
+                                            }
+                                            HorizontalLayout {
+                                                width: root.file-col-progress;
+                                                padding-left: 6px;
+                                                padding-right: 6px;
+                                                spacing: 6px;
+                                                Rectangle {
+                                                    horizontal-stretch: 1;
+                                                    height: 10px;
+                                                    y: (parent.height - self.height) / 2;
+                                                    border-radius: 2px;
+                                                    border-width: 1px;
+                                                    border-color: Palette.border;
+                                                    background: Palette.foreground.with-alpha(0.08);
+                                                    clip: true;
+                                                    HorizontalLayout {
+                                                        spacing: 0px;
+                                                        for seg in file.pieces: Rectangle {
+                                                            horizontal-stretch: 1;
+                                                            background: seg == 2 ? Palette.accent-background
+                                                                : seg == 1 ? #e5a50a : transparent;
+                                                        }
+                                                    }
+                                                }
+                                                StatusText {
+                                                    text: file.progress;
+                                                    width: 44px;
+                                                    color: file.selected ? Palette.selection-foreground : Palette.foreground;
+                                                    horizontal-alignment: right;
+                                                }
+                                            }
+                                            StatusText {
+                                                text: file.priority;
+                                                width: root.file-col-priority;
+                                                color: file.selected ? Palette.selection-foreground : Palette.foreground;
+                                                horizontal-alignment: center;
+                                            }
+                                            HorizontalLayout {
+                                                width: root.file-col-first;
+                                                alignment: center;
+                                                CheckBox {
+                                                    accessible-label: @tr("Download {0} first", file.path);
+                                                    checked <=> file.download-first;
+                                                    toggled => { root.file-first-toggled(file.index, self.checked); }
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
-                            HorizontalLayout {
-                                padding: 4px;
-                                spacing: 8px;
-                                vertical-stretch: 0;
-                                TextEdit {
-                                    accessible-label: @tr("Tracker URLs");
-                                    placeholder-text: @tr("Enter one tracker URL per line");
-                                    text <=> root.trackers-text;
-                                    height: 64px;
-                                    wrap: no-wrap;
-                                    horizontal-stretch: 1;
-                                }
-                                VerticalLayout {
-                                    alignment: start;
-                                    spacing: 4px;
+                        }
+                    }
+
+                    if root.details-tab == 3: VerticalLayout {
+                        vertical-stretch: 1;
+                        peers-scroll := ScrollView {
+                            property <length> total-w: root.peer-col-addr + root.peer-col-client + root.peer-col-conn + root.peer-col-down + root.peer-col-up;
+                            content-width: max(self.visible-width, self.total-w);
+                            content-height: self.visible-height;
+                            vertical-scrollbar-policy: always-off;
+
+                            VerticalLayout {
+                                width: max(peers-scroll.visible-width, peers-scroll.total-w);
+                                height: peers-scroll.visible-height;
+                                Rectangle {
+                                    height: root.row-height;
+                                    background: Palette.alternate-background;
                                     HorizontalLayout {
-                                        spacing: 4px;
-                                        Button {
-                                            text: @tr("Apply");
-                                            accessible-label: @tr("Apply trackers");
-                                            clicked => { root.trackers-error = root.apply-trackers(root.trackers-text); }
-                                        }
-                                        Button {
-                                            text: @tr("Update All");
-                                            accessible-label: @tr("Update all trackers");
-                                            clicked => { root.reannounce-requested(""); }
+                                        spacing: 0px;
+                                        DetailColHeader { text: @tr("Address"); width: root.peer-col-addr; resized(w) => { root.peer-col-addr = w; } }
+                                        DetailColHeader { text: @tr("Client"); width: root.peer-col-client; resized(w) => { root.peer-col-client = w; } }
+                                        DetailColHeader { text: @tr("Connection"); width: root.peer-col-conn; resized(w) => { root.peer-col-conn = w; } }
+                                        DetailColHeader { text: @tr("Downloaded"); width: root.peer-col-down; align-end: true; resized(w) => { root.peer-col-down = w; } }
+                                        DetailColHeader { text: @tr("Uploaded"); width: root.peer-col-up; align-end: true; resized(w) => { root.peer-col-up = w; } }
+                                    }
+                                    Rectangle { y: parent.height - 1px; height: 1px; background: Palette.border; }
+                                }
+                                ListView {
+                                    for peer[idx] in root.peers: Rectangle {
+                                        height: root.row-height;
+                                        background: root.alternating-rows && mod(idx, 2) == 1 ? Palette.alternate-background : transparent;
+                                        accessible-role: list-item;
+                                        accessible-label: peer.address;
+
+                                        HorizontalLayout {
+                                            spacing: 0px;
+                                            StatusText { text: peer.address; width: root.peer-col-addr; overflow: elide; }
+                                            StatusText { text: peer.client; width: root.peer-col-client; overflow: elide; }
+                                            StatusText { text: peer.transport; width: root.peer-col-conn; overflow: elide; }
+                                            StatusText { text: peer.downloaded; width: root.peer-col-down; horizontal-alignment: right; }
+                                            StatusText { text: peer.uploaded; width: root.peer-col-up; horizontal-alignment: right; }
                                         }
                                     }
-                                    if root.trackers-error != "": PreferencesLabel {
-                                        text: root.trackers-error;
-                                        accessible-label: @tr("Trackers error");
-                                        accessible-value: self.text;
-                                        width: 160px;
+                                }
+                            }
+                        }
+                    }
+
+                    if root.details-tab == 4: VerticalLayout {
+                        vertical-stretch: 1;
+                        trackers-scroll := ScrollView {
+                            vertical-stretch: 1;
+                            property <length> total-w: root.tracker-col-url + root.tracker-col-status + root.tracker-col-seeds + root.tracker-col-leechers + root.tracker-col-peers + root.tracker-col-next;
+                            content-width: max(self.visible-width, self.total-w);
+                            content-height: self.visible-height;
+                            vertical-scrollbar-policy: always-off;
+
+                            VerticalLayout {
+                                width: max(trackers-scroll.visible-width, trackers-scroll.total-w);
+                                height: trackers-scroll.visible-height;
+                                Rectangle {
+                                    height: root.row-height;
+                                    background: Palette.alternate-background;
+                                    HorizontalLayout {
+                                        spacing: 0px;
+                                        DetailColHeader { text: @tr("URL"); width: root.tracker-col-url; resized(w) => { root.tracker-col-url = w; } }
+                                        DetailColHeader { text: @tr("Status"); width: root.tracker-col-status; resized(w) => { root.tracker-col-status = w; } }
+                                        DetailColHeader { text: @tr("Seeds"); width: root.tracker-col-seeds; align-end: true; resized(w) => { root.tracker-col-seeds = w; } }
+                                        DetailColHeader { text: @tr("Leechers"); width: root.tracker-col-leechers; align-end: true; resized(w) => { root.tracker-col-leechers = w; } }
+                                        DetailColHeader { text: @tr("Peers"); width: root.tracker-col-peers; align-end: true; resized(w) => { root.tracker-col-peers = w; } }
+                                        DetailColHeader { text: @tr("Next announce"); width: root.tracker-col-next; align-end: true; resized(w) => { root.tracker-col-next = w; } }
                                     }
+                                    Rectangle { y: parent.height - 1px; height: 1px; background: Palette.border; }
+                                }
+                                ListView {
+                                    for tracker[idx] in root.trackers: Rectangle {
+                                        height: root.row-height;
+                                        background: root.alternating-rows && mod(idx, 2) == 1 ? Palette.alternate-background : transparent;
+                                        accessible-role: list-item;
+                                        accessible-label: tracker.url;
+                                        accessible-value: root.tracker-status(tracker);
+
+                                        ContextMenuArea {
+                                            Menu {
+                                                MenuItem {
+                                                    title: @tr("Update Tracker");
+                                                    activated => { root.reannounce-requested(tracker.url); }
+                                                }
+                                                MenuItem {
+                                                    title: @tr("Update All Trackers");
+                                                    activated => { root.reannounce-requested(""); }
+                                                }
+                                            }
+
+                                            HorizontalLayout {
+                                                spacing: 0px;
+                                                StatusText { text: tracker.url; width: root.tracker-col-url; overflow: elide; }
+                                                StatusText { text: root.tracker-status(tracker); width: root.tracker-col-status; overflow: elide; }
+                                                StatusText { text: tracker.seeders; width: root.tracker-col-seeds; horizontal-alignment: right; }
+                                                StatusText { text: tracker.leechers; width: root.tracker-col-leechers; horizontal-alignment: right; }
+                                                StatusText { text: tracker.peers; width: root.tracker-col-peers; horizontal-alignment: right; }
+                                                StatusText { text: tracker.next-announce; width: root.tracker-col-next; horizontal-alignment: right; }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            padding: 4px;
+                            spacing: 8px;
+                            vertical-stretch: 0;
+                            TextEdit {
+                                accessible-label: @tr("Tracker URLs");
+                                placeholder-text: @tr("Enter one tracker URL per line");
+                                text <=> root.trackers-text;
+                                height: 64px;
+                                wrap: no-wrap;
+                                horizontal-stretch: 1;
+                            }
+                            VerticalLayout {
+                                alignment: start;
+                                spacing: 4px;
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    Button {
+                                        text: @tr("Apply");
+                                        accessible-label: @tr("Apply trackers");
+                                        clicked => { root.trackers-error = root.apply-trackers(root.trackers-text); }
+                                    }
+                                    Button {
+                                        text: @tr("Update All");
+                                        accessible-label: @tr("Update all trackers");
+                                        clicked => { root.reannounce-requested(""); }
+                                    }
+                                }
+                                if root.trackers-error != "": PreferencesLabel {
+                                    text: root.trackers-error;
+                                    accessible-label: @tr("Trackers error");
+                                    accessible-value: self.text;
+                                    width: 160px;
                                 }
                             }
                         }

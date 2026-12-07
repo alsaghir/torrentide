@@ -1,7 +1,7 @@
 //! Adapts the column registry and torrent snapshots to the Slint table.
 
 use std::cell::{Cell as ValueCell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak as RcWeak};
@@ -19,8 +19,9 @@ use slint::{EventLoopError, Model, PlatformError, VecModel};
 use tokio::sync::oneshot;
 use tokio::sync::watch;
 use torrentide_core::{
-    self, Behaviour, ColorScheme, ColumnLayout, Magnet, PeerAddr, SortDirection, Table, TableSort,
-    Torrent, TorrentDetails, TorrentId, TorrentOverrides, Url, WidgetStyle, WindowGeometry,
+    self, Behaviour, ColorScheme, ColumnLayout, Density, Magnet, PeerAddr, SortDirection, Table,
+    TableSort, Torrent, TorrentDetails, TorrentId, TorrentOverrides, Url, WidgetStyle,
+    WindowGeometry,
 };
 
 use crate::columns::{self, Activity, CellValue, Column, ColumnId, Rate, Sort, TableLayout};
@@ -628,6 +629,8 @@ pub struct Window {
     target: Target,
     style: ValueCell<WidgetStyle>,
     scheme: ValueCell<ColorScheme>,
+    density: ValueCell<Density>,
+    alternating_rows: ValueCell<bool>,
     registry: Vec<Column>,
     layout: RefCell<TableLayout>,
     columns: RefCell<Vec<Column>>,
@@ -639,7 +642,7 @@ pub struct Window {
     add: RefCell<Option<Rc<AddCallback>>>,
     add_magnets: RefCell<Option<Rc<MagnetsCallback>>>,
     add_peers: RefCell<Option<Rc<PeersCallback>>>,
-    peer_target: ValueCell<Option<TorrentId>>,
+    peer_targets: RefCell<Vec<TorrentId>>,
     action: RefCell<Option<Rc<ActionCallback>>>,
     rows: Rc<VecModel<Row>>,
     all_torrents: RefCell<Vec<Torrent>>,
@@ -663,6 +666,10 @@ pub struct Window {
     /// The torrent whose saved options fill the Options tab, so a refresh keeps unapplied edits.
     options_for: ValueCell<Option<TorrentId>>,
     details: RefCell<Option<Rc<details::Panel>>>,
+    last_details: RefCell<Option<TorrentDetails>>,
+    selected_files: RefCell<HashSet<usize>>,
+    file_anchor: ValueCell<Option<usize>>,
+    file_sort: ValueCell<details::FileSort>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -750,6 +757,8 @@ impl Window {
             target,
             style: ValueCell::new(style),
             scheme: ValueCell::default(),
+            density: ValueCell::default(),
+            alternating_rows: ValueCell::new(true),
             sort: ValueCell::new(layout.sort),
             registry: columns,
             layout: RefCell::new(layout),
@@ -761,7 +770,7 @@ impl Window {
             add: RefCell::default(),
             add_magnets: RefCell::default(),
             add_peers: RefCell::default(),
-            peer_target: ValueCell::default(),
+            peer_targets: RefCell::default(),
             action: RefCell::default(),
             rows: Rc::default(),
             all_torrents: RefCell::default(),
@@ -783,6 +792,10 @@ impl Window {
             details_target: ValueCell::default(),
             options_for: ValueCell::default(),
             details: RefCell::default(),
+            last_details: RefCell::default(),
+            selected_files: RefCell::default(),
+            file_anchor: ValueCell::default(),
+            file_sort: ValueCell::default(),
         });
         WINDOWS.with_borrow_mut(|windows| windows.insert(target.0, Rc::downgrade(&window)));
         window.hydrate(&*window.ui(), window.scheme.get());
@@ -810,6 +823,10 @@ impl Window {
         );
         self.render_failure(ui);
         ui.apply_scheme(scheme);
+        ui.apply_appearance(
+            crate::preferences::density_index(self.density.get()),
+            self.alternating_rows.get(),
+        );
         ui.set_remove_confirmation(self.remove_confirmation.get());
         if let Some(panel) = self.preferences.borrow().as_ref() {
             ui.set_running_preferences(&(panel.current)());
@@ -1129,6 +1146,7 @@ impl Window {
     {
         self.apply_remove_confirmation(RemoveConfirmation::from(&running.behaviour));
         self.apply_scheme(running.color_scheme);
+        self.apply_appearance(running.density, running.alternating_rows);
         self.apply_behaviour(running.behaviour.clone());
         self.preferences.replace(Some(Rc::new(Panel {
             current: Box::new(current),
@@ -1140,6 +1158,13 @@ impl Window {
     fn apply_scheme(&self, scheme: ColorScheme) {
         self.scheme.set(scheme);
         self.ui().apply_scheme(scheme);
+    }
+
+    fn apply_appearance(&self, density: Density, alternating_rows: bool) {
+        self.density.set(density);
+        self.alternating_rows.set(alternating_rows);
+        self.ui()
+            .apply_appearance(crate::preferences::density_index(density), alternating_rows);
     }
 
     fn apply_remove_confirmation(&self, confirmation: RemoveConfirmation) {
@@ -1173,7 +1198,12 @@ impl Window {
                 return;
             }
         };
-        let (style, scheme) = (preferences.style, preferences.color_scheme);
+        let (style, scheme, density, alternating_rows) = (
+            preferences.style,
+            preferences.color_scheme,
+            preferences.density,
+            preferences.alternating_rows,
+        );
         let confirmation = RemoveConfirmation::from(&preferences.behaviour);
         let behaviour = preferences.behaviour.clone();
         // Check the new window can be shown before persisting a style we might not be able to use.
@@ -1184,7 +1214,7 @@ impl Window {
                 return;
             }
         };
-        if let Err(error) = (panel.save)(preferences) {
+        if let Err(error) = (panel.save)(preferences.clone()) {
             if let Some(new) = replacement {
                 // Slint releases the provisional window's keepalive even when hiding fails.
                 let _ = new.hide();
@@ -1192,13 +1222,17 @@ impl Window {
             old.show_preferences_error(InputError::Save, error);
             return;
         }
-        old.close_preferences();
         if let Some(new) = replacement {
+            old.close_preferences();
             self.scheme.set(scheme);
             // The new settings are already saved; Slint releases the retired window's keepalive on error.
             let _ = self.replace(style, new);
+            self.apply_appearance(density, alternating_rows);
         } else {
             self.apply_scheme(scheme);
+            self.apply_appearance(density, alternating_rows);
+            old.set_running_preferences(&preferences);
+            old.mark_preferences_clean();
         }
         self.apply_remove_confirmation(confirmation);
         self.apply_behaviour(behaviour);
@@ -1260,9 +1294,17 @@ impl Window {
     }
 
     pub(super) fn capture_peer_target(&self) -> bool {
-        let target = self.details_target.get();
-        self.peer_target.set(target);
-        target.is_some()
+        let selection = self.selection.borrow();
+        let targets: Vec<TorrentId> = self
+            .shown
+            .borrow()
+            .iter()
+            .filter(|row| selection.contains(row.torrent.status.id))
+            .map(|row| row.torrent.status.id)
+            .collect();
+        let has_targets = !targets.is_empty();
+        self.peer_targets.replace(targets);
+        has_targets
     }
 
     pub(super) fn submit_peers(&self, text: &str) -> i32 {
@@ -1281,8 +1323,11 @@ impl Window {
             return -1;
         }
         let callback = self.add_peers.borrow().clone();
-        if let (Some(id), Some(callback)) = (self.peer_target.replace(None), callback) {
-            callback(id, peers);
+        let targets = self.peer_targets.take();
+        if let Some(callback) = callback {
+            for id in targets {
+                callback(id, peers.clone());
+            }
         }
         0
     }
@@ -1435,12 +1480,18 @@ impl Window {
     ///
     /// `fetch` resolves to `None` when the details cannot be read; the pane then keeps showing
     /// the last ones.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "wires every details-pane action callback in one call"
+    )]
     pub fn configure_details<F>(
         &self,
         fetch: impl Fn(TorrentId) -> F + 'static,
         set_overrides: impl Fn(TorrentId, TorrentOverrides) + 'static,
         set_file_wanted: impl Fn(TorrentId, usize, bool) + 'static,
+        set_files_wanted: impl Fn(TorrentId, Vec<(usize, bool)>) + 'static,
         set_file_download_first: impl Fn(TorrentId, usize, bool) + 'static,
+        set_file_priorities: impl Fn(TorrentId, Vec<(usize, i32)>) + 'static,
         set_trackers: impl Fn(TorrentId, Vec<Url>) + 'static,
     ) where
         F: Future<Output = Option<TorrentDetails>> + 'static,
@@ -1449,7 +1500,9 @@ impl Window {
             fetch: Box::new(move |id| Box::pin(fetch(id))),
             set_overrides: Box::new(set_overrides),
             set_file_wanted: Box::new(set_file_wanted),
+            set_files_wanted: Box::new(set_files_wanted),
             set_file_download_first: Box::new(set_file_download_first),
+            set_file_priorities: Box::new(set_file_priorities),
             set_trackers: Box::new(set_trackers),
         })));
         self.refresh_details();
@@ -1471,6 +1524,9 @@ impl Window {
     fn show_details_of(&self, target: Option<TorrentId>) {
         if self.details_target.replace(target) != target {
             self.options_for.set(None);
+            self.last_details.replace(None);
+            self.selected_files.borrow_mut().clear();
+            self.file_anchor.set(None);
             let ui = self.ui();
             ui.set_general(&GeneralInfo::default());
             ui.set_details(&[], &[], &[], false);
@@ -1509,6 +1565,7 @@ impl Window {
     }
 
     fn render_details(&self, id: TorrentId, details: &TorrentDetails) {
+        self.last_details.replace(Some(details.clone()));
         let ui = self.ui();
         let torrent = self
             .all_torrents
@@ -1518,7 +1575,11 @@ impl Window {
             .cloned();
         ui.set_general(&details::general_info(torrent.as_ref(), details));
         ui.set_details(
-            &details::file_rows(&details.files),
+            &details::file_rows(
+                &details.files,
+                &self.selected_files.borrow(),
+                self.file_sort.get(),
+            ),
             &details::peer_rows(&details.peers),
             &details::tracker_rows(&details.trackers, SystemTime::now()),
             details.private,
@@ -1527,6 +1588,23 @@ impl Window {
             ui.show_torrent_options(OptionsDraft::from(&details.overrides));
             ui.show_trackers_input(&details::trackers_text(&details.trackers));
         }
+    }
+
+    fn rerender_files(&self) {
+        let Some(details) = self.last_details.borrow().clone() else {
+            return;
+        };
+        let ui = self.ui();
+        ui.set_details(
+            &details::file_rows(
+                &details.files,
+                &self.selected_files.borrow(),
+                self.file_sort.get(),
+            ),
+            &details::peer_rows(&details.peers),
+            &details::tracker_rows(&details.trackers, SystemTime::now()),
+            details.private,
+        );
     }
 
     /// Registers a callback invoked when the user asks to open a torrent's containing folder.
@@ -1653,10 +1731,171 @@ impl Window {
         };
         match draft.validate() {
             Ok(overrides) => {
-                self.ui().set_torrent_options_error(None);
+                let ui = self.ui();
+                ui.set_torrent_options_error(None);
+                ui.mark_options_clean();
                 (panel.set_overrides)(id, overrides);
             }
             Err(error) => self.ui().set_torrent_options_error(Some(error)),
+        }
+    }
+
+    pub(super) fn file_row_clicked(&self, index: i32, mode: ClickMode) {
+        let Ok(file_index) = usize::try_from(index) else {
+            return;
+        };
+        let ordered: Vec<usize> = self
+            .last_details
+            .borrow()
+            .as_ref()
+            .map_or_default(|details| {
+                details::sorted_files(&details.files, self.file_sort.get())
+                    .into_iter()
+                    .map(|file| file.index)
+                    .collect()
+            });
+        let mut selected = self.selected_files.borrow_mut();
+        match mode {
+            ClickMode::Replace => {
+                selected.clear();
+                selected.insert(file_index);
+                self.file_anchor.set(Some(file_index));
+            }
+            ClickMode::Toggle => {
+                if !selected.remove(&file_index) {
+                    selected.insert(file_index);
+                }
+                self.file_anchor.set(Some(file_index));
+            }
+            ClickMode::Extend => {
+                selected.clear();
+                let anchor = self.file_anchor.get().unwrap_or(file_index);
+                if let (Some(a), Some(b)) = (
+                    ordered.iter().position(|&i| i == anchor),
+                    ordered.iter().position(|&i| i == file_index),
+                ) {
+                    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                    for &item in &ordered[lo..=hi] {
+                        selected.insert(item);
+                    }
+                } else {
+                    selected.insert(file_index);
+                }
+            }
+        }
+        drop(selected);
+        self.rerender_files();
+    }
+
+    pub(super) fn file_sort_clicked(&self, column: &str) {
+        let Some(column) = details::FileSortColumn::from_id(column) else {
+            return;
+        };
+        let mut sort = self.file_sort.get();
+        sort.toggle(column);
+        self.file_sort.set(sort);
+        let col_id = match sort.column {
+            details::FileSortColumn::Name => "name",
+            details::FileSortColumn::Size => "size",
+            details::FileSortColumn::Progress => "progress",
+            details::FileSortColumn::Priority => "priority",
+        };
+        self.ui()
+            .set_file_sort(col_id, sort.direction == SortDirection::Ascending);
+        self.rerender_files();
+    }
+
+    pub(super) fn files_wanted_requested(&self, wanted: bool) {
+        let Some(id) = self.details_target.get() else {
+            return;
+        };
+        let Some(panel) = self.details.borrow().clone() else {
+            return;
+        };
+        let updates: Vec<(usize, bool)> = self
+            .selected_files
+            .borrow()
+            .iter()
+            .map(|&index| (index, wanted))
+            .collect();
+        if !updates.is_empty() {
+            (panel.set_files_wanted)(id, updates);
+        }
+    }
+
+    pub(super) fn files_priority_requested(&self, priority: i32) {
+        let Some(id) = self.details_target.get() else {
+            return;
+        };
+        let Some(panel) = self.details.borrow().clone() else {
+            return;
+        };
+        let updates: Vec<(usize, i32)> = self
+            .selected_files
+            .borrow()
+            .iter()
+            .map(|&index| (index, priority))
+            .collect();
+        if !updates.is_empty() {
+            (panel.set_file_priorities)(id, updates);
+        }
+    }
+
+    pub(super) fn files_priority_delta_requested(&self, delta: i32) {
+        let Some(id) = self.details_target.get() else {
+            return;
+        };
+        let Some(panel) = self.details.borrow().clone() else {
+            return;
+        };
+        let selected = self.selected_files.borrow();
+        let updates: Vec<(usize, i32)> =
+            self.last_details
+                .borrow()
+                .as_ref()
+                .map_or_default(|details| {
+                    details
+                        .files
+                        .iter()
+                        .filter(|file| selected.contains(&file.index))
+                        .map(|file| (file.index, file.priority.saturating_add(delta)))
+                        .collect()
+                });
+        if !updates.is_empty() {
+            (panel.set_file_priorities)(id, updates);
+        }
+    }
+
+    pub(super) fn files_auto_decreasing_requested(&self) {
+        let Some(id) = self.details_target.get() else {
+            return;
+        };
+        let Some(panel) = self.details.borrow().clone() else {
+            return;
+        };
+        let selected = self.selected_files.borrow();
+        let ordered: Vec<usize> = self
+            .last_details
+            .borrow()
+            .as_ref()
+            .map_or_default(|details| {
+                details::sorted_files(&details.files, self.file_sort.get())
+                    .into_iter()
+                    .filter(|file| selected.contains(&file.index))
+                    .map(|file| file.index)
+                    .collect()
+            });
+        let count = i32::try_from(ordered.len()).unwrap_or(i32::MAX);
+        let updates: Vec<(usize, i32)> = ordered
+            .into_iter()
+            .enumerate()
+            .map(|(pos, index)| {
+                let offset = i32::try_from(pos).unwrap_or(i32::MAX);
+                (index, count.saturating_sub(offset))
+            })
+            .collect();
+        if !updates.is_empty() {
+            (panel.set_file_priorities)(id, updates);
         }
     }
 
@@ -3112,13 +3351,13 @@ mod tests {
             assert!(!driver.tray_visible().await.unwrap());
             driver.click(OPEN_PREFERENCES).await.unwrap();
             driver.toggle("Close to tray").await.unwrap();
-            driver.click("Save").await.unwrap();
+            driver.click("Apply").await.unwrap();
             assert!(driver.tray_visible().await.unwrap());
             assert!(driver.window_visible().await.unwrap());
-            // The test's preference reader returns the original unchecked defaults.
-            driver.click(OPEN_PREFERENCES).await.unwrap();
-            driver.click("Save").await.unwrap();
+            driver.toggle("Close to tray").await.unwrap();
+            driver.click("Apply").await.unwrap();
             assert!(!driver.tray_visible().await.unwrap());
+            driver.click("Close").await.unwrap();
         });
     }
 
@@ -3531,7 +3770,7 @@ mod tests {
             driver.select_tab("Connection").await.unwrap();
             for input in ["0", "65536", "no port"] {
                 driver.set_text("Listen port", input).await.unwrap();
-                driver.click("Save").await.unwrap();
+                driver.click("Apply").await.unwrap();
                 assert_eq!(
                     driver
                         .text_value("Preferences error")
@@ -3548,7 +3787,7 @@ mod tests {
             driver.set_text("Listen port", "1").await.unwrap();
             driver.select_tab("Downloads").await.unwrap();
             driver.set_text("Save folder", "  ").await.unwrap();
-            driver.click("Save").await.unwrap();
+            driver.click("Apply").await.unwrap();
             assert_eq!(
                 driver
                     .text_value("Preferences error")
@@ -3590,9 +3829,14 @@ mod tests {
             driver.choose("Colour scheme", "Dark").await.unwrap();
             driver.choose("Log level", "Trace").await.unwrap();
             assert!(driver.on_ui(|ui| ui.preferences_restart()).await.unwrap());
-            driver.click("Save").await.unwrap();
+            driver.click("Apply").await.unwrap();
             assert!(matches!(
-                driver.click("Save").await,
+                driver.click("Apply").await,
+                Err(DriveError::Disabled(_))
+            ));
+            driver.click("Close").await.unwrap();
+            assert!(matches!(
+                driver.click("Apply").await,
                 Err(DriveError::NotFound(_))
             ));
             assert_eq!(
@@ -3633,10 +3877,10 @@ mod tests {
                 if escape {
                     driver.escape().await.unwrap();
                 } else {
-                    driver.click("Cancel").await.unwrap();
+                    driver.click("Close").await.unwrap();
                 }
                 assert!(matches!(
-                    driver.click("Save").await,
+                    driver.click("Apply").await,
                     Err(DriveError::NotFound(_))
                 ));
             }
@@ -3650,7 +3894,7 @@ mod tests {
         drive_window(&window, async move {
             driver.click(OPEN_PREFERENCES).await.unwrap();
             driver.choose("Colour scheme", "Dark").await.unwrap();
-            driver.click("Save").await.unwrap();
+            driver.click("Apply").await.unwrap();
             assert_eq!(
                 driver
                     .text_value("Preferences error")
@@ -3723,7 +3967,7 @@ mod tests {
                 .set_text("Seeding time (minutes)", "90")
                 .await
                 .unwrap();
-            driver.click("Save").await.unwrap();
+            driver.click("Apply").await.unwrap();
         });
         let mut expected = preferences_fixture();
         expected.behaviour = torrentide_core::Behaviour {
@@ -3758,7 +4002,7 @@ mod tests {
                 .set_text("Download limit (KiB/s)", "4294967296")
                 .await
                 .unwrap();
-            driver.click("Save").await.unwrap();
+            driver.click("Apply").await.unwrap();
             assert_eq!(
                 driver
                     .text_value("Preferences error")
@@ -3774,7 +4018,7 @@ mod tests {
             driver.select_tab("Queue").await.unwrap();
             driver.toggle("Pause at a seeding ratio").await.unwrap();
             driver.set_text("Seeding ratio", "1.001").await.unwrap();
-            driver.click("Save").await.unwrap();
+            driver.click("Apply").await.unwrap();
             assert_eq!(
                 driver
                     .text_value("Preferences error")
@@ -3791,14 +4035,16 @@ mod tests {
                 .set_text("Download first (extensions)", "mkv tar.gz")
                 .await
                 .unwrap();
-            driver.click("Save").await.unwrap();
+            driver.click("Apply").await.unwrap();
             assert_eq!(
                 driver
                     .text_value("Preferences error")
                     .await
                     .unwrap()
                     .as_deref(),
-                Some("Enter file extensions such as mkv, separated by spaces or commas.")
+                Some(
+                    "Enter file extensions such as .mkv;.mp4, separated by semicolons, commas or spaces.",
+                )
             );
         });
     }
@@ -3821,7 +4067,7 @@ mod tests {
                 .unwrap();
             driver.select_tab("Queue").await.unwrap();
             driver.set_text("Maximum seeds", "0").await.unwrap();
-            driver.click("Save").await.unwrap();
+            driver.click("Apply").await.unwrap();
             assert_eq!(
                 driver
                     .text_value("Preferences error")
@@ -3847,7 +4093,7 @@ mod tests {
             ));
             driver.toggle("Pause at a seeding ratio").await.unwrap();
             driver.set_text("Seeding ratio", "2").await.unwrap();
-            driver.click("Save").await.unwrap();
+            driver.click("Apply").await.unwrap();
         });
         let mut expected = preferences_fixture();
         expected.queue.enabled = false;
@@ -3893,7 +4139,7 @@ mod tests {
 
             driver.click(OPEN_PREFERENCES).await.unwrap();
             driver.toggle("Confirm torrent removal").await.unwrap();
-            driver.click("Save").await.unwrap();
+            driver.click("Apply").await.unwrap();
             driver.click("Remove").await.unwrap();
             assert_eq!(calls.borrow().len(), 3);
             driver.click("Keep Files").await.unwrap();
@@ -4292,6 +4538,8 @@ mod tests {
                 done: 1024,
                 wanted: true,
                 download_first: false,
+                priority: 0,
+                piece_map: Vec::new(),
             }],
             peers: vec![torrentide_core::Peer {
                 address: "10.0.0.7:6881".parse().expect("valid socket address"),
@@ -4325,7 +4573,9 @@ mod tests {
             },
             move |id, set| overrides.borrow_mut().overrides.push((id, set)),
             move |id, index, set| wanted.borrow_mut().wanted.push((id, index, set)),
+            move |_id, _updates| {},
             move |id, index, set| first.borrow_mut().first.push((id, index, set)),
+            move |_id, _priorities| {},
             move |id, set| trackers.borrow_mut().trackers.push((id, set)),
         );
         window.show_torrents(&varied_sizes());

@@ -1,12 +1,12 @@
 //! The details pane of one torrent: its own options, files and peers.
 
-use std::{pin::Pin, str::FromStr, time::SystemTime};
+use std::{collections::HashSet, pin::Pin, str::FromStr, time::SystemTime};
 
 use slint::SharedString;
 
 use torrentide_core::{
-    DhtMode, Goal, Peer, Speed, Torrent, TorrentDetails, TorrentFile, TorrentId, TorrentOverrides,
-    Tracker, TrackerState, Transport, Url,
+    DhtMode, Goal, Peer, PieceState, SortDirection, Speed, Torrent, TorrentDetails, TorrentFile,
+    TorrentId, TorrentOverrides, Tracker, TrackerState, Transport, Url,
 };
 
 use crate::columns::{self, CellValue};
@@ -87,12 +87,16 @@ fn goal<T: FromStr>(index: i32, text: &str, error: InputError) -> Result<Goal<T>
 }
 
 pub(super) type Fetch = dyn Fn(TorrentId) -> Pin<Box<dyn Future<Output = Option<TorrentDetails>>>>;
+pub(super) type FilesWanted = dyn Fn(TorrentId, Vec<(usize, bool)>);
+pub(super) type FilePriorities = dyn Fn(TorrentId, Vec<(usize, i32)>);
 
 pub(super) struct Panel {
     pub fetch: Box<Fetch>,
     pub set_overrides: Box<dyn Fn(TorrentId, TorrentOverrides)>,
     pub set_file_wanted: Box<dyn Fn(TorrentId, usize, bool)>,
+    pub set_files_wanted: Box<FilesWanted>,
     pub set_file_download_first: Box<dyn Fn(TorrentId, usize, bool)>,
+    pub set_file_priorities: Box<FilePriorities>,
     pub set_trackers: Box<dyn Fn(TorrentId, Vec<Url>)>,
 }
 
@@ -145,10 +149,124 @@ pub(super) fn general_info(torrent: Option<&Torrent>, details: &TorrentDetails) 
     }
 }
 
-pub(super) fn file_rows(files: &[TorrentFile]) -> Vec<FileRow> {
-    files
-        .iter()
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum FileSortColumn {
+    #[default]
+    Name,
+    Size,
+    Progress,
+    Priority,
+}
+
+impl FileSortColumn {
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "name" => Some(Self::Name),
+            "size" => Some(Self::Size),
+            "progress" => Some(Self::Progress),
+            "priority" => Some(Self::Priority),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FileSort {
+    pub column: FileSortColumn,
+    pub direction: SortDirection,
+}
+
+impl Default for FileSort {
+    fn default() -> Self {
+        Self {
+            column: FileSortColumn::Name,
+            direction: SortDirection::Ascending,
+        }
+    }
+}
+
+impl FileSort {
+    pub fn toggle(&mut self, column: FileSortColumn) {
+        if self.column == column {
+            self.direction = match self.direction {
+                SortDirection::Ascending => SortDirection::Descending,
+                SortDirection::Descending => SortDirection::Ascending,
+            };
+        } else {
+            self.column = column;
+            self.direction = SortDirection::Ascending;
+        }
+    }
+}
+
+pub(super) fn priority_label(priority: i32, wanted: bool) -> String {
+    if !wanted {
+        return "Skip".into();
+    }
+    match priority {
+        0 => "Normal".into(),
+        10 => "High".into(),
+        -10 => "Low".into(),
+        n if n > 0 => format!("+{n}"),
+        n => n.to_string(),
+    }
+}
+
+pub(super) fn sorted_files(files: &[TorrentFile], sort: FileSort) -> Vec<&TorrentFile> {
+    let mut list: Vec<&TorrentFile> = files.iter().collect();
+    list.sort_by(|a, b| {
+        let ord = match sort.column {
+            FileSortColumn::Name => a
+                .path
+                .to_string_lossy()
+                .to_lowercase()
+                .cmp(&b.path.to_string_lossy().to_lowercase()),
+            FileSortColumn::Size => a.size.cmp(&b.size),
+            FileSortColumn::Progress => {
+                let pa = a
+                    .done
+                    .saturating_mul(10_000)
+                    .checked_div(a.size)
+                    .unwrap_or(10_000);
+                let pb = b
+                    .done
+                    .saturating_mul(10_000)
+                    .checked_div(b.size)
+                    .unwrap_or(10_000);
+                pa.cmp(&pb)
+            }
+            FileSortColumn::Priority => {
+                let pa = if a.wanted { a.priority } else { i32::MIN };
+                let pb = if b.wanted { b.priority } else { i32::MIN };
+                pa.cmp(&pb)
+            }
+        };
+        let ord = match sort.direction {
+            SortDirection::Ascending => ord,
+            SortDirection::Descending => ord.reverse(),
+        };
+        ord.then_with(|| a.index.cmp(&b.index))
+    });
+    list
+}
+
+pub(super) fn file_rows(
+    files: &[TorrentFile],
+    selected: &HashSet<usize>,
+    sort: FileSort,
+) -> Vec<FileRow> {
+    sorted_files(files, sort)
+        .into_iter()
         .filter_map(|file| {
+            let pieces: Vec<i32> = file
+                .piece_map
+                .iter()
+                .map(|state| match state {
+                    PieceState::Missing => 0,
+                    PieceState::Downloading => 1,
+                    PieceState::Have => 2,
+                })
+                .collect();
             Some(FileRow {
                 // A file beyond the Slint index range could not be toggled back.
                 index: i32::try_from(file.index).ok()?,
@@ -157,6 +275,9 @@ pub(super) fn file_rows(files: &[TorrentFile]) -> Vec<FileRow> {
                 progress: CellValue::progress(file.done, file.size).to_string().into(),
                 wanted: file.wanted,
                 download_first: file.download_first,
+                priority: priority_label(file.priority, file.wanted).into(),
+                selected: selected.contains(&file.index),
+                pieces,
             })
         })
         .collect()
