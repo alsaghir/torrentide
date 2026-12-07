@@ -288,12 +288,13 @@ async fn answer(
     else {
         return;
     };
+    // Record before replying so callers that await the HTTP response always see the query.
+    queries.lock().unwrap().push(query);
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     if stream.write_all(head.as_bytes()).await.is_ok() && stream.write_all(&body).await.is_ok() {
-        queries.lock().unwrap().push(query);
         announces.fetch_add(1, atomic::Ordering::Relaxed);
     }
 }

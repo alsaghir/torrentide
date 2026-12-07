@@ -113,4 +113,4 @@ multiple_crate_versions = "allow"
 # librqbit with patches not yet released upstream: branch `torrentide` of the fork, one commit per
 # patch on top of the release tag the version above names.
 [patch.crates-io]
-librqbit = { git = "https://github.com/alsaghir/rqbit", rev = "ee46bc082ed41b7fde3ff1e3598a0ea838652eac" }
+librqbit = { git = "https://github.com/alsaghir/rqbit", rev = "f3d8aad05a4f760f0077488daf527eeada33e526" }
