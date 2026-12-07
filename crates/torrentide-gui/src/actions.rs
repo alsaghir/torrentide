@@ -11,6 +11,8 @@ pub enum Action {
     Resume,
     /// Start a torrent outside the queue limits.
     ForceStart,
+    /// Re-verify local files against metadata hashes.
+    Recheck,
     /// Move the selection in the queue.
     Move(QueueMove),
     /// Remove the torrent, keeping or deleting its downloaded files.
@@ -21,16 +23,19 @@ impl Action {
     /// Returns whether this action can be requested for the given state.
     #[must_use]
     pub fn applies_to(self, state: &TorrentState) -> bool {
-        use TorrentState::{Checking, Failed, FetchingMetadata, Paused, Queued, Running};
+        use TorrentState::{Checking, Failed, FetchingMetadata, Moving, Paused, Queued, Running};
 
         // Exhaustive so that a new action or state forces a decision here. librqbit rejects
         // pausing a torrent in an error state, but resuming re-initializes it.
         match (self, state) {
+            (_, Moving)
+            | (Self::Pause, Paused | Failed(_))
+            | (Self::Resume, FetchingMetadata | Checking | Running | Queued)
+            | (Self::Recheck, FetchingMetadata | Checking) => false,
             (Self::Pause, FetchingMetadata | Checking | Running | Queued)
             | (Self::Resume, Paused | Failed(_))
+            | (Self::Recheck, Paused | Queued | Running | Failed(_))
             | (Self::ForceStart | Self::Move(_) | Self::Remove(_), _) => true,
-            (Self::Pause, Paused | Failed(_))
-            | (Self::Resume, FetchingMetadata | Checking | Running | Queued) => false,
         }
     }
 }

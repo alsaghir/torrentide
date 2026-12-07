@@ -183,9 +183,9 @@ export enum CellAlign { start, end }
 export enum CellKind { text, progress }
 export enum TableMove { up, down, home, end, page-up, page-down, all }
 
-export enum ToolbarAction { pause, resume, force-start, queue-top, queue-up, queue-down, queue-bottom, remove-keeping-files, remove-deleting-files }
+export enum ToolbarAction { pause, resume, force-start, recheck, queue-top, queue-up, queue-down, queue-bottom, remove-keeping-files, remove-deleting-files }
 
-export enum FailureKind { none, add-file, add-magnet, add-peers, pause, resume, force-start, queue-move, remove, engine-settings, torrent-options, files, file-order, trackers, open-folder }
+export enum FailureKind { none, add-file, add-magnet, add-peers, pause, resume, force-start, recheck, queue-move, remove, engine-settings, torrent-options, files, file-order, trackers, reannounce, move-data, open-folder }
 
 export struct ColumnSpec {
     id: string,
@@ -447,12 +447,14 @@ export component MainWindow inherits Window {
     callback filter-state-selected(int);
     callback filter-query-changed(string);
     callback open-folder-requested();
+    callback move-data-requested();
     callback copy-info-hash-requested();
     callback copy-magnet-requested();
     callback apply-torrent-options(TorrentOptionsDraft);
     callback file-toggled(int, bool);
     callback file-first-toggled(int, bool);
     callback apply-trackers(string) -> string;
+    callback reannounce-requested(string);
     private property <length> row-height: 24px;
     private property <bool> modal-open: magnet-dialog.is-open || preferences-dialog.is-open || confirm-removal.is-open;
 
@@ -501,6 +503,7 @@ export component MainWindow inherits Window {
         if root.failure-kind == FailureKind.pause { return @tr("Could not pause"); }
         if root.failure-kind == FailureKind.resume { return @tr("Could not resume"); }
         if root.failure-kind == FailureKind.force-start { return @tr("Could not force start"); }
+        if root.failure-kind == FailureKind.recheck { return @tr("Could not recheck"); }
         if root.failure-kind == FailureKind.queue-move { return @tr("Could not move torrents in queue"); }
         if root.failure-kind == FailureKind.remove { return @tr("Could not remove"); }
         if root.failure-kind == FailureKind.engine-settings { return @tr("Settings saved, but could not fully apply them to the torrent engine"); }
@@ -508,6 +511,8 @@ export component MainWindow inherits Window {
         if root.failure-kind == FailureKind.files { return @tr("Could not change wanted files"); }
         if root.failure-kind == FailureKind.file-order { return @tr("Could not change which files download first"); }
         if root.failure-kind == FailureKind.trackers { return @tr("Could not change trackers"); }
+        if root.failure-kind == FailureKind.reannounce { return @tr("Could not update tracker"); }
+        if root.failure-kind == FailureKind.move-data { return @tr("Could not move data files"); }
         if root.failure-kind == FailureKind.open-folder { return @tr("Could not open the folder"); }
         return "";
     }
@@ -1295,6 +1300,10 @@ export component MainWindow inherits Window {
                                 activated => { root.action-clicked(ToolbarAction.force-start); }
                             }
                             MenuItem {
+                                title: @tr("Force Recheck");
+                                activated => { root.action-clicked(ToolbarAction.recheck); }
+                            }
+                            MenuItem {
                                 title: @tr("Add peers…");
                                 enabled: root.selected-count == 1;
                                 activated => { root.open-peers(); }
@@ -1304,6 +1313,11 @@ export component MainWindow inherits Window {
                                 title: @tr("Open containing folder");
                                 enabled: root.selected-count == 1;
                                 activated => { root.open-folder-requested(); }
+                            }
+                            MenuItem {
+                                title: @tr("Move data files…");
+                                enabled: root.selected-count == 1;
+                                activated => { root.move-data-requested(); }
                             }
                             MenuItem {
                                 title: @tr("Copy info hash");
@@ -1629,16 +1643,29 @@ export component MainWindow inherits Window {
                                     accessible-label: tracker.url;
                                     accessible-value: root.tracker-status(tracker);
 
-                                    HorizontalLayout {
-                                        padding-left: 4px;
-                                        padding-right: 4px;
-                                        spacing: 8px;
-                                        StatusText { text: tracker.url; width: 220px; overflow: elide; }
-                                        StatusText { text: root.tracker-status(tracker); horizontal-stretch: 1; overflow: elide; }
-                                        StatusText { text: tracker.seeders; width: 50px; horizontal-alignment: right; }
-                                        StatusText { text: tracker.leechers; width: 60px; horizontal-alignment: right; }
-                                        StatusText { text: tracker.peers; width: 50px; horizontal-alignment: right; }
-                                        StatusText { text: tracker.next-announce; width: 100px; horizontal-alignment: right; }
+                                    ContextMenuArea {
+                                        Menu {
+                                            MenuItem {
+                                                title: @tr("Update Tracker");
+                                                activated => { root.reannounce-requested(tracker.url); }
+                                            }
+                                            MenuItem {
+                                                title: @tr("Update All Trackers");
+                                                activated => { root.reannounce-requested(""); }
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            padding-left: 4px;
+                                            padding-right: 4px;
+                                            spacing: 8px;
+                                            StatusText { text: tracker.url; width: 220px; overflow: elide; }
+                                            StatusText { text: root.tracker-status(tracker); horizontal-stretch: 1; overflow: elide; }
+                                            StatusText { text: tracker.seeders; width: 50px; horizontal-alignment: right; }
+                                            StatusText { text: tracker.leechers; width: 60px; horizontal-alignment: right; }
+                                            StatusText { text: tracker.peers; width: 50px; horizontal-alignment: right; }
+                                            StatusText { text: tracker.next-announce; width: 100px; horizontal-alignment: right; }
+                                        }
                                     }
                                 }
                             }
@@ -1657,10 +1684,18 @@ export component MainWindow inherits Window {
                                 VerticalLayout {
                                     alignment: start;
                                     spacing: 4px;
-                                    Button {
-                                        text: @tr("Apply");
-                                        accessible-label: @tr("Apply trackers");
-                                        clicked => { root.trackers-error = root.apply-trackers(root.trackers-text); }
+                                    HorizontalLayout {
+                                        spacing: 4px;
+                                        Button {
+                                            text: @tr("Apply");
+                                            accessible-label: @tr("Apply trackers");
+                                            clicked => { root.trackers-error = root.apply-trackers(root.trackers-text); }
+                                        }
+                                        Button {
+                                            text: @tr("Update All");
+                                            accessible-label: @tr("Update all trackers");
+                                            clicked => { root.reannounce-requested(""); }
+                                        }
                                     }
                                     if root.trackers-error != "": PreferencesLabel {
                                         text: root.trackers-error;

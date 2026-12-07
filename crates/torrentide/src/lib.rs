@@ -219,6 +219,7 @@ impl App {
         let notifications =
             runtime.spawn(notification::follow(finished, Arc::clone(&enabled), notify));
         let settings = Rc::new(RefCell::new(settings));
+        let pick_folder: Rc<dyn Fn() -> PickedFolder> = Rc::new(pickers.folder);
         bind_window_settings(&window, &settings, &settings_file);
         Self::configure_preferences(
             &window,
@@ -228,7 +229,7 @@ impl App {
             &runtime,
             handle.client().clone(),
             move |value| enabled.store(value, Ordering::Relaxed),
-            pickers.folder,
+            Rc::clone(&pick_folder),
         );
         bind_actions(
             &window,
@@ -238,6 +239,7 @@ impl App {
             pickers.files,
         );
         bind_details(&window, handle.client(), &runtime);
+        bind_folder_actions(&window, handle.client(), &runtime, pick_folder);
         Ok(Self {
             runtime,
             handle,
@@ -260,7 +262,7 @@ impl App {
         runtime: &Runtime,
         client: Client,
         notify_changed: impl Fn(bool) + 'static,
-        pick_folder: impl Fn() -> PickedFolder + 'static,
+        pick_folder: Rc<dyn Fn() -> PickedFolder>,
     ) {
         let running = Preferences::from(&*settings.borrow());
         let read = Rc::clone(&settings);
@@ -450,12 +452,17 @@ fn bind_details(window: &Window, client: &Client, runtime: &Runtime) {
     let files = changes.clone();
     let file_order = changes.clone();
     let peers = changes.clone();
+    let reannounce = changes.clone();
     window.on_add_peers(move |id, addresses| {
         peers.spawn(id, Failure::AddPeers, move |client| async move {
             client.add_peers(id, addresses).await.map(drop)
         });
     });
-    let open_changes = changes.clone();
+    window.on_reannounce(move |id, tracker| {
+        reannounce.spawn(id, Failure::Reannounce, move |client| async move {
+            client.reannounce(id, tracker).await
+        });
+    });
     window.configure_details(
         move |id| {
             let client = fetch_client.clone();
@@ -496,9 +503,35 @@ fn bind_details(window: &Window, client: &Client, runtime: &Runtime) {
             });
         },
     );
-    let open_client = open_changes.client;
-    let open_executor = open_changes.executor;
-    let open_notifier = open_changes.notifier;
+}
+
+fn bind_folder_actions(
+    window: &Window,
+    client: &Client,
+    runtime: &Runtime,
+    pick_folder: Rc<dyn Fn() -> PickedFolder>,
+) {
+    let move_client = client.clone();
+    let move_executor = runtime.handle().clone();
+    let move_notifier = window.notifier();
+    window.on_move_data(move |id| {
+        let picked = pick_folder();
+        let client = move_client.clone();
+        let notifier = move_notifier.clone();
+        move_executor.spawn(async move {
+            let Some(destination) = picked.await else {
+                return;
+            };
+            if let Err(error) = client.move_data(id, destination).await {
+                let error = error_chain(&error);
+                tracing::warn!(torrent = %id, %error, "could not move data files");
+                notifier.report_failure(Failure::MoveData, format!("{id}: {error}"));
+            }
+        });
+    });
+    let open_client = client.clone();
+    let open_executor = runtime.handle().clone();
+    let open_notifier = window.notifier();
     window.on_open_folder(move |id| {
         let client = open_client.clone();
         let notifier = open_notifier.clone();
@@ -647,6 +680,11 @@ async fn apply(client: Client, action: Action, ids: Vec<TorrentId>, notifier: No
                 client.force_start(id).await,
                 Failure::ForceStart,
                 "could not force start",
+            ),
+            Action::Recheck => (
+                client.recheck(id).await,
+                Failure::Recheck,
+                "could not recheck",
             ),
             Action::Move(_) => unreachable!("queue moves apply to the entire selection"),
             Action::Remove(mode) => (

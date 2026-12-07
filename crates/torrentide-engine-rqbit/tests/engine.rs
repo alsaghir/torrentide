@@ -1148,3 +1148,79 @@ async fn info_reports_save_path_and_piece_layout() {
     assert!(info.piece_length.is_some_and(|len| len > 0));
     assert!(info.piece_count.is_some_and(|count| count > 0));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reannounce_triggers_an_immediate_announce() {
+    let (engine, id, tracker, url) = running_with_tracker(TrackerReply::Peers(Vec::new())).await;
+    let listed = announced(&engine, id).await;
+    assert!(matches!(listed.state, TrackerState::Working { .. }));
+    let before = tracker.queries().len();
+
+    engine.reannounce(id, Some(&url)).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tracker.queries().len() <= before {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "reannounce did not trigger another tracker query"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    engine.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recheck_detects_corrupted_file_on_disk() {
+    let fixture = fixture().await;
+    let id = add_paused(&fixture).await.unwrap();
+    wait_for_state(&fixture.engine, id, TorrentState::Paused).await;
+    assert_eq!(
+        status(&fixture.engine, id).unwrap().done,
+        fixture.payload_size
+    );
+
+    let file = fixture.dir.path().join(PAYLOAD_NAME);
+    let mut bytes = fs::read(&file).unwrap();
+    bytes[0] ^= 0xff;
+    fs::write(&file, bytes).unwrap();
+
+    fixture.engine.recheck(id).await.unwrap();
+    wait_for_state(&fixture.engine, id, TorrentState::Paused).await;
+    assert!(
+        status(&fixture.engine, id).unwrap().done < fixture.payload_size,
+        "recheck should detect the corrupted piece"
+    );
+    fixture.engine.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn move_data_relocates_files_updates_save_path_and_preserves_running_state() {
+    let fixture = fixture().await;
+    let id = fixture
+        .engine
+        .add(
+            AddSource::TorrentFile(fixture.torrent_file.clone()),
+            AddOptions {
+                save_path: fixture.dir.path().to_owned(),
+                start_mode: StartMode::Running,
+            },
+        )
+        .await
+        .unwrap();
+    wait_for_state(&fixture.engine, id, TorrentState::Running).await;
+    let target = tempfile::tempdir().unwrap();
+
+    fixture.engine.move_data(id, target.path()).await.unwrap();
+    wait_for_state(&fixture.engine, id, TorrentState::Running).await;
+
+    assert!(!payload_exists(fixture.dir.path()));
+    assert!(payload_exists(target.path()));
+    assert_eq!(
+        fixture.engine.info(id).unwrap().save_path.as_deref(),
+        Some(target.path())
+    );
+    assert_eq!(
+        status(&fixture.engine, id).unwrap().done,
+        fixture.payload_size
+    );
+    fixture.engine.stop().await;
+}

@@ -3,7 +3,7 @@ members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MPL-2.0"
 repository = "https://github.com/alsaghir/torrentide"
@@ -113,4 +113,4 @@ multiple_crate_versions = "allow"
 # librqbit with patches not yet released upstream: branch `torrentide` of the fork, one commit per
 # patch on top of the release tag the version above names.
 [patch.crates-io]
-librqbit = { git = "https://github.com/alsaghir/rqbit", rev = "f3d8aad05a4f760f0077488daf527eeada33e526" }
+librqbit = { git = "https://github.com/alsaghir/rqbit", rev = "6e10ac9f3698336c20be59d72ab96f38dc837de6" }

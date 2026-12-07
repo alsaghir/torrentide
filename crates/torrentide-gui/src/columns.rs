@@ -95,6 +95,8 @@ pub enum Activity {
     FetchingMetadata,
     /// Verifying local data.
     Checking,
+    /// Moving downloaded files to another folder.
+    Moving,
     /// Downloading an incomplete torrent or one with unknown size.
     Downloading,
     /// Sharing a complete torrent.
@@ -115,6 +117,7 @@ impl Activity {
             // Match the familiar wording from qBittorrent's src/gui/transferlistmodel.cpp:98.
             Self::FetchingMetadata => "Downloading metadata",
             Self::Checking => "Checking",
+            Self::Moving => "Moving",
             Self::Downloading => "Downloading",
             Self::Seeding => "Seeding",
             Self::Queued => "Queued",
@@ -129,6 +132,7 @@ impl From<&TorrentStatus> for Activity {
         match status.state {
             TorrentState::FetchingMetadata => Self::FetchingMetadata,
             TorrentState::Checking => Self::Checking,
+            TorrentState::Moving => Self::Moving,
             TorrentState::Paused => Self::Paused,
             TorrentState::Queued => Self::Queued,
             TorrentState::Failed(_) => Self::Failed,

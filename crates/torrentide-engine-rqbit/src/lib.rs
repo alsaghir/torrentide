@@ -2,10 +2,10 @@
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    fmt,
+    fmt, fs, io,
     net::{Ipv6Addr, SocketAddr},
     num::NonZeroU32,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::SystemTime,
 };
@@ -831,6 +831,168 @@ impl Engine for RqbitEngine {
             comment,
         })
     }
+
+    fn reannounce(&self, id: TorrentId, tracker: Option<&Url>) -> Result<(), EngineError> {
+        let torrent = self.with_metadata(id)?;
+        torrent.shared().reannounce(tracker.cloned());
+        Ok(())
+    }
+
+    async fn recheck(&self, id: TorrentId) -> Result<(), EngineError> {
+        let session = self.session()?;
+        let torrent = self.with_metadata(id)?;
+        let saved = SavedTorrent::capture(&torrent)?;
+        let output_folder = utf8_folder(&saved.output_folder)?;
+        session
+            .delete(torrent.id().into(), false)
+            .await
+            .map_err(backend)?;
+        saved.restore(session, output_folder).await
+    }
+
+    async fn move_data(&self, id: TorrentId, destination: &Path) -> Result<(), EngineError> {
+        let session = self.session()?;
+        let torrent = self.with_metadata(id)?;
+        let saved = SavedTorrent::capture(&torrent)?;
+        if same_directory(&saved.output_folder, destination) {
+            return Ok(());
+        }
+        let dest_str = utf8_folder(destination)?;
+        let source_str = utf8_folder(&saved.output_folder)?;
+        session
+            .delete(torrent.id().into(), false)
+            .await
+            .map_err(backend)?;
+        let source = saved.output_folder.clone();
+        let dest = destination.to_path_buf();
+        let paths = saved.relative_paths.clone();
+        let moved = task::spawn_blocking(move || move_torrent_files(&source, &dest, &paths))
+            .await
+            .map_err(backend)?;
+        if let Err(error) = moved {
+            // Best-effort restore at the original folder so the torrent is not lost on I/O failure.
+            let _ = saved.restore(session, source_str).await;
+            return Err(backend(error));
+        }
+        saved.restore(session, dest_str).await
+    }
+}
+
+struct SavedTorrent {
+    torrent_bytes: Vec<u8>,
+    output_folder: PathBuf,
+    relative_paths: Vec<PathBuf>,
+    only_files: Option<Vec<usize>>,
+    trackers: Vec<String>,
+    was_paused: bool,
+    dht_enabled: bool,
+}
+
+impl SavedTorrent {
+    fn capture(torrent: &ManagedTorrent) -> Result<Self, EngineError> {
+        let (torrent_bytes, relative_paths) = torrent
+            .with_metadata(|metadata| {
+                let paths = metadata
+                    .file_infos
+                    .iter()
+                    .map(|file| file.relative_filename.clone())
+                    .collect();
+                (metadata.torrent_bytes.to_vec(), paths)
+            })
+            .map_err(backend)?;
+        Ok(Self {
+            torrent_bytes,
+            output_folder: torrent.output_folder().to_path_buf(),
+            relative_paths,
+            only_files: torrent.only_files(),
+            trackers: torrent
+                .shared()
+                .trackers()
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            was_paused: torrent.is_paused(),
+            dht_enabled: torrent.shared().is_dht_enabled(),
+        })
+    }
+
+    async fn restore(
+        self,
+        session: &Arc<Session>,
+        output_folder: String,
+    ) -> Result<(), EngineError> {
+        let options = AddTorrentOptions {
+            paused: self.was_paused,
+            output_folder: Some(output_folder),
+            overwrite: true,
+            only_files: self.only_files,
+            trackers: Some(self.trackers),
+            disable_dht: !self.dht_enabled,
+            ..AddTorrentOptions::default()
+        };
+        session
+            .add_torrent(AddTorrent::from_bytes(self.torrent_bytes), Some(options))
+            .await
+            .map_err(backend)?;
+        Ok(())
+    }
+}
+
+fn utf8_folder(path: &Path) -> Result<String, EngineError> {
+    path.to_str().map(str::to_owned).ok_or_else(|| {
+        backend(format!(
+            "librqbit needs a UTF-8 save path: {}",
+            path.display()
+        ))
+    })
+}
+
+fn same_directory(first: &Path, second: &Path) -> bool {
+    if first == second {
+        return true;
+    }
+    matches!(
+        (fs::canonicalize(first), fs::canonicalize(second)),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
+fn move_torrent_files(
+    source: &Path,
+    destination: &Path,
+    relative_paths: &[PathBuf],
+) -> io::Result<()> {
+    fs::create_dir_all(destination)?;
+    for rel in relative_paths {
+        let from = source.join(rel);
+        if !from.exists() {
+            continue;
+        }
+        let to = destination.join(rel);
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if let Err(error) = fs::rename(&from, &to) {
+            if error.kind() == io::ErrorKind::CrossesDevices {
+                fs::copy(&from, &to)?;
+                fs::remove_file(&from)?;
+            } else {
+                return Err(error);
+            }
+        }
+        // Clean up empty subdirectories strictly inside `source`, never `source` itself.
+        let mut dir = from.parent();
+        while let Some(current) = dir {
+            if current == source || !current.starts_with(source) {
+                break;
+            }
+            if fs::remove_dir(current).is_err() {
+                break;
+            }
+            dir = current.parent();
+        }
+    }
+    Ok(())
 }
 
 /// Why [`download`] failed.
@@ -874,8 +1036,6 @@ pub async fn download(
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::*;
 
     #[test]

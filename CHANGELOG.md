@@ -8,6 +8,30 @@ Before 1.0.0, any release may change settings, data or command-line behaviour.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-07
+
+### Added
+
+- Collapsible details pane with General, Options, Files, Peers, and Trackers
+  tabs.
+- Per-torrent speed limits, seeding goals, DHT toggle, file selection, and
+  download-first file ordering (including by file extension).
+- Live tracker status reporting, runtime tracker editing, manual re-announce
+  ("Update Tracker" / "Update All"), and manual peer addition (GUI and
+  `torrentide-cli`).
+- Open containing folder, Move data files (with moving state and automatic
+  resume), Force Recheck, and Copy info hash / Copy magnet link actions.
+- Search bar (`Ctrl+F`) and collapsible state filter sidebar with live counts.
+- Optional `ETA`, `Seeds`, `Peers`, and `Added On` columns with horizontal
+  table scrolling.
+- Send `event=stopped` to trackers on pause, remove, and shutdown for clean
+  private-tracker sessions.
+
+### Fixed
+
+- Report previously announced trackers as `Stopped` when a torrent is paused
+  instead of leaving stale `Working` status.
+
 ## [0.1.0] - 2026-12-01
 
 ### Added
@@ -29,5 +53,6 @@ Before 1.0.0, any release may change settings, data or command-line behaviour.
   and resume torrents in a running instance.
 - Nix package with a desktop entry, icon and magnet link handler.
 
-[Unreleased]: https://github.com/alsaghir/torrentide/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/alsaghir/torrentide/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/alsaghir/torrentide/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/alsaghir/torrentide/releases/tag/v0.1.0

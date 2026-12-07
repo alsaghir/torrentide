@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
+    path::PathBuf,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -108,6 +109,20 @@ enum Request {
     SetTrackers {
         id: TorrentId,
         trackers: Vec<Url>,
+        reply: Reply<()>,
+    },
+    Reannounce {
+        id: TorrentId,
+        tracker: Option<Url>,
+        reply: Reply<()>,
+    },
+    Recheck {
+        id: TorrentId,
+        reply: Reply<()>,
+    },
+    MoveData {
+        id: TorrentId,
+        destination: PathBuf,
         reply: Reply<()>,
     },
     AddPeers {
@@ -616,6 +631,43 @@ impl Client {
         .await
     }
 
+    /// Wakes the announcer for `tracker`, or every tracker if `None`, to announce now.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Engine`] with the engine's error, unchanged.
+    /// [`ClientError::Stopped`] if the actor has stopped without answering.
+    pub async fn reannounce(&self, id: TorrentId, tracker: Option<Url>) -> Result<(), ClientError> {
+        self.request(|reply| Request::Reannounce { id, tracker, reply })
+            .await
+    }
+
+    /// Re-verifies every piece of a torrent's local files against its metadata hashes.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Engine`] with the engine's error, unchanged.
+    /// [`ClientError::Stopped`] if the actor has stopped without answering.
+    pub async fn recheck(&self, id: TorrentId) -> Result<(), ClientError> {
+        self.request(|reply| Request::Recheck { id, reply }).await
+    }
+
+    /// Moves a torrent's downloaded files to `destination`, stopping it while files move and
+    /// resuming it afterward if it was running.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Engine`] with the engine's error, unchanged.
+    /// [`ClientError::Stopped`] if the actor has stopped without answering.
+    pub async fn move_data(&self, id: TorrentId, destination: PathBuf) -> Result<(), ClientError> {
+        self.request(|reply| Request::MoveData {
+            id,
+            destination,
+            reply,
+        })
+        .await
+    }
+
     /// Queues manual endpoints for a live torrent and returns how many were new.
     ///
     /// # Errors
@@ -696,22 +748,8 @@ impl<E: Engine> Actor<E> {
                 options,
                 reply,
             } => {
-                let options = match options {
-                    AddSelection::Explicit(options) => options,
-                    AddSelection::Defaults(start_mode) => {
-                        let defaults = AddOptions::from(&self.settings.downloads);
-                        AddOptions {
-                            start_mode: start_mode.unwrap_or(defaults.start_mode),
-                            ..defaults
-                        }
-                    }
-                };
-                let result = add(&self.engine, &mut self.database, source, options).await;
-                if let Ok(id) = result {
-                    self.new_torrents.insert(id);
-                }
-                let refreshed = self.refresh(snapshot).await;
-                respond(reply, result, refreshed);
+                let result = self.add_torrent(source, options).await;
+                respond(reply, result, self.refresh(snapshot).await);
                 return;
             }
             Request::Intent { id, intent, reply } => (reply, self.set_intent(id, intent).await),
@@ -780,6 +818,21 @@ impl<E: Engine> Actor<E> {
                     .await
                     .map_err(Into::into),
             ),
+            Request::Reannounce { id, tracker, reply } => {
+                // Waking an announcer changes nothing immediately; the caller may have stopped waiting.
+                let _ = reply.send(
+                    self.engine
+                        .reannounce(id, tracker.as_ref())
+                        .map_err(Into::into),
+                );
+                return;
+            }
+            Request::Recheck { id, reply } => (reply, self.recheck(id).await),
+            Request::MoveData {
+                id,
+                destination,
+                reply,
+            } => (reply, self.move_data(snapshot, id, &destination).await),
             Request::AddPeers { id, peers, reply } => {
                 let result = self.engine.add_peers(id, &peers).map_err(Into::into);
                 respond(reply, result, self.refresh(snapshot).await);
@@ -787,6 +840,52 @@ impl<E: Engine> Actor<E> {
             }
         };
         respond(reply, result, self.refresh(snapshot).await);
+    }
+
+    async fn recheck(&mut self, id: TorrentId) -> Result<(), ClientError> {
+        self.engine.recheck(id).await?;
+        self.applied.remove(&id);
+        Ok(())
+    }
+
+    async fn add_torrent(
+        &mut self,
+        source: AddSource,
+        options: AddSelection,
+    ) -> Result<TorrentId, ClientError> {
+        let options = match options {
+            AddSelection::Explicit(options) => options,
+            AddSelection::Defaults(start_mode) => {
+                let defaults = AddOptions::from(&self.settings.downloads);
+                AddOptions {
+                    start_mode: start_mode.unwrap_or(defaults.start_mode),
+                    ..defaults
+                }
+            }
+        };
+        let result = add(&self.engine, &mut self.database, source, options).await;
+        if let Ok(id) = result {
+            self.new_torrents.insert(id);
+        }
+        result
+    }
+
+    async fn move_data(
+        &mut self,
+        snapshot: &watch::Sender<Vec<Torrent>>,
+        id: TorrentId,
+        destination: &std::path::Path,
+    ) -> Result<(), ClientError> {
+        snapshot.send_modify(|torrents| {
+            if let Some(torrent) = torrents.iter_mut().find(|t| t.status.id == id) {
+                torrent.status.state = TorrentState::Moving;
+                torrent.status.download_rate = 0;
+                torrent.status.upload_rate = 0;
+            }
+        });
+        self.engine.move_data(id, destination).await?;
+        self.applied.remove(&id);
+        Ok(())
     }
 
     fn status(&self, id: TorrentId) -> Option<TorrentStatus> {

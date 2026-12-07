@@ -107,6 +107,8 @@ pub enum Failure {
     Resume,
     /// Force starting a torrent failed.
     ForceStart,
+    /// Re-verifying a torrent's local files failed.
+    Recheck,
     /// Moving a selection in the queue failed.
     QueueMove,
     /// Removing a torrent failed.
@@ -121,6 +123,10 @@ pub enum Failure {
     FileOrder,
     /// Changing a torrent's trackers failed.
     Trackers,
+    /// Manually announcing to a tracker failed.
+    Reannounce,
+    /// Moving a torrent's downloaded files failed.
+    MoveData,
     /// Opening a torrent's containing folder failed.
     OpenFolder,
 }
@@ -610,6 +616,8 @@ fn find_labelled(component: &dyn Ui, role: AccessibleRole, label: &str) -> Optio
 }
 
 type OpenFolderCallback = dyn Fn(TorrentId);
+type MoveDataCallback = dyn Fn(TorrentId);
+type ReannounceCallback = dyn Fn(TorrentId, Option<Url>);
 
 /// Displays torrent snapshots in a single-threaded Slint window.
 pub struct Window {
@@ -638,6 +646,8 @@ pub struct Window {
     filter: RefCell<Filter>,
     sidebar_visible: ValueCell<bool>,
     open_folder: RefCell<Option<Rc<OpenFolderCallback>>>,
+    move_data: RefCell<Option<Rc<MoveDataCallback>>>,
+    reannounce: RefCell<Option<Rc<ReannounceCallback>>>,
     shown: RefCell<Vec<ShownRow>>,
     selection: RefCell<Selection>,
     snapshots: RefCell<Option<watch::Receiver<Vec<Torrent>>>>,
@@ -758,6 +768,8 @@ impl Window {
             filter: RefCell::default(),
             sidebar_visible: ValueCell::new(false),
             open_folder: RefCell::default(),
+            move_data: RefCell::default(),
+            reannounce: RefCell::default(),
             shown: RefCell::default(),
             selection: RefCell::default(),
             snapshots: RefCell::default(),
@@ -1529,6 +1541,44 @@ impl Window {
         let callback = self.open_folder.borrow().clone();
         if let Some(callback) = callback {
             callback(id);
+        }
+    }
+
+    /// Registers a callback invoked when the user asks to move a torrent's data files.
+    pub fn on_move_data(&self, callback: impl Fn(TorrentId) + 'static) {
+        self.move_data.replace(Some(Rc::new(callback)));
+    }
+
+    pub(super) fn move_data_requested(&self) {
+        let Some(id) = self.details_target.get() else {
+            return;
+        };
+        let callback = self.move_data.borrow().clone();
+        if let Some(callback) = callback {
+            callback(id);
+        }
+    }
+
+    /// Registers a callback invoked when the user asks to re-announce one or all trackers.
+    pub fn on_reannounce(&self, callback: impl Fn(TorrentId, Option<Url>) + 'static) {
+        self.reannounce.replace(Some(Rc::new(callback)));
+    }
+
+    pub(super) fn reannounce_requested(&self, url: &str) {
+        let Some(id) = self.details_target.get() else {
+            return;
+        };
+        let tracker = if url.is_empty() {
+            None
+        } else {
+            match url.parse() {
+                Ok(parsed) => Some(parsed),
+                Err(_) => return,
+            }
+        };
+        let callback = self.reannounce.borrow().clone();
+        if let Some(callback) = callback {
+            callback(id, tracker);
         }
     }
 

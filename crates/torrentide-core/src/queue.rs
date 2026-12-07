@@ -33,11 +33,11 @@ pub(crate) enum Kind {
 
 impl From<&crate::TorrentStatus> for Kind {
     fn from(status: &crate::TorrentStatus) -> Self {
-        use crate::TorrentState::{Checking, Failed, FetchingMetadata};
+        use crate::TorrentState::{Checking, Failed, FetchingMetadata, Moving};
 
         match status.state {
             Failed(_) => Self::Failed,
-            FetchingMetadata | Checking => Self::Download,
+            FetchingMetadata | Checking | Moving => Self::Download,
             _ if status.size > 0 && status.done >= status.size => Self::Seed,
             _ => Self::Download,
         }

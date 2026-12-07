@@ -169,6 +169,8 @@ pub enum TorrentState {
     FetchingMetadata,
     /// Verifying the files already on disk.
     Checking,
+    /// Moving downloaded files to a new folder.
+    Moving,
     /// Not contacting peers until resumed.
     Paused,
     /// Waiting for a queue slot, set by the client and never by an engine.
@@ -186,6 +188,7 @@ impl TorrentState {
         match self {
             Self::FetchingMetadata => "fetching metadata".into(),
             Self::Checking => "checking".into(),
+            Self::Moving => "moving".into(),
             Self::Paused => "paused".into(),
             Self::Queued => "queued".into(),
             Self::Running => "running".into(),
@@ -555,6 +558,43 @@ pub trait Engine: Send + Sync + 'static {
     /// [`EngineError::UnknownTorrent`] if the engine does not have the torrent.
     fn info(&self, _id: TorrentId) -> Result<TorrentInfo, EngineError> {
         Ok(TorrentInfo::default())
+    }
+
+    /// Wakes the announcer for `tracker`, or every tracker if `None`, to announce now.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::UnknownTorrent`] if the engine does not have the torrent;
+    /// [`EngineError::MetadataPending`] until it has its metadata.
+    fn reannounce(&self, _id: TorrentId, _tracker: Option<&Url>) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    /// Re-verifies every piece of a torrent's local files against its metadata hashes.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::UnknownTorrent`] if the engine does not have the torrent;
+    /// [`EngineError::MetadataPending`] until it has its metadata;
+    /// [`EngineError::Backend`] if verification cannot be started.
+    fn recheck(&self, _id: TorrentId) -> impl Future<Output = Result<(), EngineError>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Moves a torrent's downloaded files to `destination`, stopping it while files move and
+    /// resuming it afterward if it was running.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::UnknownTorrent`] if the engine does not have the torrent;
+    /// [`EngineError::MetadataPending`] until it has its metadata;
+    /// [`EngineError::Backend`] if moving files or re-registering the torrent fails.
+    fn move_data(
+        &self,
+        _id: TorrentId,
+        _destination: &std::path::Path,
+    ) -> impl Future<Output = Result<(), EngineError>> + Send {
+        async { Ok(()) }
     }
 }
 

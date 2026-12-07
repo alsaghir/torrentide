@@ -78,6 +78,7 @@ fn torrent_action(action: ToolbarAction) -> Action {
         ToolbarAction::Pause => Action::Pause,
         ToolbarAction::Resume => Action::Resume,
         ToolbarAction::ForceStart => Action::ForceStart,
+        ToolbarAction::Recheck => Action::Recheck,
         ToolbarAction::QueueTop => Action::Move(QueueMove::Top),
         ToolbarAction::QueueUp => Action::Move(QueueMove::Up),
         ToolbarAction::QueueDown => Action::Move(QueueMove::Down),
@@ -341,6 +342,7 @@ impl Ui for Binding {
                 Failure::Pause => FailureKind::Pause,
                 Failure::Resume => FailureKind::Resume,
                 Failure::ForceStart => FailureKind::ForceStart,
+                Failure::Recheck => FailureKind::Recheck,
                 Failure::QueueMove => FailureKind::QueueMove,
                 Failure::Remove => FailureKind::Remove,
                 Failure::EngineSettings => FailureKind::EngineSettings,
@@ -348,6 +350,8 @@ impl Ui for Binding {
                 Failure::Files => FailureKind::Files,
                 Failure::FileOrder => FailureKind::FileOrder,
                 Failure::Trackers => FailureKind::Trackers,
+                Failure::Reannounce => FailureKind::Reannounce,
+                Failure::MoveData => FailureKind::MoveData,
                 Failure::OpenFolder => FailureKind::OpenFolder,
             };
             (kind, detail)
@@ -634,6 +638,18 @@ impl Binding {
         self.0.on_open_folder_requested(move || {
             if let Some(window) = target.upgrade() {
                 window.open_folder_requested();
+            }
+        });
+        let target = Weak::clone(window);
+        self.0.on_move_data_requested(move || {
+            if let Some(window) = target.upgrade() {
+                window.move_data_requested();
+            }
+        });
+        let target = Weak::clone(window);
+        self.0.on_reannounce_requested(move |url| {
+            if let Some(window) = target.upgrade() {
+                window.reannounce_requested(url.as_str());
             }
         });
         let target = Weak::clone(window);
