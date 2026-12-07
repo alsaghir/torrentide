@@ -36,6 +36,10 @@ use self::files::{
 const SESSION_DIR_NAME: &str = "engine";
 /// The DHT routing table, under [`Paths::state_dir`]: losing it only slows the next bootstrap.
 const DHT_FILE_NAME: &str = "dht.json";
+/// BEP 20 two-letter client code (`-TD<major><minor><patch>0-`).
+const CLIENT_CODE: [u8; 2] = *b"TD";
+/// Client name and version sent in HTTP `User-Agent` and LTEP `v` handshakes.
+const CLIENT_NAME: &str = concat!("Torrentide/", env!("CARGO_PKG_VERSION"));
 
 /// [`Engine`] backed by a librqbit [`Session`].
 pub struct RqbitEngine {
@@ -294,6 +298,22 @@ fn set_limits(rates: &Limits, speed: &Speed) {
     }
 }
 
+fn peer_id_for_version(major: u8, minor: u8, patch: u8) -> Id20 {
+    librqbit::generate_azereus_style(CLIENT_CODE, (major, minor, patch, 0))
+}
+
+fn native_peer_id() -> Id20 {
+    let parse = |part: &str| {
+        part.parse::<u8>()
+            .expect("Cargo package version components fit in u8")
+    };
+    peer_id_for_version(
+        parse(env!("CARGO_PKG_VERSION_MAJOR")),
+        parse(env!("CARGO_PKG_VERSION_MINOR")),
+        parse(env!("CARGO_PKG_VERSION_PATCH")),
+    )
+}
+
 /// librqbit options for `settings`; every file the session writes lives under `paths`.
 fn session_options(paths: &Paths, settings: &Settings) -> SessionOptions {
     // librqbit's defaults would put both files in rqbit's own folders, outside `paths`.
@@ -309,6 +329,7 @@ fn session_options(paths: &Paths, settings: &Settings) -> SessionOptions {
         persistence: Some(SessionPersistenceConfig::Json {
             folder: Some(paths.data_dir().join(SESSION_DIR_NAME)),
         }),
+        peer_id: Some(native_peer_id()),
         listen: Some(ListenerOptions {
             listen_addr: (Ipv6Addr::UNSPECIFIED, settings.connection.listen_port.get()).into(),
             enable_upnp_port_forwarding: settings.connection.port_forwarding,
@@ -316,6 +337,7 @@ fn session_options(paths: &Paths, settings: &Settings) -> SessionOptions {
         }),
         dht: settings.bittorrent.dht.then_some(dht),
         disable_local_service_discovery: !settings.bittorrent.lsd,
+        client_name_and_version: Some(CLIENT_NAME.to_owned()),
         ..SessionOptions::default()
     }
 }
@@ -1070,5 +1092,29 @@ mod tests {
         engine.reconfigure(&settings).await.unwrap();
         assert_eq!(engine.session().unwrap().ratelimits.get_config(), before);
         engine.stop().await;
+    }
+
+    #[test]
+    fn session_options_sets_versioned_peer_id_and_client_name() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = Paths::portable(root.path());
+        let opts_a = session_options(&paths, &settings(&paths, false));
+        let opts_b = session_options(&paths, &settings(&paths, false));
+
+        assert_eq!(opts_a.client_name_and_version.as_deref(), Some(CLIENT_NAME));
+        assert!(CLIENT_NAME.starts_with("Torrentide/"));
+
+        let id_a = opts_a.peer_id.unwrap().0;
+        let id_b = opts_b.peer_id.unwrap().0;
+        let expected_prefix = format!(
+            "-TD{}{}{}0-",
+            env!("CARGO_PKG_VERSION_MAJOR"),
+            env!("CARGO_PKG_VERSION_MINOR"),
+            env!("CARGO_PKG_VERSION_PATCH"),
+        );
+        assert_eq!(&id_a[..8], expected_prefix.as_bytes());
+        assert_eq!(&id_b[..8], expected_prefix.as_bytes());
+        assert_ne!(&id_a[8..], &id_b[8..]);
+        assert_eq!(&peer_id_for_version(1, 10, 2).0[..8], b"-TD1A20-");
     }
 }

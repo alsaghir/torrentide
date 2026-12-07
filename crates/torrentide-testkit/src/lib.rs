@@ -175,6 +175,7 @@ pub struct HttpTracker {
     url: String,
     announces: Arc<AtomicUsize>,
     queries: Arc<Mutex<Vec<String>>>,
+    requests: Arc<Mutex<Vec<String>>>,
     task: JoinHandle<()>,
 }
 
@@ -195,8 +196,10 @@ impl HttpTracker {
         let body: Arc<[u8]> = bencode_reply(&reply).into();
         let announces = Arc::new(AtomicUsize::new(0));
         let queries = Arc::new(Mutex::new(Vec::new()));
+        let requests = Arc::new(Mutex::new(Vec::new()));
         let counter = Arc::clone(&announces);
         let recorded = Arc::clone(&queries);
+        let raw_requests = Arc::clone(&requests);
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 tokio::spawn(answer(
@@ -204,6 +207,7 @@ impl HttpTracker {
                     Arc::clone(&body),
                     Arc::clone(&counter),
                     Arc::clone(&recorded),
+                    Arc::clone(&raw_requests),
                 ));
             }
         });
@@ -211,6 +215,7 @@ impl HttpTracker {
             url,
             announces,
             queries,
+            requests,
             task,
         }
     }
@@ -235,6 +240,16 @@ impl HttpTracker {
     #[must_use]
     pub fn queries(&self) -> Vec<String> {
         self.queries.lock().unwrap().clone()
+    }
+
+    /// The raw HTTP head (request line and headers) of every announce answered so far.
+    ///
+    /// # Panics
+    ///
+    /// If the internal recording mutex was poisoned.
+    #[must_use]
+    pub fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
     }
 }
 
@@ -271,6 +286,7 @@ async fn answer(
     body: Arc<[u8]>,
     announces: Arc<AtomicUsize>,
     queries: Arc<Mutex<Vec<String>>>,
+    requests: Arc<Mutex<Vec<String>>>,
 ) {
     let mut request = Vec::new();
     let mut buffer = [0; 1024];
@@ -288,8 +304,10 @@ async fn answer(
     else {
         return;
     };
+    let raw = String::from_utf8_lossy(&request).into_owned();
     // Record before replying so callers that await the HTTP response always see the query.
     queries.lock().unwrap().push(query);
+    requests.lock().unwrap().push(raw);
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()

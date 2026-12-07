@@ -1267,3 +1267,48 @@ async fn multi_file_torrent_creates_named_subfolder_and_reports_piece_map() {
     assert!(files.iter().all(|file| !file.piece_map.is_empty()));
     engine.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn started_session_announces_native_peer_id_and_user_agent() {
+    let (root, paths, mut settings) = test_setup();
+    settings.connection.listen_port = reserved_port().1;
+    let engine = RqbitEngine::start(&paths, &settings).await.unwrap();
+    let (_, torrent) = payload_torrent(root.path()).await;
+    let id = add_in(
+        &engine,
+        &torrent,
+        &settings.downloads.dir,
+        StartMode::Running,
+    )
+    .await;
+    let tracker = HttpTracker::start(TrackerReply::Peers(Vec::new())).await;
+    let url = Url::parse(tracker.url()).unwrap();
+    engine
+        .set_trackers(id, std::slice::from_ref(&url))
+        .await
+        .unwrap();
+
+    let request = wait_until("the tracker receives an announce", || {
+        tracker.requests().into_iter().next()
+    })
+    .await;
+
+    let expected_peer_prefix = format!(
+        "peer_id=-TD{}{}{}0-",
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH"),
+    );
+    assert!(
+        request.contains(&expected_peer_prefix),
+        "expected {expected_peer_prefix} in announce request:\n{request}"
+    );
+    let expected_ua = format!("user-agent: torrentide/{}", env!("CARGO_PKG_VERSION"));
+    assert!(
+        request
+            .lines()
+            .any(|line| line.to_ascii_lowercase() == expected_ua),
+        "expected `{expected_ua}` header in announce request:\n{request}"
+    );
+    engine.stop().await;
+}
