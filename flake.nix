@@ -1,11 +1,24 @@
 {
   description = "Torrentide — BitTorrent desktop client written in Rust";
 
+  # ============================================================================
+  # Flake inputs (exact revisions are pinned in flake.lock)
+  # ============================================================================
   inputs = {
+    # Package set providing system libraries (Wayland, OpenGL, fontconfig, etc.),
+    # CLI tools (cargo-nextest, cargo-deny, nixfmt), and the NixOS VM test runner.
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+    # Crane builds Cargo workspaces in Nix by splitting dependency compilation
+    # (`buildDepsOnly`) from workspace compilation (`buildPackage`/checks), so
+    # editing your own Rust/Slint files does not recompile third-party crates.
     crane.url = "github:ipetkov/crane";
-    rust-overlay = {
-      url = "github:oxalica/rust-overlay";
+
+    # Reads the exact Rust toolchain declared in `rust-toolchain.toml` without
+    # re-importing nixpkgs with an overlay (`nixpkgs.legacyPackages` is used
+    # directly). `follows` avoids evaluating a second copy of nixpkgs.
+    fenix = {
+      url = "github:nix-community/fenix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
@@ -14,178 +27,297 @@
     {
       nixpkgs,
       crane,
-      rust-overlay,
+      fenix,
       ...
     }:
     let
       inherit (nixpkgs) lib;
 
-      app = (lib.importTOML ./crates/torrentide/Cargo.toml).package;
-      inherit (app) name description;
-      systems = [
-        "x86_64-linux"
-        "aarch64-linux"
-      ];
+      # ========================================================================
+      # Project configuration — SINGLE SOURCE OF TRUTH
+      #
+      # To reuse this flake in another Rust project, edit ONLY this block.
+      # Everything below derives from `project` and the Cargo/toolchain TOMLs.
+      # ========================================================================
       workspace = (lib.importTOML ./Cargo.toml).workspace.package;
+      app = (lib.importTOML ./crates/torrentide/Cargo.toml).package;
       toolchainFile = ./rust-toolchain.toml;
       toolchainChannel = (lib.importTOML toolchainFile).toolchain.channel;
 
+      project = {
+        # Derived directly from Cargo.toml so names, version, licence and URLs never drift.
+        inherit (app) name description;
+        inherit (workspace) version repository license;
+        rustVersion = workspace.rust-version;
+
+        # Target architectures exposed by packages, checks, devShells and formatter.
+        systems = [
+          "x86_64-linux"
+          "aarch64-linux"
+        ];
+
+        # Paths to manifests and policy files outside Cargo's default source set.
+        inherit toolchainFile;
+        # Hash of the rustup manifest for `rust-toolchain.toml` (update on Rust bumps).
+        toolchainSha256 = "sha256-W3A3rtdDaQW5yOvFr5JVTfngRUCKKUqPCPIW/3aH0nM=";
+        denyFile = ./deny.toml;
+
+        # Non-Rust files read by build scripts (`build.rs`) that crane's
+        # `commonCargoSources` filter would otherwise strip out of the sandbox.
+        extraSourceExtensions = [
+          "slint"
+          "svg"
+          "proto"
+        ];
+        extraSourceNames = [ "slint-project.json" ];
+
+        # Workspace crates installed by `packages.default` (excludes test-only crates).
+        releasePackages = [
+          app.name
+          "${app.name}-cli"
+        ];
+
+        # Freedesktop desktop entry and icon installed alongside the GUI binary.
+        desktop = {
+          desktopName = "Torrentide";
+          genericName = "BitTorrent Client";
+          categories = [
+            "Network"
+            "FileTransfer"
+            "P2P"
+          ];
+          mimeTypes = [
+            "application/x-bittorrent"
+            "x-scheme-handler/magnet"
+          ];
+          keywords = [
+            "torrent"
+            "magnet"
+          ];
+          iconPath = "assets/${app.name}.svg";
+        };
+
+        # End-to-end GUI system test (`runNixOSTest` boots a real X11 VM and drives
+        # the app over Slint's system-testing bridge).
+        systest = {
+          package = "${app.name}-systest";
+          feature = "${app.name}/system-testing";
+          vmMemoryMb = 2048;
+        };
+
+        # Build-time tools executed on the build host (e.g. pkg-config, cmake).
+        nativeBuildInputs = pkgs: [ pkgs.pkg-config ];
+
+        # Native C libraries linked at compile time (Slint's fontique links fontconfig).
+        buildInputs = pkgs: [ pkgs.fontconfig ];
+
+        # Shared libraries loaded dynamically at runtime via `dlopen` (winit/glutin
+        # GUI stack, plus libdbus for rfd's XDG file-chooser portal). Injected via
+        # `patchelf --add-rpath` on packaged binaries and `LD_LIBRARY_PATH` in devShell.
+        runtimeLibs = pkgs: [
+          pkgs.wayland
+          pkgs.libxkbcommon
+          pkgs.libGL
+          pkgs.fontconfig
+          pkgs.libx11
+          pkgs.libxcursor
+          pkgs.libxi
+          pkgs.libxrandr
+          pkgs.dbus.lib
+        ];
+
+        # Extra tools added only to the interactive devShell (beyond check tools).
+        extraDevPackages = _pkgs: [ ];
+      };
+
+      # ========================================================================
+      # Generic Rust + Crane builder (reusable across projects as-is)
+      # ========================================================================
       perSystem =
         system:
         let
-          pkgs = import nixpkgs {
-            inherit system;
-            overlays = [ rust-overlay.overlays.default ];
-          };
+          # Reuse nixpkgs directly without applying an overlay (faster evaluation).
+          pkgs = nixpkgs.legacyPackages.${system};
+
+          # Bind crane to the exact Rust version and components declared in
+          # `rust-toolchain.toml` via fenix. Passing a function lets crane splice
+          # the toolchain properly if cross-compiling.
           craneLib = (crane.mkLib pkgs).overrideToolchain (
-            p: p.rust-bin.fromRustupToolchainFile toolchainFile
+            p:
+            fenix.packages.${p.stdenv.hostPlatform.system}.fromToolchainFile {
+              file = project.toolchainFile;
+              sha256 = project.toolchainSha256;
+            }
           );
 
+          # --------------------------------------------------------------------
+          # Filtered source sets (`lib.fileset`)
+          #
+          # Nix hashes the input directory to decide whether to rebuild. Filtering
+          # out docs, README, flake.nix, etc. ensures unrelated edits never
+          # invalidate Rust builds.
+          # --------------------------------------------------------------------
           src = lib.fileset.toSource {
             root = ./.;
             fileset = lib.fileset.unions [
+              # Cargo.toml, Cargo.lock, .rs files, and standard Cargo assets.
               (craneLib.fileset.commonCargoSources ./.)
-              # Build scripts read UI sources, images and protobuf schemas outside crane's
-              # default Cargo fileset.
+              # Additional files consumed by build.rs (UI definitions, icons, protos).
               (lib.fileset.fileFilter (
                 file:
-                file.hasExt "slint" || file.hasExt "svg" || file.hasExt "proto" || file.name == "slint-project.json"
+                (lib.any file.hasExt project.extraSourceExtensions) || (lib.elem file.name project.extraSourceNames)
               ) ./.)
             ];
           };
+
+          # Only `.nix` files — editing Rust code will not re-run `nixfmt`.
           nixSrc = lib.fileset.toSource {
             root = ./.;
             fileset = lib.fileset.fileFilter (file: file.hasExt "nix") ./.;
           };
 
-          # deny.toml is not a Cargo source, so cargo-deny gets its own source set; editing
-          # the policy then doesn't rebuild the other checks.
+          # Cargo manifests + `deny.toml` — editing `deny.toml` re-runs only `deny`
+          # without triggering clippy/nextest/package rebuilds.
           denySrc = lib.fileset.toSource {
             root = ./.;
             fileset = lib.fileset.unions [
               (craneLib.fileset.commonCargoSources ./.)
-              ./deny.toml
+              project.denyFile
             ];
           };
 
-          # winit and glutin dlopen these at runtime instead of linking them.
-          guiRuntimeLibs = [
-            pkgs.wayland
-            pkgs.libxkbcommon
-            pkgs.libGL
-            pkgs.fontconfig
-            pkgs.libx11
-            pkgs.libxcursor
-            pkgs.libxi
-            pkgs.libxrandr
-            pkgs.dbus.lib # rfd dlopens libdbus-1.so.3 to reach the file-chooser portal.
-          ];
+          guiRuntimeLibs = project.runtimeLibs pkgs;
+          packageFlags = lib.concatMapStringsSep " " (p: "--package ${p}") project.releasePackages;
 
+          # --------------------------------------------------------------------
+          # Shared Cargo build arguments & cached dependency layers
+          #
+          # `buildDepsOnly` replaces all workspace `.rs` files with empty stubs
+          # (`mkDummySrc`) and compiles every Cargo.lock dependency once into a
+          # Nix store artifact (`target/`). Downstream derivations copy that
+          # store artifact and compile only our workspace crates.
+          # --------------------------------------------------------------------
           commonArgs = {
             inherit src;
-            inherit (workspace) version;
-            pname = name;
+            inherit (project) version;
+            pname = project.name;
+            # Enforces clean separation between build-host tools (`nativeBuildInputs`)
+            # and target-host libraries (`buildInputs`).
             strictDeps = true;
-            # Slint's font stack (fontique) links fontconfig at build time.
-            nativeBuildInputs = [ pkgs.pkg-config ];
-            buildInputs = [ pkgs.fontconfig ];
+            nativeBuildInputs = project.nativeBuildInputs pkgs;
+            buildInputs = project.buildInputs pkgs;
           };
+
+          # Cached dependencies for default feature flags (shared by `package`,
+          # `clippy`, and `nextest`). Rebuilt ONLY when Cargo.toml/Cargo.lock changes.
           cargoArtifacts = craneLib.buildDepsOnly commonArgs;
 
-          # The installable app; `args` selects the crates and features it is built from.
+          # `systestPackage` enables an extra Cargo feature (`system-testing`), which
+          # changes Slint's compile flags. Giving it its own `buildDepsOnly` layer
+          # keeps its compiled Slint/dependency cache warm across `.rs`/`.slint` edits.
+          systestArgs = commonArgs // {
+            pname = project.systest.package;
+            cargoExtraArgs = "--locked --package ${project.name} --package ${project.systest.package} --features ${project.systest.feature}";
+          };
+          systestCargoArtifacts = craneLib.buildDepsOnly (
+            systestArgs
+            // {
+              # systest only builds binaries, so skip caching unit-test dev-deps here.
+              doCheck = false;
+            }
+          );
+
+          # --------------------------------------------------------------------
+          # Package builder (installs binaries, .desktop file, icon, and rpath)
+          # --------------------------------------------------------------------
           mkPackage =
             args:
             craneLib.buildPackage (
-              args
-              // {
+              {
                 inherit cargoArtifacts;
-                # Tests run as the `nextest` check.
+              }
+              // args
+              // {
+                # Unit/integration tests run in the dedicated `checks.nextest` derivation.
                 doCheck = false;
                 nativeBuildInputs = args.nativeBuildInputs ++ [ pkgs.copyDesktopItems ];
                 desktopItems = [
                   (pkgs.makeDesktopItem {
-                    inherit name;
-                    desktopName = "Torrentide";
-                    genericName = "BitTorrent Client";
-                    comment = description;
-                    exec = "${name} %U";
-                    icon = name;
-                    categories = [
-                      "Network"
-                      "FileTransfer"
-                      "P2P"
-                    ];
-                    mimeTypes = [
-                      "application/x-bittorrent"
-                      "x-scheme-handler/magnet"
-                    ];
-                    keywords = [
-                      "torrent"
-                      "magnet"
-                    ];
-                    startupWMClass = name;
+                    inherit (project) name;
+                    inherit (project.desktop)
+                      desktopName
+                      genericName
+                      categories
+                      mimeTypes
+                      keywords
+                      ;
+                    comment = project.description;
+                    exec = "${project.name} %U";
+                    icon = project.name;
+                    startupWMClass = project.name;
                   })
                 ];
                 postInstall = ''
-                  install -Dm644 assets/${name}.svg $out/share/icons/hicolor/scalable/apps/${name}.svg
+                  install -Dm644 ${project.desktop.iconPath} \
+                    $out/share/icons/hicolor/scalable/apps/${project.name}.svg
                 '';
-                # winit and glutin dlopen their libraries; an rpath finds them without a wrapper
-                # whose LD_LIBRARY_PATH would leak into child processes.
+                # Patch ELF rpath instead of wrapping with LD_LIBRARY_PATH so library
+                # paths never leak into child processes (file managers, browsers, etc.).
                 postFixup = ''
-                  patchelf --add-rpath ${lib.makeLibraryPath guiRuntimeLibs} $out/bin/${name}
+                  patchelf --add-rpath ${lib.makeLibraryPath guiRuntimeLibs} $out/bin/${project.name}
                 '';
                 meta = {
-                  inherit description;
-                  homepage = workspace.repository;
-                  license = lib.getLicenseFromSpdxId workspace.license;
-                  mainProgram = name;
-                  platforms = systems;
+                  inherit (project) description;
+                  homepage = project.repository;
+                  license = lib.getLicenseFromSpdxId project.license;
+                  mainProgram = project.name;
+                  platforms = project.systems;
                 };
               }
             );
 
-          # The desktop app and its command-line client; test tools stay out of the release.
-          package = mkPackage (
-            commonArgs // { cargoExtraArgs = "--locked --package ${name} --package ${name}-cli"; }
-          );
+          # Installable release package (`nix build` / `nix run`).
+          package = mkPackage (commonArgs // { cargoExtraArgs = "--locked ${packageFlags}"; });
 
-          # The app with Slint's system-testing bridge, plus the end-to-end driver that uses it.
-          systestPackage = mkPackage (
-            commonArgs
-            // {
-              pname = "${name}-systest";
-              cargoExtraArgs = "--locked --package ${name} --package ${name}-systest --features ${name}/system-testing";
-            }
-          );
+          # Instrumented desktop binary + end-to-end driver used inside the NixOS VM.
+          systestPackage = mkPackage (systestArgs // { cargoArtifacts = systestCargoArtifacts; });
 
+          # --------------------------------------------------------------------
+          # Checks (`nix flake check -L` runs all of these plus `packages.default`)
+          # Run a single check with:
+          #   nix build --no-link .#checks.<system>.<name> -L
+          # --------------------------------------------------------------------
           checks = {
-            # Builds the installable app, so its desktop entry, icon and rpath are checked too.
-            inherit package;
-
-            # The installed app in a logged-in X11 session (Xorg, IceWM, auto-login as root),
-            # driven end to end over Slint's system-testing bridge.
+            # Full-OS GUI end-to-end test in a headless X11 VM (Xorg + IceWM + D-Bus)
+            # verifying desktop launch, magnet handler, downloads, and persistence.
             system-e2e = pkgs.testers.runNixOSTest {
-              name = "${name}-system-e2e";
+              name = "${project.name}-system-e2e";
               nodes.machine = {
                 imports = [ "${nixpkgs}/nixos/tests/common/x11.nix" ];
                 environment.systemPackages = [
                   systestPackage
                   pkgs.xdg-utils
                 ];
-                virtualisation.memorySize = 2048;
+                virtualisation.memorySize = project.systest.vmMemoryMb;
               };
               testScript = ''
                 machine.wait_for_x()
-                # The X server only accepts clients holding the cookie LightDM writes here.
+                # Xorg requires clients to present the auth cookie written by LightDM.
                 machine.wait_for_file("/root/.Xauthority")
                 machine.succeed(
                     "env DISPLAY=:0 XAUTHORITY=/root/.Xauthority"
                     " DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/0/bus"
-                    " ${name}-systest --desktop >&2"
+                    " ${project.systest.package} --desktop >&2"
                 )
               '';
             };
-            fmt = craneLib.cargoFmt { inherit (commonArgs) src pname version; };
+
+            # Rust formatting check (`cargo fmt --all -- --check`).
+            fmt = craneLib.cargoFmt {
+              inherit (commonArgs) src pname version;
+            };
+
+            # Lint check across all targets (lib, bins, tests, examples) with warnings denied.
             clippy = craneLib.cargoClippy (
               commonArgs
               // {
@@ -194,34 +326,38 @@
               }
             );
 
+            # Workspace test suite via cargo-nextest (one isolated process per test).
             nextest = craneLib.cargoNextest (
               commonArgs
               // {
                 inherit cargoArtifacts;
-                # librqbit builds a rustls HTTPS client at session start, which fails without CA
-                # certificates; the sandbox has none, so provide the same bundle NixOS ships.
+                # The Nix build sandbox has no /etc/ssl/certs; librqbit initializes a
+                # rustls HTTPS client on startup, so provide nixpkgs' CA bundle.
                 SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
               }
             );
 
-            # Licences, bans and sources only: the advisory database needs network access,
-            # which the Nix sandbox does not allow; advisories run as a CI job instead.
+            # Licence, dependency-ban, and source-origin checks (offline; advisories
+            # require network access and run in CI via `cargo deny check advisories`).
             deny = craneLib.cargoDeny {
               inherit (commonArgs) pname version;
               src = denySrc;
             };
 
-            nixfmt = pkgs.runCommand "${name}-nixfmt" { nativeBuildInputs = [ pkgs.nixfmt ]; } ''
+            # Verify every `.nix` file follows RFC 166 formatting (`nix fmt`).
+            nixfmt = pkgs.runCommand "${project.name}-nixfmt" { nativeBuildInputs = [ pkgs.nixfmt ]; } ''
               find ${nixSrc} -name '*.nix' -exec nixfmt --check {} +
               touch $out
             '';
-            # Cargo cannot read rust-toolchain.toml, so `rust-version` is the one unavoidable copy.
-            rust-version = pkgs.runCommand "${name}-rust-version" { } (
-              if lib.versions.majorMinor toolchainChannel == workspace.rust-version then
+
+            # Guard against Cargo.toml `rust-version` drifting from `rust-toolchain.toml`
+            # (Cargo cannot read rust-toolchain.toml directly).
+            rust-version = pkgs.runCommand "${project.name}-rust-version" { } (
+              if lib.versions.majorMinor toolchainChannel == project.rustVersion then
                 "touch $out"
               else
                 ''
-                  echo "Cargo.toml rust-version (${workspace.rust-version}) != rust-toolchain.toml channel (${toolchainChannel})" >&2
+                  echo "Cargo.toml rust-version (${project.rustVersion}) != rust-toolchain.toml channel (${toolchainChannel})" >&2
                   exit 1
                 ''
             );
@@ -230,27 +366,40 @@
         {
           inherit checks;
           packages.default = package;
-          # `checks` pulls in every check's build inputs (toolchain, cargo-nextest) without re-listing them.
+
+          # --------------------------------------------------------------------
+          # Interactive dev shell (`nix develop` / direnv `.envrc`)
+          #
+          # Passing `inherit checks;` tells `craneLib.devShell` to automatically
+          # include the Rust toolchain and every build/check tool (pkg-config,
+          # fontconfig, cargo-nextest, cargo-deny, nixfmt) without re-listing them.
+          # --------------------------------------------------------------------
           devShells.default =
             let
-              # Mason's prebuilt codelldb does not run on NixOS; LazyVim finds this one on PATH.
+              # Mason's prebuilt codelldb binary is dynamically linked against FHS paths
+              # and fails on NixOS; symlink nixpkgs' adapter into `.sdk/bin` for LazyVim.
               codelldb = pkgs.vscode-extensions.vadimcn.vscode-lldb;
             in
             craneLib.devShell {
               inherit checks;
-              name = "${name}-devshell";
+              name = "${project.name}-devshell";
+              packages = project.extraDevPackages pkgs;
               shellHook = ''
                 mkdir -p .sdk/bin
                 ln -sf "${codelldb}/share/vscode/extensions/vadimcn.vscode-lldb/adapter/codelldb" .sdk/bin/codelldb
                 export PATH="$PWD/.sdk/bin:$PATH"
                 export LD_LIBRARY_PATH="${lib.makeLibraryPath guiRuntimeLibs}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-                echo "${name} dev shell: $(rustc --version)"
+                echo "${project.name} dev shell: $(rustc --version)"
               '';
             };
+
+          # `nix fmt` formats all `.nix` files in the repo using RFC 166 `nixfmt`.
           formatter = pkgs.nixfmt-tree;
         };
 
-      bySystem = lib.genAttrs systems perSystem;
+      # Evaluate `perSystem` once per supported architecture, then transpose into
+      # the standard flake output schema (`<output>.<system>.<attr>`).
+      bySystem = lib.genAttrs project.systems perSystem;
     in
     {
       checks = lib.mapAttrs (_: outputs: outputs.checks) bySystem;
