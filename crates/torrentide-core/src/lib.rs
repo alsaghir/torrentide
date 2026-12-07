@@ -26,7 +26,7 @@ use std::{
 
 pub use client::{Client, ClientError, ClientHandle, Finished, Torrent, TorrentDetails};
 pub use database::{Database, DatabaseError, PendingMagnet, TorrentProgress, TorrentRecord};
-pub use magnet::{LinkError, Magnet, MagnetError, parse_links, prefill_links};
+pub use magnet::{LinkError, Magnet, MagnetError, magnet_uri, parse_links, prefill_links};
 pub use overrides::{DhtMode, Goal, TorrentOverrides};
 pub use paths::{APP_NAME, HomeNotFound, Paths};
 pub use peer_addr::{PeerAddr, PeerAddrError};
@@ -216,6 +216,23 @@ pub struct TorrentStatus {
     pub session_uploaded: u64,
     /// Bytes downloaded and verified from peers since this torrent last started.
     pub session_downloaded: u64,
+    /// Connected seeders; zero unless running.
+    pub connected_seeds: u32,
+    /// Connected peers (seeders and leechers); zero unless running.
+    pub connected_peers: u32,
+}
+
+/// Static metadata and storage location of one torrent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TorrentInfo {
+    /// Directory the torrent's files are written to, if known.
+    pub save_path: Option<PathBuf>,
+    /// Length of a regular piece in bytes, once metadata is known.
+    pub piece_length: Option<u32>,
+    /// Total number of pieces, once metadata is known.
+    pub piece_count: Option<u32>,
+    /// Optional comment from the `.torrent` file.
+    pub comment: Option<String>,
 }
 
 /// One file of a torrent.
@@ -529,6 +546,15 @@ pub trait Engine: Send + Sync + 'static {
     /// Whether a torrent that still reports checking has been told to pause.
     fn checking_paused(&self, _id: TorrentId) -> bool {
         false
+    }
+
+    /// Static metadata and storage location of one torrent.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::UnknownTorrent`] if the engine does not have the torrent.
+    fn info(&self, _id: TorrentId) -> Result<TorrentInfo, EngineError> {
+        Ok(TorrentInfo::default())
     }
 }
 

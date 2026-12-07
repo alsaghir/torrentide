@@ -29,6 +29,14 @@ impl ColumnId {
     pub const SEEDING_TIME: Self = Self::new("seeding_time");
     /// The torrent activity column.
     pub const STATE: Self = Self::new("state");
+    /// The estimated time remaining column.
+    pub const ETA: Self = Self::new("eta");
+    /// The connected seeders column.
+    pub const SEEDS: Self = Self::new("seeds");
+    /// The connected peers column.
+    pub const PEERS: Self = Self::new("peers");
+    /// The timestamp when the torrent was added.
+    pub const ADDED_ON: Self = Self::new("added_on");
 
     /// Creates a key from a stable string.
     #[must_use]
@@ -130,6 +138,36 @@ impl From<&TorrentStatus> for Activity {
     }
 }
 
+/// Estimated time remaining for an incomplete download, in ascending sort order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Eta {
+    /// Finite estimate based on the current download rate.
+    Finite(Duration),
+    /// Running and incomplete, but the current download rate is zero.
+    Infinite,
+    /// Not applicable (complete or not running).
+    None,
+}
+
+impl Eta {
+    /// Computes the remaining time from `status`.
+    #[must_use]
+    pub fn from_status(status: &TorrentStatus) -> Self {
+        if !matches!(status.state, TorrentState::Running)
+            || status.size == 0
+            || status.done >= status.size
+        {
+            return Self::None;
+        }
+        if status.download_rate == 0 {
+            return Self::Infinite;
+        }
+        let remaining = status.size - status.done;
+        let seconds = remaining.div_ceil(status.download_rate);
+        Self::Finite(Duration::from_secs(seconds))
+    }
+}
+
 /// A cell's value before formatting.
 #[derive(Clone, Debug)]
 pub enum CellValue {
@@ -145,6 +183,12 @@ pub enum CellValue {
     Ratio(Option<ShareRatio>),
     /// Time spent running as a seed.
     Duration(Duration),
+    /// Estimated time remaining for a download.
+    Eta(Eta),
+    /// A non-negative integer count (seeds, peers).
+    Count(u32),
+    /// A Unix timestamp in seconds, displayed in UTC.
+    Timestamp(i64),
     /// A completed fraction, clamped to 0–1 for display.
     Progress(f64),
     /// The torrent's current activity.
@@ -173,6 +217,9 @@ impl CellValue {
             (Self::Progress(a), Self::Progress(b)) => a.total_cmp(b),
             (Self::Ratio(a), Self::Ratio(b)) => a.cmp(b),
             (Self::Duration(a), Self::Duration(b)) => a.cmp(b),
+            (Self::Eta(a), Self::Eta(b)) => a.cmp(b),
+            (Self::Count(a), Self::Count(b)) => a.cmp(b),
+            (Self::Timestamp(a), Self::Timestamp(b)) => a.cmp(b),
             (Self::State(a), Self::State(b)) => a.cmp(b),
             _ => self.rank().cmp(&other.rank()),
         }
@@ -188,6 +235,9 @@ impl CellValue {
             Self::State(_) => 5,
             Self::Position(_) => 6,
             Self::Duration(_) => 7,
+            Self::Eta(_) => 8,
+            Self::Count(_) => 9,
+            Self::Timestamp(_) => 10,
         }
     }
 }
@@ -198,11 +248,15 @@ impl fmt::Display for CellValue {
             Self::Text(text) => f.write_str(text),
             Self::Position(position) => write!(f, "{position}"),
             Self::Bytes(bytes) => write_bytes(f, *bytes),
-            Self::Rate(0) => Ok(()),
+            Self::Rate(0) | Self::Eta(Eta::None) => Ok(()),
             Self::Rate(bytes) => Rate(*bytes).fmt(f),
             Self::Ratio(Some(ratio)) => write!(f, "{:.2}", ratio.as_f64()),
             Self::Ratio(None) => f.write_str("—"),
             Self::Duration(elapsed) => write_duration(f, *elapsed),
+            Self::Eta(Eta::Finite(remaining)) => write_duration(f, *remaining),
+            Self::Eta(Eta::Infinite) => f.write_str("∞"),
+            Self::Count(count) => write!(f, "{count}"),
+            Self::Timestamp(unix) => write_timestamp(f, *unix),
             Self::Progress(fraction) => {
                 let fraction = fraction.clamp(0.0, 1.0);
                 let mut permille = (fraction * 1000.0).trunc();
@@ -231,6 +285,33 @@ fn write_duration(f: &mut fmt::Formatter<'_>, elapsed: Duration) -> fmt::Result 
     } else {
         write!(f, "{seconds}s")
     }
+}
+
+/// Formats a Unix timestamp in seconds as `YYYY-MM-DD HH:MM UTC` without external date crates.
+pub(crate) fn format_timestamp(unix: i64) -> String {
+    if unix <= 0 {
+        return String::new();
+    }
+    let days = unix.div_euclid(86_400);
+    let time = unix.rem_euclid(86_400);
+    let hour = time / 3_600;
+    let minute = (time % 3_600) / 60;
+    // Howard Hinnant's civil-from-days algorithm (public domain).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
+}
+
+fn write_timestamp(f: &mut fmt::Formatter<'_>, unix: i64) -> fmt::Result {
+    f.write_str(&format_timestamp(unix))
 }
 
 pub(crate) struct Rate(pub(crate) u64);
@@ -272,95 +353,133 @@ pub(crate) fn torrent_label(torrent: &Torrent) -> Cow<'_, str> {
         .map_or_else(|| Cow::Owned(status.id.to_string()), Cow::Borrowed)
 }
 
+const BUILTIN: &[Column] = &[
+    Column {
+        id: ColumnId::QUEUE_POSITION,
+        align: Align::End,
+        kind: CellKind::Text,
+        default_width: 48,
+        min_width: 32,
+        default_visible: true,
+        value: |torrent| CellValue::Position(u64::from(torrent.queue_position) + 1),
+    },
+    Column {
+        id: ColumnId::NAME,
+        align: Align::Start,
+        kind: CellKind::Text,
+        default_width: 300,
+        min_width: 80,
+        default_visible: true,
+        value: |torrent| CellValue::Text(torrent_label(torrent).into_owned()),
+    },
+    Column {
+        id: ColumnId::SIZE,
+        align: Align::End,
+        kind: CellKind::Text,
+        default_width: 90,
+        min_width: 50,
+        default_visible: true,
+        value: |torrent| CellValue::Bytes(torrent.status.size),
+    },
+    Column {
+        id: ColumnId::PROGRESS,
+        align: Align::Start,
+        kind: CellKind::Progress,
+        default_width: 160,
+        min_width: 60,
+        default_visible: true,
+        value: |torrent| {
+            let TorrentStatus { size, done, .. } = torrent.status;
+            CellValue::progress(done, size)
+        },
+    },
+    Column {
+        id: ColumnId::DOWNLOAD_RATE,
+        align: Align::End,
+        kind: CellKind::Text,
+        default_width: 90,
+        min_width: 50,
+        default_visible: true,
+        value: |torrent| CellValue::Rate(torrent.status.download_rate),
+    },
+    Column {
+        id: ColumnId::UPLOAD_RATE,
+        align: Align::End,
+        kind: CellKind::Text,
+        default_width: 90,
+        min_width: 50,
+        default_visible: true,
+        value: |torrent| CellValue::Rate(torrent.status.upload_rate),
+    },
+    Column {
+        id: ColumnId::RATIO,
+        align: Align::End,
+        kind: CellKind::Text,
+        default_width: 70,
+        min_width: 40,
+        default_visible: false,
+        value: |torrent| CellValue::Ratio(torrent.ratio),
+    },
+    Column {
+        id: ColumnId::SEEDING_TIME,
+        align: Align::End,
+        kind: CellKind::Text,
+        default_width: 105,
+        min_width: 65,
+        default_visible: false,
+        value: |torrent| CellValue::Duration(torrent.seeding_time),
+    },
+    Column {
+        id: ColumnId::STATE,
+        align: Align::Start,
+        kind: CellKind::Text,
+        default_width: 100,
+        min_width: 60,
+        default_visible: true,
+        value: |torrent| CellValue::State(Activity::from(&torrent.status)),
+    },
+    Column {
+        id: ColumnId::ETA,
+        align: Align::End,
+        kind: CellKind::Text,
+        default_width: 75,
+        min_width: 45,
+        default_visible: false,
+        value: |torrent| CellValue::Eta(Eta::from_status(&torrent.status)),
+    },
+    Column {
+        id: ColumnId::SEEDS,
+        align: Align::End,
+        kind: CellKind::Text,
+        default_width: 60,
+        min_width: 40,
+        default_visible: false,
+        value: |torrent| CellValue::Count(torrent.status.connected_seeds),
+    },
+    Column {
+        id: ColumnId::PEERS,
+        align: Align::End,
+        kind: CellKind::Text,
+        default_width: 60,
+        min_width: 40,
+        default_visible: false,
+        value: |torrent| CellValue::Count(torrent.status.connected_peers),
+    },
+    Column {
+        id: ColumnId::ADDED_ON,
+        align: Align::End,
+        kind: CellKind::Text,
+        default_width: 140,
+        min_width: 90,
+        default_visible: false,
+        value: |torrent| CellValue::Timestamp(torrent.added_at),
+    },
+];
+
 /// Returns the built-in torrent columns in their initial display order.
 #[must_use]
 pub fn builtin() -> Vec<Column> {
-    vec![
-        Column {
-            id: ColumnId::QUEUE_POSITION,
-            align: Align::End,
-            kind: CellKind::Text,
-            default_width: 48,
-            min_width: 32,
-            default_visible: true,
-            value: |torrent| CellValue::Position(u64::from(torrent.queue_position) + 1),
-        },
-        Column {
-            id: ColumnId::NAME,
-            align: Align::Start,
-            kind: CellKind::Text,
-            default_width: 300,
-            min_width: 80,
-            default_visible: true,
-            value: |torrent| CellValue::Text(torrent_label(torrent).into_owned()),
-        },
-        Column {
-            id: ColumnId::SIZE,
-            align: Align::End,
-            kind: CellKind::Text,
-            default_width: 90,
-            min_width: 50,
-            default_visible: true,
-            value: |torrent| CellValue::Bytes(torrent.status.size),
-        },
-        Column {
-            id: ColumnId::PROGRESS,
-            align: Align::Start,
-            kind: CellKind::Progress,
-            default_width: 160,
-            min_width: 60,
-            default_visible: true,
-            value: |torrent| {
-                let TorrentStatus { size, done, .. } = torrent.status;
-                CellValue::progress(done, size)
-            },
-        },
-        Column {
-            id: ColumnId::DOWNLOAD_RATE,
-            align: Align::End,
-            kind: CellKind::Text,
-            default_width: 90,
-            min_width: 50,
-            default_visible: true,
-            value: |torrent| CellValue::Rate(torrent.status.download_rate),
-        },
-        Column {
-            id: ColumnId::UPLOAD_RATE,
-            align: Align::End,
-            kind: CellKind::Text,
-            default_width: 90,
-            min_width: 50,
-            default_visible: true,
-            value: |torrent| CellValue::Rate(torrent.status.upload_rate),
-        },
-        Column {
-            id: ColumnId::RATIO,
-            align: Align::End,
-            kind: CellKind::Text,
-            default_width: 70,
-            min_width: 40,
-            default_visible: false,
-            value: |torrent| CellValue::Ratio(torrent.ratio),
-        },
-        Column {
-            id: ColumnId::SEEDING_TIME,
-            align: Align::End,
-            kind: CellKind::Text,
-            default_width: 105,
-            min_width: 65,
-            default_visible: false,
-            value: |torrent| CellValue::Duration(torrent.seeding_time),
-        },
-        Column {
-            id: ColumnId::STATE,
-            align: Align::Start,
-            kind: CellKind::Text,
-            default_width: 100,
-            min_width: 60,
-            default_visible: true,
-            value: |torrent| CellValue::State(Activity::from(&torrent.status)),
-        },
-    ]
+    BUILTIN.to_vec()
 }
 
 /// The active sort column and direction.

@@ -5,13 +5,13 @@ use std::{pin::Pin, str::FromStr, time::SystemTime};
 use slint::SharedString;
 
 use torrentide_core::{
-    DhtMode, Goal, Peer, Speed, TorrentDetails, TorrentFile, TorrentId, TorrentOverrides, Tracker,
-    TrackerState, Transport, Url,
+    DhtMode, Goal, Peer, Speed, Torrent, TorrentDetails, TorrentFile, TorrentId, TorrentOverrides,
+    Tracker, TrackerState, Transport, Url,
 };
 
-use crate::columns::CellValue;
+use crate::columns::{self, CellValue};
 use crate::preferences::{InputError, choice, choice_index, optional_text, speed_limit};
-use crate::ui::{FileRow, PeerRow, TrackerRow, TrackerStatus};
+use crate::ui::{FileRow, GeneralInfo, PeerRow, TrackerRow, TrackerStatus};
 
 const GLOBAL_GOAL: i32 = 0;
 const NO_GOAL: i32 = 1;
@@ -94,6 +94,55 @@ pub(super) struct Panel {
     pub set_file_wanted: Box<dyn Fn(TorrentId, usize, bool)>,
     pub set_file_download_first: Box<dyn Fn(TorrentId, usize, bool)>,
     pub set_trackers: Box<dyn Fn(TorrentId, Vec<Url>)>,
+}
+
+pub(super) fn general_info(torrent: Option<&Torrent>, details: &TorrentDetails) -> GeneralInfo {
+    let (name, info_hash, size, downloaded, uploaded, ratio) = match torrent {
+        Some(torrent) => (
+            columns::torrent_label(torrent).into_owned(),
+            torrent.status.id.to_string(),
+            CellValue::Bytes(torrent.status.size).to_string(),
+            CellValue::Bytes(torrent.status.done).to_string(),
+            CellValue::Bytes(torrent.uploaded).to_string(),
+            CellValue::Ratio(torrent.ratio).to_string(),
+        ),
+        None => (
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ),
+    };
+    let save_path = details
+        .info
+        .save_path
+        .as_ref()
+        .map_or_else(String::new, |path| path.to_string_lossy().into_owned());
+    let pieces = match (details.info.piece_count, details.info.piece_length) {
+        (Some(count), Some(length)) => {
+            format!("{count} × {}", CellValue::Bytes(u64::from(length)))
+        }
+        _ => String::new(),
+    };
+    GeneralInfo {
+        name: name.into(),
+        info_hash: info_hash.into(),
+        save_path: save_path.into(),
+        visibility: if details.private { "Private" } else { "Public" }.into(),
+        size: size.into(),
+        downloaded: downloaded.into(),
+        uploaded: uploaded.into(),
+        ratio: ratio.into(),
+        added_on: columns::format_timestamp(details.added_at).into(),
+        completed_on: details
+            .completed_at
+            .map_or_else(String::new, columns::format_timestamp)
+            .into(),
+        pieces: pieces.into(),
+        comment: details.info.comment.as_deref().unwrap_or_default().into(),
+    }
 }
 
 pub(super) fn file_rows(files: &[TorrentFile]) -> Vec<FileRow> {

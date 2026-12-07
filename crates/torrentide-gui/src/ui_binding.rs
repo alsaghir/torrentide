@@ -6,7 +6,10 @@ use slint::Model as _;
 use slint::{CloseRequestResponse, ComponentHandle, LogicalSize, ModelExt as _, ModelRc, PhysicalPosition, PlatformError, SharedString, VecModel};
 use torrentide_core::{ColorScheme, QueueMove, RemoveMode, SortDirection, WindowGeometry, prefill_links};
 
-use super::{ColumnChoice, ColumnSpec, FileRow, PeerRow, Row, TrackerRow, TrackerStatus, TrayAction, TrayUi, Ui};
+use super::{
+    ColumnChoice, ColumnSpec, FileRow, GeneralInfo, PeerRow, Row, TrackerRow, TrackerStatus,
+    TrayAction, TrayUi, Ui,
+};
 use crate::columns::{Align, CellKind, Sort};
 use crate::details::OptionsDraft;
 use crate::preferences::{self, Dialog, Draft, InputError, RemoveConfirmation};
@@ -289,6 +292,7 @@ impl Ui for Binding {
         }).collect();
         self.0.set_columns(ModelRc::new(VecModel::from(columns)));
         self.0.set_column_choices(ModelRc::new(VecModel::from(choices)));
+        self.0.set_table_width(columns_total(&self.0.get_columns()));
     }
 
     fn set_column_width(&self, index: usize, width: f32) {
@@ -297,6 +301,7 @@ impl Ui for Binding {
             column.width = width;
             columns.set_row_data(index, column);
         }
+        self.0.set_table_width(columns_total(&columns));
     }
 
     fn reveal_row(&self, index: i32) {
@@ -343,6 +348,7 @@ impl Ui for Binding {
                 Failure::Files => FailureKind::Files,
                 Failure::FileOrder => FailureKind::FileOrder,
                 Failure::Trackers => FailureKind::Trackers,
+                Failure::OpenFolder => FailureKind::OpenFolder,
             };
             (kind, detail)
         });
@@ -401,6 +407,47 @@ impl Ui for Binding {
 
     fn set_details_visible(&self, visible: bool) {
         self.0.set_details_visible(visible);
+    }
+
+    fn set_general(&self, general: &GeneralInfo) {
+        self.0.set_general(generated::GeneralInfo {
+            name: general.name.clone(),
+            info_hash: general.info_hash.clone(),
+            save_path: general.save_path.clone(),
+            visibility: general.visibility.clone(),
+            size: general.size.clone(),
+            downloaded: general.downloaded.clone(),
+            uploaded: general.uploaded.clone(),
+            ratio: general.ratio.clone(),
+            added_on: general.added_on.clone(),
+            completed_on: general.completed_on.clone(),
+            pieces: general.pieces.clone(),
+            comment: general.comment.clone(),
+        });
+    }
+
+    fn copy_to_clipboard(&self, text: &str) {
+        self.0.invoke_copy_to_clipboard(text.into());
+    }
+
+    fn set_sidebar_visible(&self, visible: bool) {
+        self.0.set_sidebar_visible(visible);
+    }
+
+    fn set_filter_counts(&self, counts: crate::filter::StateCounts) {
+        self.0.set_filter_counts(generated::FilterCounts {
+            all: counts.all,
+            downloading: counts.downloading,
+            seeding: counts.seeding,
+            active: counts.active,
+            paused: counts.paused,
+            queued: counts.queued,
+            failed: counts.failed,
+        });
+    }
+
+    fn set_filter_state(&self, index: i32) {
+        self.0.set_filter_state(index);
     }
 
     fn set_details(&self, files: &[FileRow], peers: &[PeerRow], trackers: &[TrackerRow], private: bool) {
@@ -583,7 +630,47 @@ impl Binding {
                 window.apply_trackers(text.as_str()).into()
             })
         });
+        let target = Weak::clone(window);
+        self.0.on_open_folder_requested(move || {
+            if let Some(window) = target.upgrade() {
+                window.open_folder_requested();
+            }
+        });
+        let target = Weak::clone(window);
+        self.0.on_copy_info_hash_requested(move || {
+            if let Some(window) = target.upgrade() {
+                window.copy_info_hash_requested();
+            }
+        });
+        let target = Weak::clone(window);
+        self.0.on_copy_magnet_requested(move || {
+            if let Some(window) = target.upgrade() {
+                window.copy_magnet_requested();
+            }
+        });
+        let target = Weak::clone(window);
+        self.0.on_toggle_sidebar(move || {
+            if let Some(window) = target.upgrade() {
+                window.toggle_sidebar();
+            }
+        });
+        let target = Weak::clone(window);
+        self.0.on_filter_state_selected(move |index| {
+            if let Some(window) = target.upgrade() {
+                window.set_filter_state(index);
+            }
+        });
+        let target = Weak::clone(window);
+        self.0.on_filter_query_changed(move |text| {
+            if let Some(window) = target.upgrade() {
+                window.set_filter_query(text.as_str());
+            }
+        });
     }
+}
+
+fn columns_total(columns: &ModelRc<generated::ColumnSpec>) -> f32 {
+    columns.iter().map(|column| column.width).sum()
 }
 
 impl From<TorrentOptionsDraft> for OptionsDraft {

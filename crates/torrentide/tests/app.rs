@@ -1391,6 +1391,7 @@ fn torrent_options_persist_across_restart_until_cleared() {
         };
         client.set_overrides(id, saved).await.unwrap();
         open_details(&driver, "alpha").await;
+        driver.select_tab("Options").await.unwrap();
         wait_for_editor(&driver, DOWNLOAD, "16").await;
         driver.set_text(DOWNLOAD, "48").await.unwrap();
         driver.choose(RATIO_GOAL, "No goal").await.unwrap();
@@ -1403,6 +1404,7 @@ fn torrent_options_persist_across_restart_until_cleared() {
     run_scenario(app, &runtime, SNAPSHOT_DEADLINE, |_, driver| async move {
         assert_eq!(client.details(id).await.unwrap().overrides, edited);
         open_details(&driver, "alpha").await;
+        driver.select_tab("Options").await.unwrap();
         wait_for_editor(&driver, DOWNLOAD, "48").await;
         assert_eq!(
             driver.combo_value(RATIO_GOAL).await.unwrap().as_deref(),

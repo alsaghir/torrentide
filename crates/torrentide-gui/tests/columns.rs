@@ -7,7 +7,7 @@ use torrentide_core::{
     TorrentStatus,
 };
 use torrentide_gui::columns::{
-    self, Activity, Align, CellKind, CellValue, ColumnId, Sort, TableLayout,
+    self, Activity, Align, CellKind, CellValue, ColumnId, Eta, Sort, TableLayout,
 };
 
 fn torrent() -> Torrent {
@@ -22,11 +22,15 @@ fn torrent() -> Torrent {
             upload_rate: 256,
             session_uploaded: 1024,
             session_downloaded: 0,
+            connected_seeds: 2,
+            connected_peers: 5,
         },
         uploaded: 2560,
         ratio: ShareRatio::new(2560, 2048),
         seeding_time: Duration::from_secs(90),
         queue_position: 0,
+        added_at: 1_700_000_000,
+        completed_at: None,
     }
 }
 
@@ -66,6 +70,10 @@ fn builtin_columns_have_distinct_keys_and_match_header_order() {
             ("ratio", End, Text, 40),
             ("seeding_time", End, Text, 65),
             ("state", Start, Text, 60),
+            ("eta", End, Text, 45),
+            ("seeds", End, Text, 40),
+            ("peers", End, Text, 40),
+            ("added_on", End, Text, 90),
         ]
     );
 }
@@ -83,6 +91,10 @@ fn builtin_values_are_typed_and_ratio_uses_lifetime_uploads() {
         CellValue::Ratio(ShareRatio::new(5, 4)),
         CellValue::Duration(Duration::from_secs(90)),
         CellValue::State(Activity::Downloading),
+        CellValue::Eta(Eta::Finite(Duration::from_secs(1))),
+        CellValue::Count(2),
+        CellValue::Count(5),
+        CellValue::Timestamp(1_700_000_000),
     ];
     let columns = columns::builtin();
     assert_eq!(columns.len(), expected.len());
@@ -258,6 +270,10 @@ fn first_run_shows_builtin_columns_at_their_default_widths() {
             (ColumnId::RATIO, 70.0, false),
             (ColumnId::SEEDING_TIME, 105.0, false),
             (ColumnId::STATE, 100.0, true),
+            (ColumnId::ETA, 75.0, false),
+            (ColumnId::SEEDS, 60.0, false),
+            (ColumnId::PEERS, 60.0, false),
+            (ColumnId::ADDED_ON, 140.0, false),
         ]
     );
     assert_eq!(

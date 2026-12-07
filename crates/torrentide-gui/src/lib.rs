@@ -4,6 +4,7 @@ pub mod columns;
 
 mod actions;
 mod details;
+mod filter;
 mod preferences;
 mod selection;
 mod ui;

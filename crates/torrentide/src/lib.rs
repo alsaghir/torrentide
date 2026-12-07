@@ -455,6 +455,7 @@ fn bind_details(window: &Window, client: &Client, runtime: &Runtime) {
             client.add_peers(id, addresses).await.map(drop)
         });
     });
+    let open_changes = changes.clone();
     window.configure_details(
         move |id| {
             let client = fetch_client.clone();
@@ -495,6 +496,35 @@ fn bind_details(window: &Window, client: &Client, runtime: &Runtime) {
             });
         },
     );
+    let open_client = open_changes.client;
+    let open_executor = open_changes.executor;
+    let open_notifier = open_changes.notifier;
+    window.on_open_folder(move |id| {
+        let client = open_client.clone();
+        let notifier = open_notifier.clone();
+        open_executor.spawn(async move {
+            let path = match client.details(id).await {
+                Ok(details) => details.info.save_path,
+                Err(error) => {
+                    let error = error_chain(&error);
+                    tracing::warn!(torrent = %id, %error, "could not read save path");
+                    notifier.report_failure(Failure::OpenFolder, format!("{id}: {error}"));
+                    return;
+                }
+            };
+            let Some(path) = path else {
+                notifier.report_failure(Failure::OpenFolder, format!("{id}: save path unknown"));
+                return;
+            };
+            if let Err(error) = std::process::Command::new("xdg-open").arg(&path).spawn() {
+                tracing::warn!(torrent = %id, path = %path.display(), %error, "could not open containing folder");
+                notifier.report_failure(
+                    Failure::OpenFolder,
+                    format!("{}: {error}", path.display()),
+                );
+            }
+        });
+    });
 }
 
 /// Changes torrents from the window on the runtime, reporting each failure there.

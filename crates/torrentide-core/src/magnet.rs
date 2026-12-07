@@ -110,6 +110,23 @@ pub fn prefill_links(text: &str) -> String {
     prefill
 }
 
+/// Builds a canonical BEP 9 magnet URI for a torrent.
+#[must_use]
+pub fn magnet_uri(id: TorrentId, name: Option<&str>, trackers: &[Url]) -> String {
+    use std::fmt::Write;
+    let mut uri = format!("{MAGNET_PREFIX}?xt={BTIH_PREFIX}{id}");
+    if let Some(name) = name.filter(|name| !name.is_empty()) {
+        let encoded: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
+        let _ = write!(uri, "&dn={encoded}");
+    }
+    for tracker in trackers {
+        let encoded: String =
+            url::form_urlencoded::byte_serialize(tracker.as_str().as_bytes()).collect();
+        let _ = write!(uri, "&tr={encoded}");
+    }
+    uri
+}
+
 pub(crate) fn has_magnet_prefix(text: &str) -> bool {
     text.get(..MAGNET_PREFIX.len())
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(MAGNET_PREFIX))
@@ -511,5 +528,21 @@ mod tests {
             format!("MAGNET:?xt=urn:btmh:ignored&xt=URN%3Abtih%3A{HEX}&dn=My+File&tr=ignored");
         let magnet: Magnet = format!(" \t{uri}\n ").parse().unwrap();
         assert_eq!(magnet.uri(), uri);
+    }
+
+    #[test]
+    fn magnet_uri_round_trips_name_and_trackers() {
+        let id = TorrentId::from_info_hash([0xab; 20]);
+        let trackers: Vec<Url> = vec![
+            "http://tracker.example/announce".parse().unwrap(),
+            "udp://tracker.example:6969/announce".parse().unwrap(),
+        ];
+
+        let uri = magnet_uri(id, Some("Ubuntu 24.04 & ISO"), &trackers);
+        let parsed: Magnet = uri.parse().unwrap();
+
+        assert_eq!(parsed.id(), id);
+        assert_eq!(parsed.name(), Some("Ubuntu 24.04 & ISO"));
+        assert_eq!(parsed.trackers(), trackers.as_slice());
     }
 }

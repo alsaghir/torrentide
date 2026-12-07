@@ -25,9 +25,10 @@ use torrentide_core::{
 
 use crate::columns::{self, Activity, CellValue, Column, ColumnId, Rate, Sort, TableLayout};
 use crate::details::{self, OptionsDraft};
+use crate::filter::{Filter, StateCounts, StateFilter};
 use crate::preferences::{Dialog, Draft, InputError, Panel, RemoveConfirmation};
 use crate::selection::{ClickMode, Navigation, Selection};
-use crate::ui::{self, Cell, ColumnChoice, ColumnSpec, Row, TrayAction, TrayUi, Ui};
+use crate::ui::{self, Cell, ColumnChoice, ColumnSpec, GeneralInfo, Row, TrayAction, TrayUi, Ui};
 use crate::{Action, Preferences};
 
 #[derive(Clone, Copy)]
@@ -120,6 +121,8 @@ pub enum Failure {
     FileOrder,
     /// Changing a torrent's trackers failed.
     Trackers,
+    /// Opening a torrent's containing folder failed.
+    OpenFolder,
 }
 
 /// A handle that can report an action failure from any thread.
@@ -606,6 +609,8 @@ fn find_labelled(component: &dyn Ui, role: AccessibleRole, label: &str) -> Optio
         .find_first()
 }
 
+type OpenFolderCallback = dyn Fn(TorrentId);
+
 /// Displays torrent snapshots in a single-threaded Slint window.
 pub struct Window {
     binding: RefCell<Rc<dyn Ui>>,
@@ -629,6 +634,10 @@ pub struct Window {
     peer_target: ValueCell<Option<TorrentId>>,
     action: RefCell<Option<Rc<ActionCallback>>>,
     rows: Rc<VecModel<Row>>,
+    all_torrents: RefCell<Vec<Torrent>>,
+    filter: RefCell<Filter>,
+    sidebar_visible: ValueCell<bool>,
+    open_folder: RefCell<Option<Rc<OpenFolderCallback>>>,
     shown: RefCell<Vec<ShownRow>>,
     selection: RefCell<Selection>,
     snapshots: RefCell<Option<watch::Receiver<Vec<Torrent>>>>,
@@ -745,6 +754,10 @@ impl Window {
             peer_target: ValueCell::default(),
             action: RefCell::default(),
             rows: Rc::default(),
+            all_torrents: RefCell::default(),
+            filter: RefCell::default(),
+            sidebar_visible: ValueCell::new(false),
+            open_folder: RefCell::default(),
             shown: RefCell::default(),
             selection: RefCell::default(),
             snapshots: RefCell::default(),
@@ -790,6 +803,9 @@ impl Window {
             ui.set_running_preferences(&(panel.current)());
         }
         ui.set_details_visible(self.details_visible.get());
+        ui.set_sidebar_visible(self.sidebar_visible.get());
+        ui.set_filter_state(self.filter.borrow().state as i32);
+        ui.set_filter_counts(StateCounts::of(&self.all_torrents.borrow()));
         self.refresh_details();
     }
 
@@ -1315,13 +1331,7 @@ impl Window {
         self.sort.set(sort);
         self.ui().set_sort(sort);
 
-        let torrents: Vec<_> = self
-            .shown
-            .borrow()
-            .iter()
-            .map(|row| row.torrent.clone())
-            .collect();
-        self.show_torrents(&torrents);
+        self.render_filtered();
         if let Some(callback) = self.sort_changed.borrow().as_ref() {
             callback(sort.into());
         }
@@ -1450,6 +1460,7 @@ impl Window {
         if self.details_target.replace(target) != target {
             self.options_for.set(None);
             let ui = self.ui();
+            ui.set_general(&GeneralInfo::default());
             ui.set_details(&[], &[], &[], false);
             ui.show_torrent_options(OptionsDraft::default());
             ui.show_trackers_input("");
@@ -1487,6 +1498,13 @@ impl Window {
 
     fn render_details(&self, id: TorrentId, details: &TorrentDetails) {
         let ui = self.ui();
+        let torrent = self
+            .all_torrents
+            .borrow()
+            .iter()
+            .find(|torrent| torrent.status.id == id)
+            .cloned();
+        ui.set_general(&details::general_info(torrent.as_ref(), details));
         ui.set_details(
             &details::file_rows(&details.files),
             &details::peer_rows(&details.peers),
@@ -1496,6 +1514,78 @@ impl Window {
         if self.options_for.replace(Some(id)) != Some(id) {
             ui.show_torrent_options(OptionsDraft::from(&details.overrides));
             ui.show_trackers_input(&details::trackers_text(&details.trackers));
+        }
+    }
+
+    /// Registers a callback invoked when the user asks to open a torrent's containing folder.
+    pub fn on_open_folder(&self, callback: impl Fn(TorrentId) + 'static) {
+        self.open_folder.replace(Some(Rc::new(callback)));
+    }
+
+    pub(super) fn open_folder_requested(&self) {
+        let Some(id) = self.details_target.get() else {
+            return;
+        };
+        let callback = self.open_folder.borrow().clone();
+        if let Some(callback) = callback {
+            callback(id);
+        }
+    }
+
+    pub(super) fn copy_info_hash_requested(&self) {
+        let Some(id) = self.details_target.get() else {
+            return;
+        };
+        self.ui().copy_to_clipboard(&id.to_string());
+    }
+
+    pub(super) fn copy_magnet_requested(&self) {
+        let Some(id) = self.details_target.get() else {
+            return;
+        };
+        let name = self
+            .all_torrents
+            .borrow()
+            .iter()
+            .find(|torrent| torrent.status.id == id)
+            .and_then(|torrent| torrent.status.name.clone());
+        let Some(panel) = self.details.borrow().clone() else {
+            let uri = torrentide_core::magnet_uri(id, name.as_deref(), &[]);
+            self.ui().copy_to_clipboard(&uri);
+            return;
+        };
+        let details = (panel.fetch)(id);
+        let target = RcWeak::clone(&self.weak);
+        let _ = slint::spawn_local(async move {
+            let trackers: Vec<Url> = details
+                .await
+                .map_or_default(|details| details.trackers.into_iter().map(|t| t.url).collect());
+            if let Some(window) = target.upgrade() {
+                let uri = torrentide_core::magnet_uri(id, name.as_deref(), &trackers);
+                window.ui().copy_to_clipboard(&uri);
+            }
+        });
+    }
+
+    pub(super) fn toggle_sidebar(&self) {
+        let visible = !self.sidebar_visible.get();
+        self.sidebar_visible.set(visible);
+        self.ui().set_sidebar_visible(visible);
+    }
+
+    pub(super) fn set_filter_state(&self, index: i32) {
+        let state = StateFilter::from_index(index);
+        if self.filter.borrow().state != state {
+            self.filter.borrow_mut().state = state;
+            self.ui().set_filter_state(state as i32);
+            self.render_filtered();
+        }
+    }
+
+    pub(super) fn set_filter_query(&self, query: &str) {
+        if self.filter.borrow().query != query {
+            query.clone_into(&mut self.filter.borrow_mut().query);
+            self.render_filtered();
         }
     }
 
@@ -1624,7 +1714,23 @@ impl Window {
     /// Keeps snapshot order for equal keys or if the sort column is not registered.
     /// Preserves selection for torrents still present.
     pub fn show_torrents(&self, torrents: &[Torrent]) {
+        self.all_torrents.replace(torrents.to_vec());
         self.sync_totals(status_totals(torrents));
+        self.ui().set_filter_counts(StateCounts::of(torrents));
+        self.render_filtered();
+    }
+
+    fn render_filtered(&self) {
+        let all = self.all_torrents.borrow();
+        let filter = self.filter.borrow();
+        let torrents: Vec<_> = all
+            .iter()
+            .filter(|torrent| filter.matches(torrent))
+            .cloned()
+            .collect();
+        drop(filter);
+        drop(all);
+
         let mut shown = self.shown.borrow_mut();
         while shown.len() > torrents.len() {
             self.rows.remove(shown.len() - 1);
@@ -1632,7 +1738,7 @@ impl Window {
         }
 
         let mut text = String::new();
-        for (position, torrent) in self.sorted(torrents).into_iter().enumerate() {
+        for (position, torrent) in self.sorted(&torrents).into_iter().enumerate() {
             if let Some(row) = shown.get_mut(position) {
                 if row.torrent == *torrent {
                     continue;
@@ -1896,11 +2002,15 @@ mod tests {
                 upload_rate: 256,
                 session_uploaded: 1024,
                 session_downloaded: 0,
+                connected_seeds: 0,
+                connected_peers: 0,
             },
             uploaded: 2560,
             ratio: ShareRatio::new(2560, 2048),
             seeding_time: std::time::Duration::from_secs(90),
             queue_position: 0,
+            added_at: 0,
+            completed_at: None,
         }
     }
 
@@ -4121,6 +4231,9 @@ mod tests {
                 },
                 ..TorrentOverrides::default()
             },
+            info: torrentide_core::TorrentInfo::default(),
+            added_at: 0,
+            completed_at: None,
             private: false,
             files: vec![torrentide_core::TorrentFile {
                 index: 0,
@@ -4286,6 +4399,7 @@ mod tests {
         drive_window(&window, async move {
             driver.select_row("Alpha").await.unwrap();
             driver.click("Details").await.unwrap();
+            driver.select_tab("Options").await.unwrap();
             let download = "Torrent download limit (KiB/s)";
             settled(&driver, move |ui| {
                 find_labelled(ui, AccessibleRole::TextInput, download)

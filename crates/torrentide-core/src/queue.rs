@@ -179,6 +179,8 @@ mod tests {
             upload_rate: 0,
             session_uploaded: 0,
             session_downloaded: 0,
+            connected_seeds: 0,
+            connected_peers: 0,
         }
     }
 

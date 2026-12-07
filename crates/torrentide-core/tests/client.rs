@@ -496,6 +496,8 @@ fn status_for(id: TorrentId, state: TorrentState) -> TorrentStatus {
         upload_rate: 0,
         session_uploaded: 0,
         session_downloaded: 0,
+        connected_seeds: 0,
+        connected_peers: 0,
     }
 }
 
@@ -506,6 +508,8 @@ fn torrent(byte: u8, state: TorrentState) -> Torrent {
         ratio: ShareRatio::new(0, 100),
         seeding_time: Duration::ZERO,
         queue_position: u32::from(byte - 1),
+        added_at: 0,
+        completed_at: None,
     }
 }
 
@@ -533,6 +537,18 @@ struct Fixture {
     _root: tempfile::TempDir,
 }
 
+fn strip_timestamps(torrents: &[Torrent]) -> Vec<Torrent> {
+    torrents
+        .iter()
+        .cloned()
+        .map(|mut torrent| {
+            torrent.added_at = 0;
+            torrent.completed_at = None;
+            torrent
+        })
+        .collect()
+}
+
 impl Fixture {
     /// The torrent rows on disk, read through a second connection.
     fn rows(&self) -> Vec<TorrentId> {
@@ -546,7 +562,7 @@ impl Fixture {
     }
 
     fn published(&self) -> Vec<Torrent> {
-        self.handle.client().snapshot().borrow().clone()
+        strip_timestamps(&self.handle.client().snapshot().borrow())
     }
 
     fn pending(&self) -> Vec<PendingMagnet> {
@@ -614,7 +630,7 @@ async fn a_changed_engine_list_is_published_on_the_next_tick() {
         .unwrap();
     assert_eq!(start.elapsed(), TICK);
     assert_eq!(
-        *snapshot.borrow(),
+        strip_timestamps(&snapshot.borrow()),
         vec![
             torrent(1, TorrentState::Running),
             torrent(2, TorrentState::Running)
@@ -762,7 +778,7 @@ async fn spawn_restores_magnets_before_reconcile_can_replace_their_rows() {
         .unwrap();
 
     assert_eq!(
-        *handle.client().snapshot().borrow(),
+        strip_timestamps(&handle.client().snapshot().borrow()),
         [torrent(1, TorrentState::Paused)]
     );
     assert_eq!(
@@ -790,7 +806,7 @@ async fn spawn_forgets_pending_requests_for_torrents_the_engine_already_has() {
         .unwrap();
 
     assert_eq!(
-        *handle.client().snapshot().borrow(),
+        strip_timestamps(&handle.client().snapshot().borrow()),
         [torrent(1, TorrentState::Paused)]
     );
     let database = Database::open(&paths).unwrap();
@@ -1017,7 +1033,7 @@ async fn reconfigure_restores_pending_magnets() {
         let result = client.apply(Settings::first_run(&paths)).await;
         assert_eq!(result.is_err(), matches!(restart, Restart::Rollback));
         assert_eq!(
-            *client.snapshot().borrow(),
+            strip_timestamps(&client.snapshot().borrow()),
             [torrent(1, TorrentState::Paused)]
         );
         assert_eq!(

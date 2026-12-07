@@ -13,8 +13,9 @@ use tokio::{
 
 use crate::{
     AddOptions, AddSource, Database, DatabaseError, Engine, EngineError, Peer, PeerAddr, QueueMove,
-    RemoveMode, Settings, ShareRatio, StartMode, TorrentFile, TorrentId, TorrentOverrides,
-    TorrentProgress, TorrentRecord, TorrentState, TorrentStatus, Tracker, Url, error_chain,
+    RemoveMode, Settings, ShareRatio, StartMode, TorrentFile, TorrentId, TorrentInfo,
+    TorrentOverrides, TorrentProgress, TorrentRecord, TorrentState, TorrentStatus, Tracker, Url,
+    error_chain,
     overrides::Effective,
     queue::{self, Decision, Intent, Kind},
     reconcile, seeding,
@@ -135,6 +136,10 @@ pub struct Torrent {
     pub seeding_time: Duration,
     /// Zero-based priority in the queue, lowest first.
     pub queue_position: u32,
+    /// Unix time in seconds when the torrent was added.
+    pub added_at: i64,
+    /// Unix time in seconds when the torrent completed, if ever.
+    pub completed_at: Option<i64>,
 }
 
 /// What the client knows about one torrent beyond its [`Torrent`] row.
@@ -142,6 +147,12 @@ pub struct Torrent {
 pub struct TorrentDetails {
     /// The torrent's own settings.
     pub overrides: TorrentOverrides,
+    /// Static metadata and storage location.
+    pub info: TorrentInfo,
+    /// Unix time in seconds when the torrent was added.
+    pub added_at: i64,
+    /// Unix time in seconds when the torrent completed, if ever.
+    pub completed_at: Option<i64>,
     /// Whether the torrent is private, so it never uses the DHT.
     pub private: bool,
     /// The torrent's files in metadata order; empty until its metadata is known.
@@ -834,8 +845,16 @@ impl<E: Engine> Actor<E> {
     }
 
     fn details(&self, id: TorrentId) -> Result<TorrentDetails, EngineError> {
+        let record = self
+            .database
+            .torrents()
+            .ok()
+            .and_then(|rows| rows.into_iter().find(|row| row.id == id));
         Ok(TorrentDetails {
             overrides: self.overrides.get(&id).cloned().unwrap_or_default(),
+            info: self.engine.info(id)?,
+            added_at: record.as_ref().map_or(0, |row| row.added_at),
+            completed_at: record.and_then(|row| row.completed_at),
             private: self.engine.is_private(id)?,
             files: self.engine.files(id)?,
             peers: self.engine.peers(id)?,
@@ -1108,6 +1127,8 @@ impl<E: Engine> Actor<E> {
                     uploaded,
                     seeding_time,
                     queue_position: row.queue_position,
+                    added_at: row.added_at,
+                    completed_at: row.completed_at,
                 })
             })
             .collect();

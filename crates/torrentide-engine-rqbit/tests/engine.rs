@@ -1135,3 +1135,16 @@ async fn pausing_a_torrent_marks_its_announced_tracker_stopped() {
     );
     engine.stop().await;
 }
+
+#[tokio::test]
+async fn info_reports_save_path_and_piece_layout() {
+    let fixture = fixture().await;
+    let id = add_paused(&fixture).await.unwrap();
+    wait_for_state(&fixture.engine, id, TorrentState::Paused).await;
+
+    let info = fixture.engine.info(id).unwrap();
+
+    assert_eq!(info.save_path.as_deref(), Some(fixture.dir.path()));
+    assert!(info.piece_length.is_some_and(|len| len > 0));
+    assert!(info.piece_count.is_some_and(|count| count > 0));
+}

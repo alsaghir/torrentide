@@ -111,6 +111,22 @@ pub(super) enum TrackerStatus {
     Failed,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct GeneralInfo {
+    pub name: SharedString,
+    pub info_hash: SharedString,
+    pub save_path: SharedString,
+    pub visibility: SharedString,
+    pub size: SharedString,
+    pub downloaded: SharedString,
+    pub uploaded: SharedString,
+    pub ratio: SharedString,
+    pub added_on: SharedString,
+    pub completed_on: SharedString,
+    pub pieces: SharedString,
+    pub comment: SharedString,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct TrackerRow {
     pub url: SharedString,
@@ -156,6 +172,7 @@ pub(super) trait Ui {
     fn set_preferences_browsing(&self, browsing: bool);
     fn set_preferences_folder(&self, folder: &str);
     fn set_details_visible(&self, visible: bool);
+    fn set_general(&self, general: &GeneralInfo);
     fn set_details(
         &self,
         files: &[FileRow],
@@ -163,6 +180,10 @@ pub(super) trait Ui {
         trackers: &[TrackerRow],
         private: bool,
     );
+    fn copy_to_clipboard(&self, text: &str);
+    fn set_sidebar_visible(&self, visible: bool);
+    fn set_filter_counts(&self, counts: crate::filter::StateCounts);
+    fn set_filter_state(&self, index: i32);
     fn show_trackers_input(&self, text: &str);
     fn torrent_options(&self) -> OptionsDraft;
     fn show_torrent_options(&self, draft: OptionsDraft);

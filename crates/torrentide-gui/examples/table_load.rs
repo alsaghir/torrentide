@@ -58,11 +58,15 @@ fn torrent(number: usize, seed: &mut u64) -> Torrent {
             upload_rate: 0,
             session_uploaded: 0,
             session_downloaded: 0,
+            connected_seeds: 0,
+            connected_peers: 0,
         },
         uploaded,
         ratio: ShareRatio::new(uploaded, size),
         seeding_time: Duration::ZERO,
         queue_position: u32::try_from(number).expect("sample number fits in u32"),
+        added_at: 0,
+        completed_at: None,
     }
 }
 

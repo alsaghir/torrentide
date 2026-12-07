@@ -5,6 +5,7 @@ use std::{
     fmt,
     net::{Ipv6Addr, SocketAddr},
     num::NonZeroU32,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::SystemTime,
 };
@@ -19,8 +20,8 @@ use librqbit::{
 use tokio::task::{self, JoinHandle};
 use torrentide_core::{
     AddOptions, AddSource, BoxError, Engine, EngineError, Magnet, Paths, Peer, PeerAddr,
-    RemoveMode, Settings, Speed, StartMode, TorrentFile, TorrentId, TorrentState, TorrentStatus,
-    Tracker, TrackerState, Transport,
+    RemoveMode, Settings, Speed, StartMode, TorrentFile, TorrentId, TorrentInfo, TorrentState,
+    TorrentStatus, Tracker, TrackerState, Transport,
 };
 use url::Url;
 
@@ -306,21 +307,26 @@ fn torrent_id(torrent: &ManagedTorrent) -> TorrentId {
 
 fn status(torrent: &ManagedTorrent) -> TorrentStatus {
     let stats = torrent.stats();
+    let (download_rate, upload_rate, connected_seeds, connected_peers) =
+        stats.live.as_ref().map_or((0, 0, 0, 0), |live| {
+            (
+                live.download_speed.as_bytes(),
+                live.upload_speed.as_bytes(),
+                live.snapshot.peer_stats.live_seeders,
+                live.snapshot.peer_stats.live,
+            )
+        });
     TorrentStatus {
         id: torrent_id(torrent),
         name: torrent.name(),
         size: stats.total_bytes,
         done: stats.progress_bytes,
-        download_rate: stats
-            .live
-            .as_ref()
-            .map_or(0, |live| live.download_speed.as_bytes()),
-        upload_rate: stats
-            .live
-            .as_ref()
-            .map_or(0, |live| live.upload_speed.as_bytes()),
+        download_rate,
+        upload_rate,
         session_uploaded: stats.uploaded_bytes,
         session_downloaded: torrent.live().map_or(0, |live| live.get_downloaded_bytes()),
+        connected_seeds,
+        connected_peers,
         state: torrent_state(stats),
     }
 }
@@ -620,6 +626,8 @@ impl Engine for RqbitEngine {
                 upload_rate: 0,
                 session_uploaded: 0,
                 session_downloaded: 0,
+                connected_seeds: 0,
+                connected_peers: 0,
                 state: match &entry.state {
                     PendingState::Fetching | PendingState::Adding => TorrentState::FetchingMetadata,
                     PendingState::Paused => TorrentState::Paused,
@@ -784,6 +792,44 @@ impl Engine for RqbitEngine {
         self.session()
             .and_then(|session| Self::torrent(session, id))
             .is_ok_and(|torrent| torrent.is_paused())
+    }
+
+    fn info(&self, id: TorrentId) -> Result<TorrentInfo, EngineError> {
+        let session = self.session()?;
+        if let Some(entry) = self.pending.lock().unwrap().get(&id) {
+            return Ok(TorrentInfo {
+                save_path: Some(PathBuf::from(&entry.output_folder)),
+                ..TorrentInfo::default()
+            });
+        }
+        let torrent = Self::torrent(session, id)?;
+        let save_path = Some(torrent.output_folder().to_path_buf());
+        let (piece_length, piece_count, comment) = torrent
+            .with_metadata(|metadata| {
+                let lengths = metadata.info.lengths();
+                let comment = (!metadata.torrent_bytes.is_empty())
+                    .then(|| {
+                        librqbit::torrent_from_bytes(&metadata.torrent_bytes)
+                            .ok()
+                            .and_then(|parsed| parsed.comment)
+                            .and_then(|bytes| {
+                                std::str::from_utf8(bytes.as_ref()).ok().map(str::to_owned)
+                            })
+                    })
+                    .flatten();
+                (
+                    Some(lengths.default_piece_length()),
+                    Some(lengths.total_pieces()),
+                    comment,
+                )
+            })
+            .unwrap_or((None, None, None));
+        Ok(TorrentInfo {
+            save_path,
+            piece_length,
+            piece_count,
+            comment,
+        })
     }
 }
 
