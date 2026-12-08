@@ -105,6 +105,71 @@ clears it. `add-peer` requires a running public torrent. `pause`, `resume`,
 `trackers`, `set-trackers`, and `add-peer` require a running
 instance.
 
+## Development
+
+### With Nix
+
+The flake provides the pinned Rust toolchain (`rust-toolchain.toml`), native libraries, `cargo-nextest`, `cargo-deny`, and `nixfmt`.
+
+```sh
+nix develop              # enter the dev shell (or run `direnv allow` once)
+nix fmt                  # format all .nix files
+nix build                # build the release package (torrentide + torrentide-cli)
+nix run                  # run the packaged desktop app
+nix flake check -L       # run every check (fmt, clippy, nextest, deny, nixfmt, rust-version, VM system-e2e)
+```
+
+Run a single flake check (replace `x86_64-linux` with `aarch64-linux` if needed):
+
+```sh
+nix build --no-link .#checks.x86_64-linux.clippy -L
+nix build --no-link .#checks.x86_64-linux.nextest -L
+nix build --no-link .#checks.x86_64-linux.system-e2e -L
+```
+
+Inside `nix develop` / `direnv`, use the Cargo commands below for fast iteration before running `nix flake check -L`.
+
+### Without Nix (standard Linux)
+
+Prerequisites:
+
+- `rustup` (automatically selects the pinned toolchain from `rust-toolchain.toml` with `rustfmt` and `clippy`)
+- `cargo-nextest` and `cargo-deny` (`cargo install cargo-nextest cargo-deny --locked`)
+- Native build/runtime libraries: `pkg-config`, `fontconfig` development headers, `dbus`, and Wayland/X11/OpenGL runtime libraries (see `nativeBuildInputs`, `buildInputs`, and `runtimeLibs` in `flake.nix` for the exact list)
+
+Inner development loop:
+
+```sh
+cargo check -p <crate> --all-targets
+cargo nextest run -p <crate>
+cargo nextest run -p <crate> <test_name_substring>
+cargo clippy -p <crate> --all-targets -- --deny warnings
+cargo fmt --all
+cargo run --bin torrentide
+cargo run --bin torrentide-cli -- list
+```
+
+Full pre-commit check suite (mirrors the Nix CI checks):
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- --deny warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
+cargo nextest run --workspace
+cargo deny check bans licenses sources
+cargo deny check advisories # online security advisory audit
+cargo build --release --locked -p torrentide -p torrentide-cli
+```
+
+GUI end-to-end test (runs against a live display or `xvfb-run` without needing the NixOS VM):
+
+```sh
+cargo build -p torrentide --features system-testing -p torrentide-systest
+xvfb-run -a cargo run -p torrentide-systest -- --app target/debug/torrentide
+```
+
+Only `nixfmt`, `rust-version`, and the isolated NixOS VM desktop-entry test (`--desktop`) require Nix.
+
 ## License
 
 [MPL-2.0](LICENSE)
