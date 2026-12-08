@@ -7,8 +7,8 @@ use std::{
 };
 
 use torrentide_core::{
-    AccentColor, Behaviour, BitTorrent, ColorScheme, Density, Extension, LogLevel, Queue, Seeding,
-    Settings, Speed, WidgetStyle,
+    AccentColor, Behaviour, BitTorrent, ColorScheme, Density, Extension, FontSize, LogLevel, Queue,
+    Seeding, Settings, Speed, WidgetStyle,
 };
 
 const SCHEMES: [ColorScheme; 3] = [ColorScheme::System, ColorScheme::Light, ColorScheme::Dark];
@@ -57,6 +57,8 @@ pub struct Preferences {
     pub accent: AccentColor,
     /// Table row spacing and font density.
     pub density: Density,
+    /// Base UI font size in logical pixels (`9..=24`).
+    pub font_size: FontSize,
     /// Subtle alternating row shading in tables.
     pub alternating_rows: bool,
     /// Diagnostic logging threshold.
@@ -89,6 +91,7 @@ impl From<&Settings> for Preferences {
             style: settings.appearance.style,
             accent: settings.appearance.accent,
             density: settings.appearance.density,
+            font_size: settings.appearance.font_size,
             alternating_rows: settings.appearance.alternating_rows,
             log_level: settings.log.level,
             create_subfolder: settings.downloads.create_subfolder,
@@ -117,6 +120,7 @@ pub(super) struct Draft {
     pub style: i32,
     pub accent: i32,
     pub density: i32,
+    pub font_size: String,
     pub alternating_rows: bool,
     pub log_level: i32,
     pub create_subfolder: bool,
@@ -159,6 +163,7 @@ pub(super) enum InputError {
     Ratio,
     Minutes,
     DownloadFirst,
+    FontSize,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -197,6 +202,7 @@ impl From<&Preferences> for Draft {
             style: choice_index(&STYLES, &preferences.style),
             accent: accent_index(preferences.accent),
             density: choice_index(&DENSITIES, &preferences.density),
+            font_size: preferences.font_size.to_string(),
             alternating_rows: preferences.alternating_rows,
             log_level: choice_index(&LEVELS, &preferences.log_level),
             create_subfolder: preferences.create_subfolder,
@@ -281,6 +287,11 @@ impl Draft {
             .trim()
             .parse()
             .map_err(|_parse_error| InputError::Port)?;
+        let font_size = draft
+            .font_size
+            .trim()
+            .parse()
+            .map_err(|_parse_error| InputError::FontSize)?;
         let maximum = |text: &str, current| match text.trim().parse() {
             Ok(value) => Ok(value),
             Err(_) if !draft.queue_enabled => Ok(current),
@@ -297,6 +308,7 @@ impl Draft {
             style: choice(&STYLES, draft.style),
             accent: choice(&ACCENTS, draft.accent),
             density: choice(&DENSITIES, draft.density),
+            font_size,
             alternating_rows: draft.alternating_rows,
             log_level: choice(&LEVELS, draft.log_level),
             create_subfolder: draft.create_subfolder,

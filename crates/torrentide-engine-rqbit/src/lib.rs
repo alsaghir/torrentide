@@ -23,7 +23,7 @@ use tokio::task::{self, JoinHandle};
 use torrentide_core::{
     AddOptions, AddSource, BoxError, Engine, EngineError, Magnet, Paths, Peer, PeerAddr,
     RemoveMode, Settings, Speed, StartMode, TorrentFile, TorrentId, TorrentInfo, TorrentState,
-    TorrentStatus, Tracker, TrackerState, Transport,
+    TorrentStatus, Tracker, TrackerState, TrackerSummary, Transport, tracker_name_from_url,
 };
 use url::Url;
 
@@ -357,6 +357,10 @@ fn status(torrent: &ManagedTorrent) -> TorrentStatus {
                 live.snapshot.peer_stats.live,
             )
         });
+    let live = torrent.live().is_some();
+    let tracker = primary_tracker_summary(torrent, live);
+    let save_path = Some(torrent.output_folder().to_path_buf());
+    let private = is_private(torrent).unwrap_or(false);
     TorrentStatus {
         id: torrent_id(torrent),
         name: torrent.name(),
@@ -368,8 +372,37 @@ fn status(torrent: &ManagedTorrent) -> TorrentStatus {
         session_downloaded: torrent.live().map_or(0, |live| live.get_downloaded_bytes()),
         connected_seeds,
         connected_peers,
+        finished: stats.finished,
+        tracker,
+        save_path,
+        private,
         state: torrent_state(stats),
     }
+}
+
+fn primary_tracker_summary(torrent: &ManagedTorrent, live: bool) -> Option<TrackerSummary> {
+    let mut urls: Vec<Url> = torrent.shared().trackers().into_iter().collect();
+    urls.sort_unstable();
+    let url = urls.first()?;
+    let statuses = torrent.shared().tracker_statuses();
+    let st = statuses.get(url);
+    let state = tracker_state(st, live);
+    let (status_label, seeds, peers) = match state {
+        TrackerState::NotContacted => ("Not contacted".to_owned(), None, None),
+        TrackerState::Stopped => ("Stopped".to_owned(), None, None),
+        TrackerState::Updating => ("Updating".to_owned(), None, None),
+        TrackerState::Working {
+            seeders, leechers, ..
+        } => ("Working".to_owned(), seeders, leechers),
+        TrackerState::Rejected(reason) => (format!("Rejected: {reason}"), None, None),
+        TrackerState::Failed(err) => (format!("Failed: {err}"), None, None),
+    };
+    Some(TrackerSummary {
+        name: tracker_name_from_url(url),
+        status: status_label,
+        seeds: seeds.map(|count| u32::try_from(count).unwrap_or(u32::MAX)),
+        peers: peers.map(|count| u32::try_from(count).unwrap_or(u32::MAX)),
+    })
 }
 
 fn torrent_state(stats: TorrentStats) -> TorrentState {
@@ -686,6 +719,15 @@ impl Engine for RqbitEngine {
                 session_downloaded: 0,
                 connected_seeds: 0,
                 connected_peers: 0,
+                finished: false,
+                tracker: entry.magnet.trackers().first().map(|url| TrackerSummary {
+                    name: tracker_name_from_url(url),
+                    status: "Not contacted".to_owned(),
+                    seeds: None,
+                    peers: None,
+                }),
+                save_path: Some(PathBuf::from(&entry.output_folder)),
+                private: false,
                 state: match &entry.state {
                     PendingState::Fetching | PendingState::Adding => TorrentState::FetchingMetadata,
                     PendingState::Paused => TorrentState::Paused,

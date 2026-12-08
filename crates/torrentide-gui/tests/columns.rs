@@ -1,10 +1,10 @@
 //! Integration tests for torrent table values, sorting, and saved column layouts.
 
-use std::{cmp::Ordering, time::Duration};
+use std::{cmp::Ordering, path::PathBuf, time::Duration};
 
 use torrentide_core::{
     ColumnLayout, ShareRatio, SortDirection, Table, TableSort, Torrent, TorrentId, TorrentState,
-    TorrentStatus,
+    TorrentStatus, TrackerSummary,
 };
 use torrentide_gui::columns::{
     self, Activity, Align, CellKind, CellValue, ColumnId, Eta, Sort, TableLayout,
@@ -24,6 +24,10 @@ fn torrent() -> Torrent {
             session_downloaded: 0,
             connected_seeds: 2,
             connected_peers: 5,
+            finished: false,
+            tracker: None,
+            save_path: None,
+            private: false,
         },
         uploaded: 2560,
         ratio: ShareRatio::new(2560, 2048),
@@ -74,13 +78,35 @@ fn builtin_columns_have_distinct_keys_and_match_header_order() {
             ("seeds", End, Text, 40),
             ("peers", End, Text, 40),
             ("added_on", End, Text, 90),
+            ("tracker_name", Start, Text, 70),
+            ("tracker_status", Start, Text, 70),
+            ("downloaded", End, Text, 55),
+            ("uploaded", End, Text, 55),
+            ("remaining", End, Text, 55),
+            ("completed_on", End, Text, 90),
+            ("save_path", Start, Text, 90),
+            ("info_hash", Start, Text, 90),
+            ("private", Start, Text, 45),
+            ("session_downloaded", End, Text, 55),
+            ("session_uploaded", End, Text, 55),
+            ("swarm_seeds", End, Text, 45),
+            ("swarm_peers", End, Text, 45),
         ]
     );
 }
 
 #[test]
 fn builtin_values_are_typed_and_ratio_uses_lifetime_uploads() {
-    let torrent = torrent();
+    let mut torrent = torrent();
+    torrent.status.tracker = Some(TrackerSummary {
+        name: "tracker.example.org".into(),
+        status: "Working".into(),
+        seeds: Some(12),
+        peers: Some(34),
+    });
+    torrent.status.save_path = Some(PathBuf::from("/downloads/example"));
+    torrent.status.private = true;
+    torrent.completed_at = Some(1_700_003_600);
     let expected = [
         CellValue::Position(1),
         CellValue::Text("Example".into()),
@@ -95,6 +121,19 @@ fn builtin_values_are_typed_and_ratio_uses_lifetime_uploads() {
         CellValue::Count(2),
         CellValue::Count(5),
         CellValue::Timestamp(1_700_000_000),
+        CellValue::Text("tracker.example.org".into()),
+        CellValue::Text("Working".into()),
+        CellValue::Bytes(1024),
+        CellValue::Bytes(2560),
+        CellValue::Bytes(1024),
+        CellValue::Timestamp(1_700_003_600),
+        CellValue::Text("/downloads/example".into()),
+        CellValue::Text("ab".repeat(20)),
+        CellValue::Text("Yes".into()),
+        CellValue::Bytes(0),
+        CellValue::Bytes(1024),
+        CellValue::OptionalCount(Some(12)),
+        CellValue::OptionalCount(Some(34)),
     ];
     let columns = columns::builtin();
     assert_eq!(columns.len(), expected.len());
@@ -135,16 +174,32 @@ fn activity_reflects_engine_state_and_completion() {
             TorrentState::FetchingMetadata,
             0,
             0,
+            false,
             Activity::FetchingMetadata,
             "Downloading metadata",
         ),
-        (TorrentState::Checking, 2, 1, Activity::Checking, "Checking"),
-        (TorrentState::Paused, 2, 2, Activity::Paused, "Paused"),
-        (TorrentState::Queued, 2, 1, Activity::Queued, "Queued"),
+        (
+            TorrentState::Checking,
+            2,
+            1,
+            false,
+            Activity::Checking,
+            "Checking",
+        ),
+        (TorrentState::Paused, 2, 2, true, Activity::Paused, "Paused"),
+        (
+            TorrentState::Queued,
+            2,
+            1,
+            false,
+            Activity::Queued,
+            "Queued",
+        ),
         (
             TorrentState::Failed("disk full".into()),
             2,
             1,
+            false,
             Activity::Failed,
             "Failed",
         ),
@@ -152,28 +207,60 @@ fn activity_reflects_engine_state_and_completion() {
             TorrentState::Running,
             2,
             1,
+            false,
             Activity::Downloading,
             "Downloading",
         ),
-        (TorrentState::Running, 2, 2, Activity::Seeding, "Seeding"),
-        (TorrentState::Running, 2, 3, Activity::Seeding, "Seeding"),
+        (
+            TorrentState::Running,
+            2,
+            2,
+            true,
+            Activity::Seeding,
+            "Seeding",
+        ),
+        (
+            TorrentState::Running,
+            2,
+            3,
+            true,
+            Activity::Seeding,
+            "Seeding",
+        ),
         (
             TorrentState::Running,
             0,
             0,
+            false,
             Activity::Downloading,
             "Downloading",
         ),
+        (
+            TorrentState::Running,
+            0,
+            0,
+            true,
+            Activity::Seeding,
+            "Seeding",
+        ),
     ];
     let mut torrent = torrent();
-    for (state, size, done, activity, label) in cases {
+    for (state, size, done, finished, activity, label) in cases {
         torrent.status.state = state;
         torrent.status.size = size;
         torrent.status.done = done;
+        torrent.status.finished = finished;
         let value = cell(ColumnId::STATE, &torrent);
         assert_eq!(value.compare(&CellValue::State(activity)), Ordering::Equal);
         assert_eq!(value.to_string(), label);
     }
+
+    // All files skipped (`finished = true`, `size = 0`) displays 100.0% progress and Seeding.
+    torrent.status.state = TorrentState::Running;
+    torrent.status.size = 0;
+    torrent.status.done = 0;
+    torrent.status.finished = true;
+    assert_eq!(cell(ColumnId::PROGRESS, &torrent).to_string(), "100.0%");
 }
 
 #[test]
@@ -274,6 +361,19 @@ fn first_run_shows_builtin_columns_at_their_default_widths() {
             (ColumnId::SEEDS, 60.0, false),
             (ColumnId::PEERS, 60.0, false),
             (ColumnId::ADDED_ON, 140.0, false),
+            (ColumnId::TRACKER_NAME, 130.0, false),
+            (ColumnId::TRACKER_STATUS, 120.0, false),
+            (ColumnId::DOWNLOADED, 95.0, false),
+            (ColumnId::UPLOADED, 95.0, false),
+            (ColumnId::REMAINING, 95.0, false),
+            (ColumnId::COMPLETED_ON, 140.0, false),
+            (ColumnId::SAVE_PATH, 200.0, false),
+            (ColumnId::INFO_HASH, 180.0, false),
+            (ColumnId::PRIVATE, 65.0, false),
+            (ColumnId::SESSION_DOWNLOADED, 95.0, false),
+            (ColumnId::SESSION_UPLOADED, 95.0, false),
+            (ColumnId::SWARM_SEEDS, 85.0, false),
+            (ColumnId::SWARM_PEERS, 85.0, false),
         ]
     );
     assert_eq!(

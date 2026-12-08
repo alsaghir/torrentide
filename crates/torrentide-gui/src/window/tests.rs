@@ -79,6 +79,10 @@ fn torrent(name: &str) -> Torrent {
             session_downloaded: 0,
             connected_seeds: 0,
             connected_peers: 0,
+            finished: false,
+            tracker: None,
+            save_path: None,
+            private: false,
         },
         uploaded: 2560,
         ratio: ShareRatio::new(2560, 2048),
@@ -182,16 +186,22 @@ fn drag_header(
     });
 }
 
-fn click_header_item(window: &Window, item: &str) {
+fn open_columns_popup(window: &Window) {
     header(window, "Name").mock_single_click(PointerEventButton::Right);
-    window
-        .ui()
-        .query()
-        .match_id("MenuItemBase::label")
-        .match_accessible_label(item)
-        .find_first()
-        .expect("header menu item")
-        .mock_single_click(PointerEventButton::Left);
+}
+
+fn find_column_checkbox(window: &Window, label: &str) -> Option<ElementHandle> {
+    find_labelled(&*window.ui(), AccessibleRole::Checkbox, label)
+}
+
+fn click_header_item(window: &Window, item: &str) {
+    open_columns_popup(window);
+    if let Some(checkbox) = find_column_checkbox(window, item) {
+        checkbox.invoke_accessible_default_action();
+    } else {
+        button(window, item).invoke_accessible_default_action();
+    }
+    button(window, "Done").invoke_accessible_default_action();
 }
 
 fn with_modifiers(window: &Window, modifiers: &[Key], action: impl FnOnce(&slint::Window)) {
@@ -366,11 +376,28 @@ fn header_menu_hides_and_shows_rendered_cells() {
     window.show_torrents(&[torrent("Alpha")]);
     show(&window);
     let original = window.cell_texts();
-    click_header_item(&window, "✓  Size");
+    open_columns_popup(&window);
+    // Toggling one column keeps the popup open for multi-click toggling.
+    let size_box = find_column_checkbox(&window, "Size").expect("Size checkbox");
+    assert_eq!(size_box.accessible_checked(), Some(true));
+    size_box.invoke_accessible_default_action();
     assert_eq!(window.cell_texts()[0].len(), original[0].len() - 1);
     assert_eq!(window.cell_texts()[0][2], original[0][3]);
-    click_header_item(&window, "Size");
+    let tracker_box =
+        find_column_checkbox(&window, "Tracker Name").expect("Tracker Name checkbox still open");
+    assert_eq!(tracker_box.accessible_checked(), Some(false));
+    tracker_box.invoke_accessible_default_action();
+    assert_eq!(window.cell_texts()[0].len(), original[0].len());
+    // Restore both while popup is still open.
+    find_column_checkbox(&window, "Tracker Name")
+        .expect("Tracker Name checkbox")
+        .invoke_accessible_default_action();
+    find_column_checkbox(&window, "Size")
+        .expect("Size checkbox")
+        .invoke_accessible_default_action();
     assert_eq!(window.cell_texts(), original);
+    button(&window, "Done").invoke_accessible_default_action();
+    assert!(find_column_checkbox(&window, "Size").is_none());
 }
 
 #[test]
@@ -402,7 +429,7 @@ fn resetting_columns_restores_defaults_without_changing_sort() {
     let original = window.cell_texts();
     window.resize_column("name", 350.0, true);
     window.drop_column("name", 360.0);
-    click_header_item(&window, "✓  Size");
+    click_header_item(&window, "Size");
     let saved = Rc::new(RefCell::new(None));
     let recorded = Rc::clone(&saved);
     window.on_columns_changed(move |layout| *recorded.borrow_mut() = Some(layout));
@@ -1504,6 +1531,92 @@ fn preferences_window(save: impl Fn(Preferences) -> Result<(), String> + 'static
         std::future::ready(None)
     });
     window
+}
+
+#[test]
+fn preferences_font_size_steps_validates_and_applies_and_dialog_resizes() {
+    let submitted = Rc::new(RefCell::new(Vec::new()));
+    let recorded = Rc::clone(&submitted);
+    let window = preferences_window(move |preferences| {
+        recorded.borrow_mut().push(preferences);
+        Ok(())
+    });
+    let driver = window.driver();
+    drive_window(&window, async move {
+        driver.click(OPEN_PREFERENCES).await.unwrap();
+        // Invalid font size is rejected cleanly.
+        driver.set_text("Font size", "30").await.unwrap();
+        driver.click("Apply").await.unwrap();
+        assert_eq!(
+            driver
+                .text_value("Preferences error")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("Enter a font size from 9 to 24 px.")
+        );
+        // Stepper buttons adjust font size within bounds.
+        driver.set_text("Font size", "15").await.unwrap();
+        driver.click("Increase font size").await.unwrap();
+        assert_eq!(
+            driver.editor_text("Font size").await.unwrap().as_deref(),
+            Some("16")
+        );
+        driver.click("Decrease font size").await.unwrap();
+        assert_eq!(
+            driver.editor_text("Font size").await.unwrap().as_deref(),
+            Some("15")
+        );
+        // Drag-resizing the Preferences corner grip enlarges the dialog.
+        let (before_x, before_y) = driver
+            .on_ui(|ui| {
+                let pos = find_labelled(ui, AccessibleRole::Slider, "Resize preferences dialog")
+                    .expect("preferences resize grip")
+                    .absolute_position();
+                (pos.x, pos.y)
+            })
+            .await
+            .unwrap();
+        let start = slint::LogicalPosition::new(before_x + 4.0, before_y + 4.0);
+        let end = slint::LogicalPosition::new(start.x + 30.0, start.y + 10.0);
+        driver
+            .on_ui(move |ui| {
+                let win = ui.window();
+                win.dispatch_event(WindowEvent::PointerPressed {
+                    position: start,
+                    button: PointerEventButton::Left,
+                });
+                win.dispatch_event(WindowEvent::PointerMoved { position: end });
+                win.dispatch_event(WindowEvent::PointerReleased {
+                    position: end,
+                    button: PointerEventButton::Left,
+                });
+            })
+            .await
+            .unwrap();
+        let after_x = driver
+            .on_ui(|ui| {
+                find_labelled(ui, AccessibleRole::Slider, "Resize preferences dialog")
+                    .expect("preferences resize grip")
+                    .absolute_position()
+                    .x
+            })
+            .await
+            .unwrap();
+        assert!(
+            after_x > before_x,
+            "dragging the resize grip should widen Preferences ({before_x} -> {after_x})"
+        );
+        // Apply saves the new font size and marks the dialog clean.
+        driver.click("Apply").await.unwrap();
+        assert!(matches!(
+            driver.click("Apply").await,
+            Err(DriveError::Disabled(_))
+        ));
+    });
+    let saved = submitted.borrow();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].font_size.get(), 15);
 }
 
 #[test]
@@ -2693,7 +2806,12 @@ fn theme_falls_back_to_style_default_and_overrides_system_accent_in_every_style(
 
         // Selecting a custom accent overrides the green system accent everywhere while keeping
         // neutral button/field surfaces untouched.
-        window.apply_appearance(AccentColor::Blue, torrentide_core::Density::Normal, true);
+        window.apply_appearance(
+            AccentColor::Blue,
+            torrentide_core::Density::Normal,
+            FontSize::DEFAULT,
+            true,
+        );
         let custom = window.ui().theme_colors();
         assert_eq!(custom.accent_background, custom_blue);
         assert_eq!(custom.accent_foreground, white);
@@ -2719,7 +2837,12 @@ fn theme_falls_back_to_style_default_and_overrides_system_accent_in_every_style(
 
         // Switching back to Default restores fallback to the system accent, and clearing the
         // system accent restores the built-in style default.
-        window.apply_appearance(AccentColor::Default, torrentide_core::Density::Normal, true);
+        window.apply_appearance(
+            AccentColor::Default,
+            torrentide_core::Density::Normal,
+            FontSize::DEFAULT,
+            true,
+        );
         assert_eq!(
             window.ui().theme_colors().accent_background,
             fallback_with_system.accent_background

@@ -612,6 +612,7 @@ fn save_preferences(
     updated.appearance.style = preferences.style;
     updated.appearance.accent = preferences.accent;
     updated.appearance.density = preferences.density;
+    updated.appearance.font_size = preferences.font_size;
     updated.appearance.alternating_rows = preferences.alternating_rows;
     updated.log.level = preferences.log_level;
     updated.speed = preferences.speed;

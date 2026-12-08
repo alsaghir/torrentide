@@ -179,7 +179,7 @@ pub(super) trait Ui {
     fn close_magnet_dialog(&self);
     fn apply_scheme(&self, scheme: ColorScheme);
     fn set_running_preferences(&self, preferences: &Preferences);
-    fn apply_appearance(&self, accent: i32, density: i32, alternating_rows: bool);
+    fn apply_appearance(&self, accent: i32, density: i32, font_size: i32, alternating_rows: bool);
     fn mark_preferences_clean(&self);
     fn mark_options_clean(&self);
     fn set_remove_confirmation(&self, confirmation: RemoveConfirmation);

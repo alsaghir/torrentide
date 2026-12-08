@@ -101,6 +101,7 @@ fn input_error(error: InputError) -> PreferencesError {
         InputError::Ratio => PreferencesError::Ratio,
         InputError::Minutes => PreferencesError::Minutes,
         InputError::DownloadFirst => PreferencesError::DownloadFirst,
+        InputError::FontSize => PreferencesError::FontSize,
     }
 }
 
@@ -292,7 +293,9 @@ impl Ui for Binding {
             visible: choice.visible,
         }).collect();
         self.0.set_columns(ModelRc::new(VecModel::from(columns)));
-        self.0.set_column_choices(ModelRc::new(VecModel::from(choices)));
+        sync_model(&self.0.get_column_choices(), choices, |model| {
+            self.0.set_column_choices(model);
+        });
         self.0.set_table_width(columns_total(&self.0.get_columns()));
     }
 
@@ -374,9 +377,10 @@ impl Ui for Binding {
             .set_running_preferences(Draft::from(preferences).into());
     }
 
-    fn apply_appearance(&self, accent: i32, density: i32, alternating_rows: bool) {
+    fn apply_appearance(&self, accent: i32, density: i32, font_size: i32, alternating_rows: bool) {
         self.0.invoke_apply_accent(accent);
         self.0.set_ui_density(density);
+        self.0.invoke_apply_font_size(font_size);
         self.0.set_alternating_rows(alternating_rows);
     }
 
@@ -810,6 +814,7 @@ impl From<PreferencesDraft> for Draft {
             style: draft.style,
             accent: draft.accent,
             density: draft.density,
+            font_size: draft.font_size.into(),
             alternating_rows: draft.alternating_rows,
             log_level: draft.log_level,
             create_subfolder: draft.create_subfolder,
@@ -845,6 +850,7 @@ impl From<Draft> for PreferencesDraft {
             style: draft.style,
             accent: draft.accent,
             density: draft.density,
+            font_size: draft.font_size.into(),
             alternating_rows: draft.alternating_rows,
             log_level: draft.log_level,
             create_subfolder: draft.create_subfolder,

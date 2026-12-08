@@ -6,6 +6,7 @@ import { Palette } from "std-widgets.slint";
 export global Theme {
     // 0 = style default, 1 = Blue, 2 = Teal, 3 = Green, 4 = Purple, 5 = Orange, 6 = Red.
     in-out property <int> accent-index: 0;
+    in-out property <length> font-size: 13px;
 
     out property <color> custom-accent:
         accent-index == 1 ? #0078d4

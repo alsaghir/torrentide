@@ -500,6 +500,10 @@ fn status_for(id: TorrentId, state: TorrentState) -> TorrentStatus {
         session_downloaded: 0,
         connected_seeds: 0,
         connected_peers: 0,
+        finished: false,
+        tracker: None,
+        save_path: None,
+        private: false,
     }
 }
 

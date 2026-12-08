@@ -37,6 +37,32 @@ impl ColumnId {
     pub const PEERS: Self = Self::new("peers");
     /// The timestamp when the torrent was added.
     pub const ADDED_ON: Self = Self::new("added_on");
+    /// Primary tracker host name (matching `BiglyBT`'s `Tracker Name` column).
+    pub const TRACKER_NAME: Self = Self::new("tracker_name");
+    /// Primary tracker status label.
+    pub const TRACKER_STATUS: Self = Self::new("tracker_status");
+    /// Bytes downloaded and verified.
+    pub const DOWNLOADED: Self = Self::new("downloaded");
+    /// Lifetime bytes uploaded.
+    pub const UPLOADED: Self = Self::new("uploaded");
+    /// Remaining wanted bytes to download.
+    pub const REMAINING: Self = Self::new("remaining");
+    /// Timestamp when the torrent completed.
+    pub const COMPLETED_ON: Self = Self::new("completed_on");
+    /// Output folder path on disk.
+    pub const SAVE_PATH: Self = Self::new("save_path");
+    /// 40-character hexadecimal v1 info hash.
+    pub const INFO_HASH: Self = Self::new("info_hash");
+    /// Whether the torrent has the private flag set.
+    pub const PRIVATE: Self = Self::new("private");
+    /// Bytes downloaded during the current engine session.
+    pub const SESSION_DOWNLOADED: Self = Self::new("session_downloaded");
+    /// Bytes uploaded during the current engine session.
+    pub const SESSION_UPLOADED: Self = Self::new("session_uploaded");
+    /// Tracker-reported swarm seeder count.
+    pub const SWARM_SEEDS: Self = Self::new("swarm_seeds");
+    /// Tracker-reported swarm peer (leecher) count.
+    pub const SWARM_PEERS: Self = Self::new("swarm_peers");
 
     /// Creates a key from a stable string.
     #[must_use]
@@ -136,7 +162,7 @@ impl From<&TorrentStatus> for Activity {
             TorrentState::Paused => Self::Paused,
             TorrentState::Queued => Self::Queued,
             TorrentState::Failed(_) => Self::Failed,
-            TorrentState::Running if status.size > 0 && status.done >= status.size => Self::Seeding,
+            TorrentState::Running if status.is_complete() => Self::Seeding,
             TorrentState::Running => Self::Downloading,
         }
     }
@@ -191,6 +217,8 @@ pub enum CellValue {
     Eta(Eta),
     /// A non-negative integer count (seeds, peers).
     Count(u32),
+    /// An optional non-negative integer count (e.g. tracker-reported swarm counts).
+    OptionalCount(Option<u32>),
     /// A Unix timestamp in seconds, displayed in UTC.
     Timestamp(i64),
     /// A completed fraction, clamped to 0–1 for display.
@@ -223,6 +251,7 @@ impl CellValue {
             (Self::Duration(a), Self::Duration(b)) => a.cmp(b),
             (Self::Eta(a), Self::Eta(b)) => a.cmp(b),
             (Self::Count(a), Self::Count(b)) => a.cmp(b),
+            (Self::OptionalCount(a), Self::OptionalCount(b)) => a.cmp(b),
             (Self::Timestamp(a), Self::Timestamp(b)) => a.cmp(b),
             (Self::State(a), Self::State(b)) => a.cmp(b),
             _ => self.rank().cmp(&other.rank()),
@@ -241,7 +270,8 @@ impl CellValue {
             Self::Duration(_) => 7,
             Self::Eta(_) => 8,
             Self::Count(_) => 9,
-            Self::Timestamp(_) => 10,
+            Self::OptionalCount(_) => 10,
+            Self::Timestamp(_) => 11,
         }
     }
 }
@@ -255,11 +285,11 @@ impl fmt::Display for CellValue {
             Self::Rate(0) | Self::Eta(Eta::None) => Ok(()),
             Self::Rate(bytes) => Rate(*bytes).fmt(f),
             Self::Ratio(Some(ratio)) => write!(f, "{:.2}", ratio.as_f64()),
-            Self::Ratio(None) => f.write_str("—"),
+            Self::Ratio(None) | Self::OptionalCount(None) => f.write_str("—"),
             Self::Duration(elapsed) => write_duration(f, *elapsed),
             Self::Eta(Eta::Finite(remaining)) => write_duration(f, *remaining),
             Self::Eta(Eta::Infinite) => f.write_str("∞"),
-            Self::Count(count) => write!(f, "{count}"),
+            Self::Count(count) | Self::OptionalCount(Some(count)) => write!(f, "{count}"),
             Self::Timestamp(unix) => write_timestamp(f, *unix),
             Self::Progress(fraction) => {
                 let fraction = fraction.clamp(0.0, 1.0);
@@ -393,8 +423,12 @@ const BUILTIN: &[Column] = &[
         min_width: 60,
         default_visible: true,
         value: |torrent| {
-            let TorrentStatus { size, done, .. } = torrent.status;
-            CellValue::progress(done, size)
+            if torrent.status.is_complete() {
+                CellValue::Progress(1.0)
+            } else {
+                let TorrentStatus { size, done, .. } = torrent.status;
+                CellValue::progress(done, size)
+            }
         },
     },
     Column {
@@ -477,6 +511,153 @@ const BUILTIN: &[Column] = &[
         min_width: 90,
         default_visible: false,
         value: |torrent| CellValue::Timestamp(torrent.added_at),
+    },
+    Column {
+        id: ColumnId::TRACKER_NAME,
+        align: Align::Start,
+        kind: CellKind::Text,
+        default_width: 130,
+        min_width: 70,
+        default_visible: false,
+        value: |torrent| {
+            CellValue::Text(
+                torrent
+                    .status
+                    .tracker
+                    .as_ref()
+                    .map_or_default(|t| t.name.clone()),
+            )
+        },
+    },
+    Column {
+        id: ColumnId::TRACKER_STATUS,
+        align: Align::Start,
+        kind: CellKind::Text,
+        default_width: 120,
+        min_width: 70,
+        default_visible: false,
+        value: |torrent| {
+            CellValue::Text(
+                torrent
+                    .status
+                    .tracker
+                    .as_ref()
+                    .map_or_default(|t| t.status.clone()),
+            )
+        },
+    },
+    Column {
+        id: ColumnId::DOWNLOADED,
+        align: Align::End,
+        kind: CellKind::Text,
+        default_width: 95,
+        min_width: 55,
+        default_visible: false,
+        value: |torrent| CellValue::Bytes(torrent.status.done),
+    },
+    Column {
+        id: ColumnId::UPLOADED,
+        align: Align::End,
+        kind: CellKind::Text,
+        default_width: 95,
+        min_width: 55,
+        default_visible: false,
+        value: |torrent| CellValue::Bytes(torrent.uploaded),
+    },
+    Column {
+        id: ColumnId::REMAINING,
+        align: Align::End,
+        kind: CellKind::Text,
+        default_width: 95,
+        min_width: 55,
+        default_visible: false,
+        value: |torrent| CellValue::Bytes(torrent.status.size.saturating_sub(torrent.status.done)),
+    },
+    Column {
+        id: ColumnId::COMPLETED_ON,
+        align: Align::End,
+        kind: CellKind::Text,
+        default_width: 140,
+        min_width: 90,
+        default_visible: false,
+        value: |torrent| CellValue::Timestamp(torrent.completed_at.unwrap_or(0)),
+    },
+    Column {
+        id: ColumnId::SAVE_PATH,
+        align: Align::Start,
+        kind: CellKind::Text,
+        default_width: 200,
+        min_width: 90,
+        default_visible: false,
+        value: |torrent| {
+            CellValue::Text(
+                torrent
+                    .status
+                    .save_path
+                    .as_ref()
+                    .map_or_default(|p| p.to_string_lossy().into_owned()),
+            )
+        },
+    },
+    Column {
+        id: ColumnId::INFO_HASH,
+        align: Align::Start,
+        kind: CellKind::Text,
+        default_width: 180,
+        min_width: 90,
+        default_visible: false,
+        value: |torrent| CellValue::Text(torrent.status.id.to_string()),
+    },
+    Column {
+        id: ColumnId::PRIVATE,
+        align: Align::Start,
+        kind: CellKind::Text,
+        default_width: 65,
+        min_width: 45,
+        default_visible: false,
+        value: |torrent| {
+            CellValue::Text(if torrent.status.private { "Yes" } else { "No" }.to_owned())
+        },
+    },
+    Column {
+        id: ColumnId::SESSION_DOWNLOADED,
+        align: Align::End,
+        kind: CellKind::Text,
+        default_width: 95,
+        min_width: 55,
+        default_visible: false,
+        value: |torrent| CellValue::Bytes(torrent.status.session_downloaded),
+    },
+    Column {
+        id: ColumnId::SESSION_UPLOADED,
+        align: Align::End,
+        kind: CellKind::Text,
+        default_width: 95,
+        min_width: 55,
+        default_visible: false,
+        value: |torrent| CellValue::Bytes(torrent.status.session_uploaded),
+    },
+    Column {
+        id: ColumnId::SWARM_SEEDS,
+        align: Align::End,
+        kind: CellKind::Text,
+        default_width: 85,
+        min_width: 45,
+        default_visible: false,
+        value: |torrent| {
+            CellValue::OptionalCount(torrent.status.tracker.as_ref().and_then(|t| t.seeds))
+        },
+    },
+    Column {
+        id: ColumnId::SWARM_PEERS,
+        align: Align::End,
+        kind: CellKind::Text,
+        default_width: 85,
+        min_width: 45,
+        default_visible: false,
+        value: |torrent| {
+            CellValue::OptionalCount(torrent.status.tracker.as_ref().and_then(|t| t.peers))
+        },
     },
 ];
 

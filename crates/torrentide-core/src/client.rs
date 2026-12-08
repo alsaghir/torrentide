@@ -280,7 +280,7 @@ impl Totals {
 }
 
 fn is_seeding(status: &TorrentStatus) -> bool {
-    status.state == TorrentState::Running && status.done >= status.size
+    status.state == TorrentState::Running && status.is_complete()
 }
 
 /// A torrent that finished downloading during this client run.

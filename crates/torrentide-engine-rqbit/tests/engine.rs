@@ -897,11 +897,17 @@ async fn every_file_can_be_unwanted() {
 
     wait_for_state(&engine, id, TorrentState::Running).await;
     assert!(engine.files(id).unwrap().iter().all(|file| !file.wanted));
+    let skipped = status(&engine, id).unwrap();
+    assert_eq!(skipped.size, 0);
+    assert_eq!(skipped.done, 0);
+    assert!(skipped.finished);
+    assert!(skipped.is_complete());
     engine
         .set_wanted_files(id, &HashSet::from([0]))
         .await
         .unwrap();
     assert!(engine.files(id).unwrap()[0].wanted);
+    assert!(!status(&engine, id).unwrap().is_complete());
     engine.stop().await;
 }
 

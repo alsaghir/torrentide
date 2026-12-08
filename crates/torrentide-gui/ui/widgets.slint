@@ -9,7 +9,7 @@ export component ActionButton inherits Rectangle {
     in property <bool> primary: false;
     callback clicked();
 
-    height: 28px;
+    height: max(28px, Theme.font-size + 14px);
     horizontal-stretch: 0;
     border-radius: 4px;
     border-width: root.primary ? 0px : 1px;
@@ -72,7 +72,7 @@ export component ThemedCheckBox inherits Rectangle {
     in property <bool> enabled: true;
     callback toggled();
 
-    height: 20px;
+    height: max(20px, Theme.font-size + 6px);
     accessible-role: checkbox;
     accessible-label: root.text;
     accessible-checked: root.checked;
@@ -94,7 +94,7 @@ export component ThemedCheckBox inherits Rectangle {
 
             Rectangle {
                 width: 16px;
-                height: 16px;
+                height: max(16px, Theme.font-size + 3px);
                 y: (parent.height - self.height) / 2;
                 border-radius: 3px;
                 border-width: root.checked ? 0px : 1px;
@@ -179,7 +179,7 @@ export component TextField inherits FieldFrame {
     callback edited(string);
     forward-focus: input;
 
-    height: 28px;
+    height: max(28px, Theme.font-size + 14px);
     min-width: 80px;
     preferred-width: 160px;
     horizontal-stretch: 1;
@@ -337,7 +337,7 @@ export component ThemedComboBox inherits Rectangle {
     in-out property <int> current-index: 0;
     in property <bool> enabled: true;
     out property <string> current-value: root.model[root.current-index];
-    private property <length> item-height: 26px;
+    private property <length> item-height: max(26px, Theme.font-size + 12px);
 
     function select(index: int) {
         if root.enabled && index >= 0 && index < root.model.length {
@@ -351,7 +351,7 @@ export component ThemedComboBox inherits Rectangle {
         }
     }
 
-    height: 28px;
+    height: max(28px, Theme.font-size + 14px);
     min-width: 120px;
     horizontal-stretch: 1;
     vertical-stretch: 0;
@@ -519,7 +519,7 @@ export component TableCell inherits Rectangle {
         x: 6px;
         y: (parent.height - self.height) / 2;
         width: max(0px, parent.width - 12px);
-        height: 16px;
+        height: max(16px, Theme.font-size + 3px);
         border-radius: 3px;
         background: Palette.foreground.with-alpha(0.10);
 
@@ -551,7 +551,7 @@ export component DetailTab inherits Rectangle {
     callback picked();
 
     horizontal-stretch: 0;
-    height: 28px;
+    height: max(28px, Theme.font-size + 14px);
     border-top-left-radius: 4px;
     border-top-right-radius: 4px;
     background: root.selected ? Palette.background

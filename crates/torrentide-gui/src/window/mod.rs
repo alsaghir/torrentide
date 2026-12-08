@@ -19,7 +19,7 @@ use slint::{EventLoopError, Model, PlatformError, VecModel};
 use tokio::sync::oneshot;
 use tokio::sync::watch;
 use torrentide_core::{
-    self, AccentColor, Behaviour, ColorScheme, ColumnLayout, Density, Magnet, PeerAddr,
+    self, AccentColor, Behaviour, ColorScheme, ColumnLayout, Density, FontSize, Magnet, PeerAddr,
     SortDirection, Table, TableSort, Torrent, TorrentDetails, TorrentId, TorrentOverrides, Url,
     WidgetStyle, WindowGeometry,
 };
@@ -636,6 +636,7 @@ pub struct Window {
     scheme: ValueCell<ColorScheme>,
     accent: ValueCell<AccentColor>,
     density: ValueCell<Density>,
+    font_size: ValueCell<FontSize>,
     alternating_rows: ValueCell<bool>,
     registry: Vec<Column>,
     layout: RefCell<TableLayout>,
@@ -765,6 +766,7 @@ impl Window {
             scheme: ValueCell::default(),
             accent: ValueCell::default(),
             density: ValueCell::default(),
+            font_size: ValueCell::default(),
             alternating_rows: ValueCell::new(true),
             sort: ValueCell::new(layout.sort),
             registry: columns,
@@ -833,6 +835,7 @@ impl Window {
         ui.apply_appearance(
             crate::preferences::accent_index(self.accent.get()),
             crate::preferences::density_index(self.density.get()),
+            i32::from(self.font_size.get().get()),
             self.alternating_rows.get(),
         );
         ui.set_remove_confirmation(self.remove_confirmation.get());
@@ -1154,7 +1157,12 @@ impl Window {
     {
         self.apply_remove_confirmation(RemoveConfirmation::from(&running.behaviour));
         self.apply_scheme(running.color_scheme);
-        self.apply_appearance(running.accent, running.density, running.alternating_rows);
+        self.apply_appearance(
+            running.accent,
+            running.density,
+            running.font_size,
+            running.alternating_rows,
+        );
         self.apply_behaviour(running.behaviour.clone());
         self.preferences.replace(Some(Rc::new(Panel {
             current: Box::new(current),
@@ -1168,13 +1176,21 @@ impl Window {
         self.ui().apply_scheme(scheme);
     }
 
-    fn apply_appearance(&self, accent: AccentColor, density: Density, alternating_rows: bool) {
+    fn apply_appearance(
+        &self,
+        accent: AccentColor,
+        density: Density,
+        font_size: FontSize,
+        alternating_rows: bool,
+    ) {
         self.accent.set(accent);
         self.density.set(density);
+        self.font_size.set(font_size);
         self.alternating_rows.set(alternating_rows);
         self.ui().apply_appearance(
             crate::preferences::accent_index(accent),
             crate::preferences::density_index(density),
+            i32::from(font_size.get()),
             alternating_rows,
         );
     }
@@ -1210,11 +1226,12 @@ impl Window {
                 return;
             }
         };
-        let (style, scheme, accent, density, alternating_rows) = (
+        let (style, scheme, accent, density, font_size, alternating_rows) = (
             preferences.style,
             preferences.color_scheme,
             preferences.accent,
             preferences.density,
+            preferences.font_size,
             preferences.alternating_rows,
         );
         let confirmation = RemoveConfirmation::from(&preferences.behaviour);
@@ -1240,10 +1257,10 @@ impl Window {
             self.scheme.set(scheme);
             // The new settings are already saved; Slint releases the retired window's keepalive on error.
             let _ = self.replace(style, new);
-            self.apply_appearance(accent, density, alternating_rows);
+            self.apply_appearance(accent, density, font_size, alternating_rows);
         } else {
             self.apply_scheme(scheme);
-            self.apply_appearance(accent, density, alternating_rows);
+            self.apply_appearance(accent, density, font_size, alternating_rows);
             old.set_running_preferences(&preferences);
             old.mark_preferences_clean();
         }

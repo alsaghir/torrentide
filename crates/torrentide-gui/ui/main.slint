@@ -91,6 +91,7 @@ export component MainWindow inherits Window {
     private property <int> draft-style;
     private property <int> draft-accent;
     private property <int> draft-density;
+    private property <string> draft-font-size;
     private property <bool> draft-alternating-rows;
     private property <int> draft-level;
     private property <bool> draft-create-subfolder;
@@ -121,6 +122,7 @@ export component MainWindow inherits Window {
         || draft-style != preferences-baseline.style
         || draft-accent != preferences-baseline.accent
         || draft-density != preferences-baseline.density
+        || draft-font-size != preferences-baseline.font-size
         || draft-alternating-rows != preferences-baseline.alternating-rows
         || draft-level != preferences-baseline.log-level
         || draft-create-subfolder != preferences-baseline.create-subfolder
@@ -149,7 +151,10 @@ export component MainWindow inherits Window {
     private property <bool> col-dragging: false;
     private property <length> col-drag-x: 0px;
     in property <int> ui-density: 1;
+    in-out property <int> ui-font-size: 13;
     in property <bool> alternating-rows: true;
+    private property <length> prefs-width: 720px;
+    private property <length> prefs-height: 540px;
     in-out property <string> preferences-error;
     callback open-preferences();
     callback save-preferences(PreferencesDraft);
@@ -221,8 +226,11 @@ export component MainWindow inherits Window {
     callback files-auto-decreasing-requested();
     callback apply-trackers(string) -> string;
     callback reannounce-requested(string);
-    private property <length> row-height: root.ui-density == 0 ? 22px : root.ui-density == 2 ? 30px : 26px;
-    default-font-size: root.ui-density == 0 ? 12px : root.ui-density == 2 ? 14px : 13px;
+    private property <length> row-height: max(
+        root.ui-font-size * 1px + (root.ui-density == 0 ? 8px : root.ui-density == 2 ? 16px : 12px),
+        root.ui-density == 0 ? 22px : root.ui-density == 2 ? 30px : 26px
+    );
+    default-font-size: root.ui-font-size * 1px;
     private property <bool> modal-open: magnet-dialog.is-open || preferences-dialog.is-open || confirm-removal.is-open;
 
     public function copy-to-clipboard(text: string) {
@@ -254,10 +262,19 @@ export component MainWindow inherits Window {
         }
     }
 
+    private property <length> columns-popup-x: 0px;
+    private property <length> columns-popup-y: 0px;
+
     function open-header-menu(position: Point) {
         table-focus.focus();
-        header-menu.show({ x: position.x - header-menu.absolute-position.x,
-            y: position.y - header-menu.absolute-position.y });
+        root.columns-popup-x = clamp(position.x, 8px, max(8px, root.width - 448px));
+        root.columns-popup-y = clamp(position.y, 8px, max(8px, root.height - 448px));
+        columns-popup.show();
+    }
+
+    function step-font-size(delta: int) {
+        let current = root.draft-font-size.is-float() ? round(root.draft-font-size.to-float()) : 13;
+        root.draft-font-size = "\{clamp(current + delta, 9, 24)}";
     }
     private property <string> magnet-text;
     private property <bool> entry-for-peers;
@@ -300,10 +317,15 @@ export component MainWindow inherits Window {
         Theme.accent-index = index;
     }
 
+    public function apply-font-size(size: int) {
+        root.ui-font-size = size;
+        Theme.font-size = size * 1px;
+    }
+
     public function preferences-draft() -> PreferencesDraft {
         return { folder: draft-folder, port: draft-port, dht: draft-dht, lsd: draft-lsd,
             scheme: draft-scheme, style: draft-style, accent: draft-accent, density: draft-density,
-            alternating-rows: draft-alternating-rows, log-level: draft-level,
+            font-size: draft-font-size, alternating-rows: draft-alternating-rows, log-level: draft-level,
             create-subfolder: draft-create-subfolder, start-paused: draft-start-paused,
             download-first: draft-download-first,
             port-forwarding: draft-port-forwarding,
@@ -325,6 +347,7 @@ export component MainWindow inherits Window {
         root.draft-style = draft.style;
         root.draft-accent = draft.accent;
         root.draft-density = draft.density;
+        root.draft-font-size = draft.font-size;
         root.draft-alternating-rows = draft.alternating-rows;
         root.draft-level = draft.log-level;
         root.draft-create-subfolder = draft.create-subfolder;
@@ -412,6 +435,70 @@ export component MainWindow inherits Window {
         return @tr("Not contacted");
     }
 
+    columns-popup := PopupWindow {
+        close-policy: close-on-click-outside;
+        x: root.columns-popup-x;
+        y: root.columns-popup-y;
+        width: min(440px, max(0px, root.width - 16px));
+        height: min(440px, max(0px, root.height - 16px));
+
+        Rectangle {
+            width: parent.width;
+            height: parent.height;
+            background: Palette.background;
+            border-color: Palette.foreground.with-alpha(0.35);
+            border-width: 1px;
+            border-radius: 6px;
+
+            VerticalLayout {
+                padding: 10px;
+                spacing: 6px;
+
+                Text {
+                    text: @tr("Columns");
+                    font-size: Theme.font-size + 1px;
+                    font-weight: 600;
+                    color: Palette.foreground;
+                }
+
+                col-scroll := ScrollView {
+                    vertical-stretch: 1;
+                    content-height: col-list.height;
+                    col-list := Rectangle {
+                        property <int> half: (root.column-choices.length + 1) / 2;
+                        property <length> item-h: max(22px, Theme.font-size + 8px);
+                        width: max(0px, col-scroll.visible-width - 4px);
+                        height: self.half * (self.item-h + 4px);
+                        for column[idx] in root.column-choices: ThemedCheckBox {
+                            x: idx < parent.half ? 0px : parent.width / 2;
+                            y: (idx < parent.half ? idx : idx - parent.half) * (parent.item-h + 4px);
+                            width: max(0px, parent.width / 2 - 4px);
+                            text: ColumnTitles.of(column.id);
+                            checked: column.visible;
+                            enabled: column.id != "name";
+                            toggled => { root.column-toggled(column.id); }
+                        }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Palette.border; }
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    ActionButton {
+                        text: @tr("Reset columns");
+                        clicked => { root.columns-reset(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    ActionButton {
+                        text: @tr("Done");
+                        clicked => { columns-popup.close(); }
+                    }
+                }
+            }
+        }
+    }
+
     preferences-dialog := PopupWindow {
         // The overlay blocks background clicks without disabling Escape.
         close-policy: close-on-click-outside;
@@ -423,9 +510,9 @@ export component MainWindow inherits Window {
         Rectangle {
             background: #0005;
 
-            Rectangle {
-                width: min(520px, max(0px, parent.width - 32px));
-                height: min(520px, max(0px, parent.height - 32px));
+            prefs-box := Rectangle {
+                width: clamp(root.prefs-width, min(420px, max(0px, parent.width - 32px)), max(0px, parent.width - 32px));
+                height: clamp(root.prefs-height, min(360px, max(0px, parent.height - 32px)), max(0px, parent.height - 32px));
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 background: Palette.background;
@@ -437,7 +524,7 @@ export component MainWindow inherits Window {
                     padding: 16px;
                     spacing: 8px;
 
-                    PreferencesSection { text: @tr("Preferences"); font-size: 20px; }
+                    PreferencesSection { text: @tr("Preferences"); font-size: Theme.font-size + 7px; }
                     HorizontalLayout {
                         spacing: 2px;
                         alignment: start;
@@ -484,6 +571,31 @@ export component MainWindow inherits Window {
                                 accessible-label: @tr("Density");
                                 model: [@tr("Compact"), @tr("Normal"), @tr("Comfortable")];
                                 current-index <=> root.draft-density;
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            PreferencesLabel { text: @tr("Font size (px)"); vertical-alignment: center; }
+                            ActionButton {
+                                text: "−";
+                                accessible-label: @tr("Decrease font size");
+                                clicked => { root.step-font-size(-1); }
+                            }
+                            TextField {
+                                accessible-label: @tr("Font size");
+                                width: 64px;
+                                horizontal-stretch: 0;
+                                text <=> root.draft-font-size;
+                            }
+                            ActionButton {
+                                text: "+";
+                                accessible-label: @tr("Increase font size");
+                                clicked => { root.step-font-size(1); }
+                            }
+                            PreferencesLabel {
+                                text: @tr("(9–24)");
+                                vertical-alignment: center;
+                                color: Palette.foreground.with-alpha(0.7);
                             }
                         }
                         PreferenceToggle { text: @tr("Alternating row shading"); checked <=> root.draft-alternating-rows; }
@@ -591,6 +703,94 @@ export component MainWindow inherits Window {
                         ActionButton {
                             text: @tr("Close");
                             clicked => { root.close-preferences(); }
+                        }
+                    }
+                }
+
+                // Right-edge resize handle.
+                TouchArea {
+                    property <length> start-x;
+                    property <length> start-w;
+                    x: parent.width - 6px;
+                    y: 0px;
+                    width: 6px;
+                    height: max(0px, parent.height - 16px);
+                    mouse-cursor: ew-resize;
+                    pointer-event(event) => {
+                        if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                            self.start-x = self.absolute-position.x + self.mouse-x;
+                            self.start-w = prefs-box.width;
+                        }
+                    }
+                    moved => {
+                        if self.pressed {
+                            let dx = (self.absolute-position.x + self.mouse-x) - self.start-x;
+                            root.prefs-width = clamp(self.start-w + dx * 2, 420px, max(420px, root.width - 32px));
+                        }
+                    }
+                }
+
+                // Bottom-edge resize handle.
+                TouchArea {
+                    property <length> start-y;
+                    property <length> start-h;
+                    x: 0px;
+                    y: parent.height - 6px;
+                    width: max(0px, parent.width - 16px);
+                    height: 6px;
+                    mouse-cursor: ns-resize;
+                    pointer-event(event) => {
+                        if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                            self.start-y = self.absolute-position.y + self.mouse-y;
+                            self.start-h = prefs-box.height;
+                        }
+                    }
+                    moved => {
+                        if self.pressed {
+                            let dy = (self.absolute-position.y + self.mouse-y) - self.start-y;
+                            root.prefs-height = clamp(self.start-h + dy * 2, 360px, max(360px, root.height - 32px));
+                        }
+                    }
+                }
+
+                // Bottom-right corner resize grip.
+                Rectangle {
+                    x: parent.width - 16px;
+                    y: parent.height - 16px;
+                    width: 16px;
+                    height: 16px;
+                    Text {
+                        text: "◢";
+                        font-size: 10px;
+                        color: prefs-resize-grip.has-hover || prefs-resize-grip.pressed
+                            ? Theme.accent-background : Palette.foreground.with-alpha(0.45);
+                        horizontal-alignment: right;
+                        vertical-alignment: bottom;
+                        accessible-role: none;
+                    }
+                    prefs-resize-grip := TouchArea {
+                        property <length> start-x;
+                        property <length> start-y;
+                        property <length> start-w;
+                        property <length> start-h;
+                        mouse-cursor: nwse-resize;
+                        accessible-role: slider;
+                        accessible-label: @tr("Resize preferences dialog");
+                        pointer-event(event) => {
+                            if event.button == PointerEventButton.left && event.kind == PointerEventKind.down {
+                                self.start-x = self.absolute-position.x + self.mouse-x;
+                                self.start-y = self.absolute-position.y + self.mouse-y;
+                                self.start-w = prefs-box.width;
+                                self.start-h = prefs-box.height;
+                            }
+                        }
+                        moved => {
+                            if self.pressed {
+                                let dx = (self.absolute-position.x + self.mouse-x) - self.start-x;
+                                let dy = (self.absolute-position.y + self.mouse-y) - self.start-y;
+                                root.prefs-width = clamp(self.start-w + dx * 2, 420px, max(420px, root.width - 32px));
+                                root.prefs-height = clamp(self.start-h + dy * 2, 360px, max(360px, root.height - 32px));
+                            }
                         }
                     }
                 }
@@ -961,20 +1161,19 @@ export component MainWindow inherits Window {
           VerticalLayout {
             width: max(table-scroll.visible-width, root.table-width);
             height: table-scroll.visible-height;
-            header-menu := ContextMenuArea {
-                enabled: false;
+            header-row := Rectangle {
                 height: root.row-height;
-
-                Rectangle {
-                    background: Palette.alternate-background;
-                }
+                background: Palette.alternate-background;
 
                 TouchArea {
                     pointer-event(event) => {
                         if event.kind == PointerEventKind.down {
                             table-focus.focus();
                             if event.button == PointerEventButton.right {
-                                header-menu.show({ x: self.mouse-x, y: self.mouse-y });
+                                root.open-header-menu({
+                                    x: self.absolute-position.x + self.mouse-x,
+                                    y: self.absolute-position.y + self.mouse-y,
+                                });
                             }
                         }
                     }
@@ -1017,20 +1216,6 @@ export component MainWindow inherits Window {
                     y: parent.height - 1px;
                     height: 1px;
                     background: Palette.border;
-                }
-
-                Menu {
-                    for column in root.column-choices: MenuItem {
-                        // Context menu entries have no native checked state in Slint.
-                        title: column.visible ? @tr("✓  {0}", ColumnTitles.of(column.id)) : ColumnTitles.of(column.id);
-                        enabled: column.id != "name";
-                        activated => { root.column-toggled(column.id); }
-                    }
-                    MenuSeparator {}
-                    MenuItem {
-                        title: @tr("Reset columns");
-                        activated => { root.columns-reset(); }
-                    }
                 }
             }
 

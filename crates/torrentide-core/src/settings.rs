@@ -68,6 +68,9 @@ pub struct Appearance {
     /// Table row height and typography density.
     #[serde(skip_serializing_if = "Density::is_default")]
     pub density: Density,
+    /// Base UI font size in logical pixels (`9..=24`, default `13`).
+    #[serde(default, skip_serializing_if = "FontSize::is_default")]
+    pub font_size: FontSize,
     /// Subtle alternating row shading in tables.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub alternating_rows: bool,
@@ -80,8 +83,90 @@ impl Default for Appearance {
             style: WidgetStyle::default(),
             accent: AccentColor::default(),
             density: Density::default(),
+            font_size: FontSize::default(),
             alternating_rows: true,
         }
+    }
+}
+
+/// Base UI font size in logical pixels, bounded to readable desktop sizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
+pub struct FontSize(u8);
+
+impl FontSize {
+    /// Smallest supported UI font size in logical pixels.
+    pub const MIN: u8 = 9;
+    /// Default UI font size in logical pixels.
+    pub const DEFAULT: Self = Self(13);
+    /// Largest supported UI font size in logical pixels.
+    pub const MAX: u8 = 24;
+
+    /// Creates a font size if `px` is within [`Self::MIN`]..=[`Self::MAX`].
+    ///
+    /// # Errors
+    ///
+    /// [`FontSizeError`] when `px` is outside the supported range.
+    pub const fn new(px: u8) -> Result<Self, FontSizeError> {
+        if px >= Self::MIN && px <= Self::MAX {
+            Ok(Self(px))
+        } else {
+            Err(FontSizeError)
+        }
+    }
+
+    /// Logical pixel size.
+    #[must_use]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "Serde passes a reference to the predicate"
+    )]
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for FontSize {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Font size outside the supported range (`9..=24` logical pixels).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("expected a font size from 9 to 24 px")]
+pub struct FontSizeError;
+
+impl TryFrom<u8> for FontSize {
+    type Error = FontSizeError;
+
+    fn try_from(px: u8) -> Result<Self, Self::Error> {
+        Self::new(px)
+    }
+}
+
+impl From<FontSize> for u8 {
+    fn from(size: FontSize) -> Self {
+        size.0
+    }
+}
+
+impl FromStr for FontSize {
+    type Err = FontSizeError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let px: u8 = text.trim().parse().map_err(|_parse_error| FontSizeError)?;
+        Self::new(px)
+    }
+}
+
+impl fmt::Display for FontSize {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
     }
 }
 
@@ -624,6 +709,7 @@ impl Settings {
                 style: WidgetStyle::Fluent,
                 accent: AccentColor::Default,
                 density: Density::Normal,
+                font_size: FontSize::DEFAULT,
                 alternating_rows: true,
             },
             log: Log {
@@ -846,6 +932,23 @@ mod tests {
                 assert!(text.contains(&format!("level = \"{level_text}\"")));
                 assert_eq!(Settings::from_toml(&text).unwrap(), expected);
             }
+        }
+    }
+
+    #[test]
+    fn appearance_font_size_round_trips_and_rejects_out_of_range() {
+        let mut expected = settings();
+        expected.appearance.font_size = FontSize::new(16).unwrap();
+        let text = expected.to_toml().unwrap();
+        assert!(text.contains("font_size = 16"), "{text}");
+        assert_eq!(Settings::from_toml(&text).unwrap(), expected);
+
+        for invalid in [0, 8, 25, 99] {
+            let text = format!("{DOCUMENT}\n[appearance]\nfont_size = {invalid}");
+            assert!(
+                matches!(Settings::from_toml(&text), Err(SettingsError::Invalid(_))),
+                "expected invalid font_size {invalid}"
+            );
         }
     }
 

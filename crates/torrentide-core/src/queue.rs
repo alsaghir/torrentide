@@ -38,7 +38,7 @@ impl From<&crate::TorrentStatus> for Kind {
         match status.state {
             Failed(_) => Self::Failed,
             FetchingMetadata | Checking | Moving => Self::Download,
-            _ if status.size > 0 && status.done >= status.size => Self::Seed,
+            _ if status.is_complete() => Self::Seed,
             _ => Self::Download,
         }
     }
@@ -181,7 +181,24 @@ mod tests {
             session_downloaded: 0,
             connected_seeds: 0,
             connected_peers: 0,
+            finished: false,
+            tracker: None,
+            save_path: None,
+            private: false,
         }
+    }
+
+    #[test]
+    fn queue_all_skipped_torrent_uses_seed_slot_while_unknown_metadata_uses_download_slot() {
+        let mut skipped = status(TorrentState::Running, 0);
+        skipped.size = 0;
+        skipped.finished = true;
+        assert_eq!(Kind::from(&skipped), Seed);
+
+        let mut pending = status(TorrentState::Paused, 0);
+        pending.size = 0;
+        pending.finished = false;
+        assert_eq!(Kind::from(&pending), Download);
     }
 
     #[test]

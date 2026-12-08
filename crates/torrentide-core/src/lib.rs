@@ -36,11 +36,13 @@ pub use seeding::ShareRatio;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 pub use settings::{
     AccentColor, Appearance, Behaviour, BitTorrent, ColorScheme, ColumnLayout, Connection, Density,
-    Downloads, Extension, ExtensionError, LoadedSettings, Log, LogLevel, Queue, Ratio, RatioError,
-    Seeding, Settings, SettingsError, SettingsFile, SettingsFileError, SortDirection, Speed, Table,
-    TableSort, WidgetStyle, WindowGeometry,
+    Downloads, Extension, ExtensionError, FontSize, FontSizeError, LoadedSettings, Log, LogLevel,
+    Queue, Ratio, RatioError, Seeding, Settings, SettingsError, SettingsFile, SettingsFileError,
+    SortDirection, Speed, Table, TableSort, WidgetStyle, WindowGeometry,
 };
-pub use tracker::{TrackerError, TrackerListError, parse_tracker, parse_trackers};
+pub use tracker::{
+    TrackerError, TrackerListError, parse_tracker, parse_trackers, tracker_name_from_url,
+};
 pub use url::Url;
 
 /// An error from a dependency, kept as the `source` of a Torrentide error.
@@ -200,6 +202,19 @@ impl TorrentState {
     }
 }
 
+/// Summary of a torrent's primary tracker for table columns.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrackerSummary {
+    /// Display name matching `BiglyBT`'s `Tracker Name` column.
+    pub name: String,
+    /// Human-readable tracker status (`Working`, `Updating`, `Stopped`, `Rejected`, `Failed`, `Not contacted`).
+    pub status: String,
+    /// Tracker-reported seeder count, if known.
+    pub seeds: Option<u32>,
+    /// Tracker-reported leecher count, if known.
+    pub peers: Option<u32>,
+}
+
 /// A torrent as seen at one moment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TorrentStatus {
@@ -226,6 +241,24 @@ pub struct TorrentStatus {
     pub connected_seeds: u32,
     /// Connected peers (seeders and leechers); zero unless running.
     pub connected_peers: u32,
+    /// Whether every wanted byte is complete according to the engine (also `true` when metadata
+    /// is known and every file is skipped, so `size == 0` and `done == 0`).
+    pub finished: bool,
+    /// Primary tracker summary, if the torrent has at least one tracker.
+    pub tracker: Option<TrackerSummary>,
+    /// Directory where this torrent's files are stored, if known.
+    pub save_path: Option<PathBuf>,
+    /// Whether the torrent's private flag is set.
+    pub private: bool,
+}
+
+impl TorrentStatus {
+    /// Whether every wanted byte of this torrent is complete (including when all files are
+    /// skipped after metadata is known).
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        self.done >= self.size && (self.size > 0 || self.finished)
+    }
 }
 
 /// Static metadata and storage location of one torrent.

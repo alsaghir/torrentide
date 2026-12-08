@@ -7,6 +7,7 @@ export struct PreferencesDraft {
     style: int,
     accent: int,
     density: int,
+    font-size: string,
     alternating-rows: bool,
     log-level: int,
     create-subfolder: bool,
@@ -30,7 +31,7 @@ export struct PreferencesDraft {
 }
 
 export enum PreferencesError {
-    folder, port, save, folder-encoding, browse, download-limit, upload-limit, queue-maximum, ratio, minutes, download-first
+    folder, port, save, folder-encoding, browse, download-limit, upload-limit, queue-maximum, ratio, minutes, download-first, font-size
 }
 
 export global InputErrors {
@@ -52,6 +53,9 @@ export global InputErrors {
         if kind == PreferencesError.minutes { return @tr("Enter a seeding time from 1 to 4294967295 minutes."); }
         if kind == PreferencesError.download-first {
             return @tr("Enter file extensions such as .mkv;.mp4, separated by semicolons, commas or spaces.");
+        }
+        if kind == PreferencesError.font-size {
+            return @tr("Enter a font size from 9 to 24 px.");
         }
         return @tr("Could not save preferences: {}", detail);
     }
@@ -171,6 +175,19 @@ export global ColumnTitles {
         if id == "seeds" { return @tr("Seeds"); }
         if id == "peers" { return @tr("Peers"); }
         if id == "added_on" { return @tr("Added On"); }
+        if id == "tracker_name" { return @tr("Tracker Name"); }
+        if id == "tracker_status" { return @tr("Tracker Status"); }
+        if id == "downloaded" { return @tr("Downloaded"); }
+        if id == "uploaded" { return @tr("Uploaded"); }
+        if id == "remaining" { return @tr("Remaining"); }
+        if id == "completed_on" { return @tr("Completed On"); }
+        if id == "save_path" { return @tr("Save Path"); }
+        if id == "info_hash" { return @tr("Info Hash"); }
+        if id == "private" { return @tr("Private"); }
+        if id == "session_downloaded" { return @tr("Session Down"); }
+        if id == "session_uploaded" { return @tr("Session Up"); }
+        if id == "swarm_seeds" { return @tr("Swarm Seeds"); }
+        if id == "swarm_peers" { return @tr("Swarm Peers"); }
         return id;
     }
 }

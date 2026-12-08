@@ -916,7 +916,8 @@ fn edited_column_layout_is_saved_and_restored_after_restart() {
             .open_header_menu("Name")
             .await
             .expect("open the column menu");
-        driver.click_menu_item("✓  Size").await.expect("hide Size");
+        driver.toggle("Size").await.expect("hide Size");
+        driver.click("Done").await.expect("close the column menu");
         let mut expected = before;
         expected[0].remove(column(ColumnId::SIZE));
         assert_eq!(
