@@ -468,6 +468,7 @@ fn preferences_persist_and_redirect_subsequent_downloads() {
             driver.choose("Colour scheme", "Dark").await.unwrap();
             driver.click("Apply").await.unwrap();
             assert_eq!(driver.color_scheme().await.unwrap(), ColorScheme::Dark);
+            driver.select_tab("Torrents").await.unwrap();
             driver.click("Size").await.unwrap();
             let saved = SettingsFile::load_logged(&settings_paths).expect("load saved preferences");
             assert_eq!(saved.downloads.dir, selected);

@@ -1534,7 +1534,7 @@ fn preferences_window(save: impl Fn(Preferences) -> Result<(), String> + 'static
 }
 
 #[test]
-fn preferences_font_size_steps_validates_and_applies_and_dialog_resizes() {
+fn preferences_font_size_steps_validates_and_uses_full_window_tabbed_view() {
     let submitted = Rc::new(RefCell::new(Vec::new()));
     let recorded = Rc::clone(&submitted);
     let window = preferences_window(move |preferences| {
@@ -1544,6 +1544,27 @@ fn preferences_font_size_steps_validates_and_applies_and_dialog_resizes() {
     let driver = window.driver();
     drive_window(&window, async move {
         driver.click(OPEN_PREFERENCES).await.unwrap();
+        // Preferences renders as a full-window view that scales with the window itself.
+        driver
+            .set_geometry(WindowGeometry {
+                width: std::num::NonZeroU32::new(1240),
+                height: std::num::NonZeroU32::new(780),
+                maximized: false,
+            })
+            .await
+            .unwrap();
+        let view_size = driver
+            .on_ui(|ui| {
+                find_labelled(ui, AccessibleRole::Groupbox, "Preferences view")
+                    .expect("full-window Preferences view")
+                    .size()
+            })
+            .await
+            .unwrap();
+        assert!(
+            view_size.width >= 1200.0 && view_size.height >= 650.0,
+            "Preferences view should fill the resized window, got {view_size:?}"
+        );
         // Invalid font size is rejected cleanly.
         driver.set_text("Font size", "30").await.unwrap();
         driver.click("Apply").await.unwrap();
@@ -1567,51 +1588,17 @@ fn preferences_font_size_steps_validates_and_applies_and_dialog_resizes() {
             driver.editor_text("Font size").await.unwrap().as_deref(),
             Some("15")
         );
-        // Drag-resizing the Preferences corner grip enlarges the dialog.
-        let (before_x, before_y) = driver
-            .on_ui(|ui| {
-                let pos = find_labelled(ui, AccessibleRole::Slider, "Resize preferences dialog")
-                    .expect("preferences resize grip")
-                    .absolute_position();
-                (pos.x, pos.y)
-            })
-            .await
-            .unwrap();
-        let start = slint::LogicalPosition::new(before_x + 4.0, before_y + 4.0);
-        let end = slint::LogicalPosition::new(start.x + 30.0, start.y + 10.0);
-        driver
-            .on_ui(move |ui| {
-                let win = ui.window();
-                win.dispatch_event(WindowEvent::PointerPressed {
-                    position: start,
-                    button: PointerEventButton::Left,
-                });
-                win.dispatch_event(WindowEvent::PointerMoved { position: end });
-                win.dispatch_event(WindowEvent::PointerReleased {
-                    position: end,
-                    button: PointerEventButton::Left,
-                });
-            })
-            .await
-            .unwrap();
-        let after_x = driver
-            .on_ui(|ui| {
-                find_labelled(ui, AccessibleRole::Slider, "Resize preferences dialog")
-                    .expect("preferences resize grip")
-                    .absolute_position()
-                    .x
-            })
-            .await
-            .unwrap();
-        assert!(
-            after_x > before_x,
-            "dragging the resize grip should widen Preferences ({before_x} -> {after_x})"
-        );
-        // Apply saves the new font size and marks the dialog clean.
+        // Apply saves the new font size and marks the form clean.
         driver.click("Apply").await.unwrap();
         assert!(matches!(
             driver.click("Apply").await,
             Err(DriveError::Disabled(_))
+        ));
+        // Clicking the Torrents view tab returns cleanly to the torrent list.
+        driver.select_tab("Torrents").await.unwrap();
+        assert!(matches!(
+            driver.click("Apply").await,
+            Err(DriveError::NotFound(_))
         ));
     });
     let saved = submitted.borrow();
